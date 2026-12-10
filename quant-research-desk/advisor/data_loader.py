@@ -740,13 +740,25 @@ def _merge_incremental(base_df: pd.DataFrame, inc_df: pd.DataFrame, market: str)
                     adj_base[col] = adj_base[col] * scale
 
     keep_cols = ["timestamp", "open", "high", "low", "close", "raw_close", "volume", "amount", "date_str"]
-    left_sub = adj_base.reindex(columns=keep_cols)
-    right_sub = inc_df.reindex(columns=keep_cols)
-    merged_records: list[dict[str, Any]] = []
-    for sub in (left_sub, right_sub):
-        if not sub.empty:
-            merged_records.extend(sub.to_dict(orient="records"))
-    merged = pd.DataFrame(merged_records, columns=keep_cols)
+    n_left, n_right = len(adj_base), len(inc_df)
+    col_arrays: dict[str, Any] = {}
+    for c in keep_cols:
+        is_str_col = c in ("timestamp", "date_str")
+        na_val: Any = None if is_str_col else np.nan
+        na_dt: Any = object if is_str_col else float
+        s1 = adj_base[c] if (c in adj_base.columns and not adj_base[c].isna().all()) else None
+        s2 = inc_df[c] if (c in inc_df.columns and not inc_df[c].isna().all()) else None
+        if s1 is not None and s2 is not None:
+            col_arrays[c] = np.concatenate([s1.to_numpy(), s2.to_numpy()])
+        elif s1 is not None:
+            pad = np.full(n_right, na_val, dtype=object if is_str_col else s1.dtype)
+            col_arrays[c] = np.concatenate([s1.to_numpy(), pad])
+        elif s2 is not None:
+            pad = np.full(n_left, na_val, dtype=object if is_str_col else s2.dtype)
+            col_arrays[c] = np.concatenate([pad, s2.to_numpy()])
+        else:
+            col_arrays[c] = np.full(n_left + n_right, na_val, dtype=na_dt)
+    merged = pd.DataFrame(col_arrays, columns=keep_cols)
     merged = merged.drop_duplicates("date_str", keep="last").sort_values("date_str").reset_index(drop=True)
     return merged
 
