@@ -157,6 +157,7 @@ def test_localize_news_items_zh_preserves_native_and_translates_en(monkeypatch) 
     import backend.engine as eng
 
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
     monkeypatch.setattr(eng, "_load_news_zh_cache", lambda: None)
     monkeypatch.setattr(eng, "_save_news_zh_cache", lambda: None)
     monkeypatch.setattr(eng, "_NEWS_ZH_CACHE", {})

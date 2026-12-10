@@ -1,0 +1,19 @@
+{
+  "source": "akshare_em:512480.SH:15m;akshare_em:510300.SH:15m;akshare_em:159915.SZ:15m;akshare_em:000001.SZ:15m;akshare_em:600036.SH:15m;akshare_em:688008.SH:15m;akshare_em:300750.SZ:15m;akshare_em:002475.SZ:15m;akshare_em:601899.SH:15m;akshare_em:600276.SH:15m",
+  "fetched_at_utc8": "2026-11-28T21:50:02+08:00",
+  "market": "CN",
+  "timeframe": "15m",
+  "universe_count": 10,
+  "delisted_included": 0,
+  "excluded_blacklist_count": 1,
+  "excluded_reasons": {
+    "000999.SZ": [
+      "DATA_PENDING: 无有效行情用于资格校验"
+    ]
+  },
+  "gap_flags": [],
+  "feed_stale": false,
+  "coverage_start": "2026-10-16 09:45:00+08:00",
+  "coverage_end": "2026-11-27 15:00:00+08:00",
+  "missing_rate": 0.0
+}

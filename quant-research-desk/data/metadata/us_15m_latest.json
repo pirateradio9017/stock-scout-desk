@@ -1,0 +1,19 @@
+{
+  "source": "yfinance:SPY:15m;yfinance:QQQ:15m;yfinance:IWM:15m;yfinance:SMH:15m;yfinance:XLK:15m;yfinance:XLF:15m;yfinance:NVDA:15m;yfinance:AMD:15m;yfinance:AAPL:15m;yfinance:MSFT:15m;yfinance:META:15m;yfinance:AMZN:15m",
+  "fetched_at_utc8": "2026-11-28T21:49:51+08:00",
+  "market": "US",
+  "timeframe": "15m",
+  "universe_count": 12,
+  "delisted_included": 0,
+  "excluded_blacklist_count": 1,
+  "excluded_reasons": {
+    "BTC-USD": [
+      "BLACKLIST_CRYPTO: BTC-USD"
+    ]
+  },
+  "gap_flags": [],
+  "feed_stale": false,
+  "coverage_start": "2026-10-28 09:30:00-04:00",
+  "coverage_end": "2026-11-27 12:45:00-05:00",
+  "missing_rate": 0.0
+}

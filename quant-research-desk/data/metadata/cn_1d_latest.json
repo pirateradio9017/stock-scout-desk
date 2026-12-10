@@ -1,0 +1,15 @@
+{
+  "source": "akshare_em_geo:510300.SH:1d;akshare_em_geo:510050.SH:1d;akshare_em_geo:510500.SH:1d;akshare_em_geo:512100.SH:1d;akshare_em_geo:159915.SZ:1d;akshare_em_geo:510880.SH:1d;akshare_em_geo:512480.SH:1d;akshare_em_geo:512760.SH:1d;akshare_em_geo:515000.SH:1d;akshare_em_geo:512010.SH:1d;akshare_em_geo:512800.SH:1d;akshare_em_geo:512660.SH:1d;akshare_em_geo:515790.SH:1d;akshare_em_geo:512690.SH:1d;akshare_em_geo:512880.SH:1d;akshare_em_geo:518880.SH:1d;akshare_em_geo:000001.SZ:1d;akshare_em_geo:600036.SH:1d;akshare_em_geo:601398.SH:1d;akshare_em_geo:601288.SH:1d;akshare_em_geo:601988.SH:1d;akshare_em_geo:601318.SH:1d;akshare_em_geo:601601.SH:1d;akshare_em_geo:601628.SH:1d;akshare_em_geo:600030.SH:1d;akshare_em_geo:300059.SZ:1d;akshare_em_geo:688008.SH:1d;akshare_em_geo:603986.SH:1d;akshare_em_geo:002371.SZ:1d;akshare_em_geo:002475.SZ:1d;akshare_em_geo:601138.SH:1d;akshare_em_geo:002415.SZ:1d;akshare_em_geo:000725.SZ:1d;akshare_em_geo:002230.SZ:1d;akshare_em_geo:300124.SZ:1d;akshare_em_geo:300750.SZ:1d;akshare_em_geo:002594.SZ:1d;akshare_em_geo:600104.SH:1d;akshare_em_geo:601899.SH:1d;akshare_em_geo:600900.SH:1d;akshare_em_geo:601088.SH:1d;akshare_em_geo:601857.SH:1d;akshare_em_geo:600028.SH:1d;akshare_em_geo:600276.SH:1d;akshare_em_geo:300760.SZ:1d;akshare_em_geo:000858.SZ:1d;akshare_em_geo:000333.SZ:1d;akshare_em_geo:600690.SH:1d;akshare_em_geo:000651.SZ:1d;akshare_em_geo:600887.SH:1d;akshare_em_geo:601888.SH:1d;akshare_em_geo:601012.SH:1d;akshare_em_geo:300274.SZ:1d;akshare_em_geo:600438.SH:1d;akshare_em_geo:600031.SH:1d;akshare_em_geo:601668.SH:1d;akshare_em_geo:600048.SH:1d;akshare_em_geo:000002.SZ:1d;akshare_em_geo:600309.SH:1d;akshare_em_geo:600406.SH:1d;akshare_em_geo:600005.SH:1d;akshare_em_geo:600068.SH:1d;akshare_em_geo:600270.SH:1d;akshare_em_geo:600317.SH:1d;akshare_em_geo:600723.SH:1d;akshare_em_geo:600832.SH:1d;akshare_em_geo:600837.SH:1d;akshare_em_geo:601299.SH:1d;akshare_em_geo:601989.SH:1d;akshare_em_geo:000024.SZ:1d;akshare_em_geo:000418.SZ:1d;akshare_em_geo:000562.SZ:1d;akshare_em_geo:000748.SZ:1d;akshare_em_geo:000916.SZ:1d;akshare_em_geo:002013.SZ:1d;akshare_em_geo:300186.SZ:1d;akshare_em_geo:600705.SH:1d;akshare_em_geo:601028.SH:1d;akshare_em_geo:601198.SH:1d;akshare_em_geo:603056.SH:1d;akshare_em_geo:000666.SZ:1d",
+  "fetched_at_utc8": "2026-11-28T22:08:18+08:00",
+  "market": "CN",
+  "timeframe": "1d",
+  "universe_count": 81,
+  "delisted_included": 21,
+  "excluded_blacklist_count": 0,
+  "excluded_reasons": {},
+  "gap_flags": [],
+  "feed_stale": false,
+  "coverage_start": "2014-01-02 00:00:00+08:00",
+  "coverage_end": "2026-11-27 00:00:00+08:00",
+  "missing_rate": 0.0
+}

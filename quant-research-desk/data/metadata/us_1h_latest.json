@@ -1,0 +1,1011 @@
+{
+  "source": "yfinance:SPY:1h;yfinance:QQQ:1h;yfinance:IWM:1h;yfinance:DIA:1h;yfinance:SMH:1h;yfinance:SOXX:1h;yfinance:XLK:1h;yfinance:XLF:1h;yfinance:XLE:1h;yfinance:XLV:1h;yfinance:XLI:1h;yfinance:XLY:1h;yfinance:NVDA:1h;yfinance:AMD:1h;yfinance:AVGO:1h;yfinance:MU:1h;yfinance:QCOM:1h;yfinance:TSM:1h;yfinance:AAPL:1h;yfinance:MSFT:1h;yfinance:GOOGL:1h;yfinance:META:1h;yfinance:AMZN:1h;yfinance:TSLA:1h;yfinance:NFLX:1h;yfinance:CRM:1h;yfinance:ORCL:1h;yfinance:JPM:1h;yfinance:GS:1h;yfinance:BAC:1h;yfinance:XOM:1h;yfinance:CVX:1h;yfinance:UNH:1h;yfinance:LLY:1h;yfinance:COST:1h;yfinance:WMT:1h;yfinance:CAT:1h;yfinance:BA:1h;yfinance:HD:1h;yfinance:V:1h",
+  "fetched_at_utc8": "2026-11-28T21:56:52+08:00",
+  "market": "US",
+  "timeframe": "1h",
+  "universe_count": 40,
+  "delisted_included": 0,
+  "excluded_blacklist_count": 0,
+  "excluded_reasons": {},
+  "gap_flags": [
+    {
+      "timestamp": "2026-06-08 11:30:00-04:00",
+      "symbol": "SPY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-23 09:30:00-04:00",
+      "symbol": "SPY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-28 09:30:00-04:00",
+      "symbol": "SPY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-03 13:30:00-04:00",
+      "symbol": "SPY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-07 14:30:00-04:00",
+      "symbol": "SPY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-18 10:30:00-04:00",
+      "symbol": "SPY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-23 10:30:00-05:00",
+      "symbol": "SPY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-09-11 10:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-11-12 14:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-11-21 10:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-08 12:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-09 10:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-15 13:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-26 12:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-26 10:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-05 14:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-06 12:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-11 12:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-13 14:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-20 15:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 11:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 14:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-27 13:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 13:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-18 11:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-18 13:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-19 10:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-03 09:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-25 09:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-20 11:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-24 10:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-28 10:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-12 10:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-31 09:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-10-05 09:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-10-29 10:30:00-04:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-12 11:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-18 10:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-19 10:30:00-05:00",
+      "symbol": "QQQ",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-05-15 09:30:00-04:00",
+      "symbol": "IWM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-03-20 13:30:00-04:00",
+      "symbol": "DIA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-09-11 10:30:00-04:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-03 15:30:00-05:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-06 14:30:00-05:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-09 10:30:00-05:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 11:30:00-05:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-24 15:30:00-05:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-16 11:30:00-04:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 10:30:00-04:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-26 10:30:00-04:00",
+      "symbol": "SMH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-09-11 10:30:00-04:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-11-13 15:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-11-14 13:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-02 15:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-12 11:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-06 10:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-07 15:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-04 11:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 11:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-24 11:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 11:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-26 10:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-27 10:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 11:30:00-05:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-18 13:30:00-04:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-30 09:30:00-04:00",
+      "symbol": "SOXX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-05-09 14:30:00-04:00",
+      "symbol": "XLK",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-24 10:30:00-04:00",
+      "symbol": "XLE",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-01-15 14:30:00-05:00",
+      "symbol": "XLV",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-18 13:30:00-04:00",
+      "symbol": "XLV",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-28 12:30:00-04:00",
+      "symbol": "XLV",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2024-12-02 13:30:00-05:00",
+      "symbol": "XLI",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-05-05 13:30:00-04:00",
+      "symbol": "XLY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-25 12:30:00-04:00",
+      "symbol": "XLY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-10-12 09:30:00-04:00",
+      "symbol": "XLY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-11-13 14:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-03 13:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-18 10:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 10:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 13:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 11:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 11:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 13:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-19 13:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-04-30 09:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-05-26 12:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-11 13:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-17 09:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-03 13:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-17 12:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-08 13:30:00-04:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-16 13:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-27 11:30:00-05:00",
+      "symbol": "NVDA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-09-26 14:30:00-04:00",
+      "symbol": "AMD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 14:30:00-05:00",
+      "symbol": "AMD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 10:30:00-05:00",
+      "symbol": "AMD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-16 12:30:00-04:00",
+      "symbol": "AMD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-18 13:30:00-04:00",
+      "symbol": "AMD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-07 09:30:00-04:00",
+      "symbol": "AMD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-11-19 13:30:00-05:00",
+      "symbol": "AVGO",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-08 13:30:00-05:00",
+      "symbol": "AVGO",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-31 11:30:00-05:00",
+      "symbol": "AVGO",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-18 12:30:00-04:00",
+      "symbol": "AVGO",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-04-29 11:30:00-04:00",
+      "symbol": "AVGO",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-09-11 10:30:00-04:00",
+      "symbol": "MU",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-24 11:30:00-05:00",
+      "symbol": "MU",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-27 10:30:00-05:00",
+      "symbol": "MU",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-19 14:30:00-04:00",
+      "symbol": "MU",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-05 09:30:00-04:00",
+      "symbol": "MU",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 11:30:00-05:00",
+      "symbol": "QCOM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-24 11:30:00-05:00",
+      "symbol": "QCOM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 11:30:00-05:00",
+      "symbol": "QCOM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-25 14:30:00-04:00",
+      "symbol": "TSM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-03 15:30:00-05:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-29 13:30:00-05:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-24 11:30:00-05:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-27 10:30:00-05:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-27 13:30:00-05:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 13:30:00-04:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-19 13:30:00-04:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-18 09:30:00-04:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-14 09:30:00-04:00",
+      "symbol": "AAPL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-29 13:30:00-05:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 14:30:00-05:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-24 11:30:00-05:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 10:30:00-05:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-26 13:30:00-05:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 10:30:00-05:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-19 10:30:00-04:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-19 15:30:00-04:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-05-06 10:30:00-04:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-31 10:30:00-04:00",
+      "symbol": "MSFT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-24 14:30:00-05:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 12:30:00-05:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-19 13:30:00-04:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-05-08 09:30:00-04:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-01 10:30:00-04:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-10 10:30:00-04:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-24 14:30:00-04:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-19 09:30:00-04:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-01 09:30:00-04:00",
+      "symbol": "GOOGL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-16 12:30:00-05:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 12:30:00-05:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 11:30:00-05:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-26 11:30:00-05:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-27 12:30:00-05:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-16 10:30:00-04:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-16 13:30:00-04:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-16 15:30:00-04:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 12:30:00-04:00",
+      "symbol": "META",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 11:30:00-04:00",
+      "symbol": "AMZN",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-08 09:30:00-04:00",
+      "symbol": "AMZN",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-28 11:30:00-05:00",
+      "symbol": "TSLA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-27 10:30:00-04:00",
+      "symbol": "TSLA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-09 09:30:00-04:00",
+      "symbol": "TSLA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-12 14:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-31 15:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-13 12:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-15 15:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-05 13:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-09 11:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-10 10:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-10 14:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 13:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 15:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-26 10:30:00-05:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 13:30:00-04:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-11 14:30:00-04:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-23 09:30:00-04:00",
+      "symbol": "NFLX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-23 11:30:00-04:00",
+      "symbol": "CRM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-31 09:30:00-04:00",
+      "symbol": "CRM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-02 11:30:00-05:00",
+      "symbol": "CRM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-15 12:30:00-04:00",
+      "symbol": "ORCL",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-13 15:30:00-04:00",
+      "symbol": "ORCL",
+      "flag": "INTRADAY_GAP_300M_DATA_PENDING"
+    },
+    {
+      "timestamp": "2026-08-14 10:30:00-04:00",
+      "symbol": "JPM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-03 13:30:00-04:00",
+      "symbol": "GS",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-10 10:30:00-04:00",
+      "symbol": "BAC",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-10 10:30:00-04:00",
+      "symbol": "XOM",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-05-22 09:30:00-04:00",
+      "symbol": "CVX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-09-23 11:30:00-04:00",
+      "symbol": "CVX",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-06-24 09:30:00-04:00",
+      "symbol": "UNH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-07-30 14:30:00-04:00",
+      "symbol": "UNH",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-12-22 15:30:00-05:00",
+      "symbol": "LLY",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 11:30:00-05:00",
+      "symbol": "COST",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-23 13:30:00-05:00",
+      "symbol": "COST",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 11:30:00-05:00",
+      "symbol": "COST",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-25 13:30:00-05:00",
+      "symbol": "COST",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 13:30:00-05:00",
+      "symbol": "COST",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-16 11:30:00-04:00",
+      "symbol": "COST",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-01-14 15:30:00-05:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-02-13 11:30:00-05:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-02 12:30:00-05:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-16 14:30:00-04:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-17 11:30:00-04:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-03-18 13:30:00-04:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-10-26 10:30:00-04:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-11-16 09:30:00-05:00",
+      "symbol": "WMT",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2026-08-12 09:30:00-04:00",
+      "symbol": "BA",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    },
+    {
+      "timestamp": "2025-09-12 11:30:00-04:00",
+      "symbol": "HD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    }
+  ],
+  "feed_stale": false,
+  "coverage_start": "2024-11-29 09:30:00-05:00",
+  "coverage_end": "2026-11-27 11:30:00-05:00",
+  "missing_rate": 0.001436
+}

@@ -16,16 +16,16 @@ dist/
 *.key
 
 # Runtime caches, daily picks & ledger (persisted on VPS / local outside Git)
-data/
+/data/
 
 # Embedded quant-research-desk heavy/raw/runtime data (strictly excluded from Git)
 quant-research-desk/.venv/
 quant-research-desk/data/raw/
 quant-research-desk/data/live_cache/
 quant-research-desk/data/watchlist_cache/
-quant-research-desk/data/factors/*
+quant-research-desk/data/factors/**
+!quant-research-desk/data/factors/
 !quant-research-desk/data/factors/*/
-quant-research-desk/data/factors/*/*
 !quant-research-desk/data/factors/*/universe_manifest.json
 quant-research-desk/advisor/watchlist.json
 quant-research-desk/advisor/signal_journal.jsonl

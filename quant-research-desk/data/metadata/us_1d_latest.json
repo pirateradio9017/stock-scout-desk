@@ -1,0 +1,25 @@
+{
+  "source": "yfinance:SPY:1d;yfinance:QQQ:1d;yfinance:IWM:1d;yfinance:DIA:1d;yfinance:SMH:1d;yfinance:SOXX:1d;yfinance:XLK:1d;yfinance:XLF:1d;yfinance:XLE:1d;yfinance:XLV:1d;yfinance:XLI:1d;yfinance:XLY:1d;yfinance:XLP:1d;yfinance:XLU:1d;yfinance:XLB:1d;yfinance:IYR:1d;yfinance:KRE:1d;yfinance:XBI:1d;yfinance:ITA:1d;yfinance:TLT:1d;yfinance:IEF:1d;yfinance:GLD:1d;yfinance:SLV:1d;yfinance:EFA:1d;yfinance:EEM:1d;yfinance:HYG:1d;yfinance:NVDA:1d;yfinance:AMD:1d;yfinance:AVGO:1d;yfinance:MU:1d;yfinance:QCOM:1d;yfinance:TSM:1d;yfinance:INTC:1d;yfinance:TXN:1d;yfinance:AMAT:1d;yfinance:LRCX:1d;yfinance:KLAC:1d;yfinance:ASML:1d;yfinance:ADI:1d;yfinance:MRVL:1d;yfinance:AAPL:1d;yfinance:MSFT:1d;yfinance:ORCL:1d;yfinance:CRM:1d;yfinance:ADBE:1d;yfinance:INTU:1d;yfinance:NOW:1d;yfinance:CSCO:1d;yfinance:IBM:1d;yfinance:ACN:1d;yfinance:PANW:1d;yfinance:GOOGL:1d;yfinance:META:1d;yfinance:NFLX:1d;yfinance:DIS:1d;yfinance:CMCSA:1d;yfinance:T:1d;yfinance:VZ:1d;yfinance:TMUS:1d;yfinance:BKNG:1d;yfinance:AMZN:1d;yfinance:TSLA:1d;yfinance:HD:1d;yfinance:LOW:1d;yfinance:COST:1d;yfinance:WMT:1d;yfinance:TGT:1d;yfinance:MCD:1d;yfinance:SBUX:1d;yfinance:NKE:1d;yfinance:TJX:1d;yfinance:PG:1d;yfinance:KO:1d;yfinance:PEP:1d;yfinance:PM:1d;yfinance:MO:1d;yfinance:JPM:1d;yfinance:GS:1d;yfinance:BAC:1d;yfinance:WFC:1d;yfinance:C:1d;yfinance:MS:1d;yfinance:BLK:1d;yfinance:SCHW:1d;yfinance:V:1d;yfinance:MA:1d;yfinance:AXP:1d;yfinance:BRK-B:1d;yfinance:CB:1d;yfinance:MMC:empty;yfinance:UNH:1d;yfinance:LLY:1d;yfinance:JNJ:1d;yfinance:PFE:1d;yfinance:MRK:1d;yfinance:ABBV:1d;yfinance:TMO:1d;yfinance:ABT:1d;yfinance:DHR:1d;yfinance:ISRG:1d;yfinance:AMGN:1d;yfinance:GILD:1d;yfinance:REGN:1d;yfinance:VRTX:1d;yfinance:BMY:1d;yfinance:CAT:1d;yfinance:BA:1d;yfinance:HON:1d;yfinance:GE:1d;yfinance:UNP:1d;yfinance:UPS:1d;yfinance:FDX:1d;yfinance:LMT:1d;yfinance:RTX:1d;yfinance:NOC:1d;yfinance:DE:1d;yfinance:MMM:1d;yfinance:XOM:1d;yfinance:CVX:1d;yfinance:COP:1d;yfinance:SLB:1d;yfinance:EOG:1d;yfinance:OXY:1d;yfinance:NEE:1d;yfinance:DUK:1d;yfinance:SO:1d;yfinance:FCX:1d;yfinance:NEM:1d;yfinance:LIN:1d;yfinance:APD:1d",
+  "fetched_at_utc8": "2026-11-28T22:09:32+08:00",
+  "market": "US",
+  "timeframe": "1d",
+  "universe_count": 129,
+  "delisted_included": 0,
+  "excluded_blacklist_count": 1,
+  "excluded_reasons": {
+    "MMC": [
+      "DATA_PENDING: 无有效行情用于资格校验"
+    ]
+  },
+  "gap_flags": [
+    {
+      "timestamp": "2015-01-02 00:00:00-05:00",
+      "symbol": "AMD",
+      "flag": "ZERO_VOLUME_SUSPENDED"
+    }
+  ],
+  "feed_stale": false,
+  "coverage_start": "2011-11-28 00:00:00-05:00",
+  "coverage_end": "2026-11-27 00:00:00-05:00",
+  "missing_rate": 2e-06
+}
