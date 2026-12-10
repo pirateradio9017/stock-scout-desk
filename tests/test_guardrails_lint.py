@@ -24,7 +24,24 @@ from pathlib import Path
 from scripts.deploy_worker import FRONTEND_HTML, WORKER_INDEX_JS, WORKER_SPA_JS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-TRADING_DESK_US_CALENDAR = Path(r"E:\Antigravity资料库\股市投研\automation\src\us_market_calendar.json")
+def _resolve_trading_desk_us_calendar() -> Path:
+    import os
+    candidates = []
+    env_root = os.environ.get("TRADING_DESK_ROOT", "").strip()
+    if env_root:
+        candidates.append(Path(env_root) / "src" / "us_market_calendar.json")
+    candidates.extend([
+        REPO_ROOT.parent / "stock-trading-desk" / "src" / "us_market_calendar.json",
+        REPO_ROOT.parent / "automation" / "src" / "us_market_calendar.json",
+        Path(r"E:\Antigravity资料库\股市投研\automation\src\us_market_calendar.json"),
+    ])
+    for c in candidates:
+        if c.is_file():
+            return c
+    return candidates[-1]
+
+
+TRADING_DESK_US_CALENDAR = _resolve_trading_desk_us_calendar()
 
 FORBIDDEN_BROKER_MODULES = frozenset({
     "ib_insync",

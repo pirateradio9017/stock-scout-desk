@@ -4212,6 +4212,18 @@ def run_intraday_radar_scan(
         def _on_progress(stage: str, done: int, total: int) -> None:
             _set_progress(mkt, stage, done, total, running=True, mode="radar")
 
+        if live:
+            from backend.trading_desk_bridge import cross_desk_heavy_scan_lock
+
+            with cross_desk_heavy_scan_lock(timeout_sec=12.0):
+                return _run_intraday_radar_scan_locked(
+                    mkt=mkt,
+                    cfg=cfg,
+                    n=n,
+                    live=live,
+                    trigger=trigger,
+                    on_progress=_on_progress,
+                )
         return _run_intraday_radar_scan_locked(
             mkt=mkt,
             cfg=cfg,

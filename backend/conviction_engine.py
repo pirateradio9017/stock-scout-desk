@@ -2933,15 +2933,27 @@ def allocate_portfolio_positions(
                 tone = "sage"
                 role_bucket_key = "dip_value" if cat == "dip" else "core_offense"
             elif pct >= 10:
-                role = raw_role or ("重仓首选" if cat == "dip" else "晋升主攻")
+                role = (
+                    raw_role
+                    if (raw_role and "核心重仓" not in raw_role)
+                    else ("重仓首选" if cat == "dip" else "晋升主攻")
+                )
                 tone = "sage"
                 role_bucket_key = "dip_value" if cat == "dip" else "core_offense"
             elif pct >= 7:
-                role = raw_role or ("错杀主配" if cat == "dip" else "顺势主配")
+                role = (
+                    raw_role
+                    if (raw_role and not re.search(r"核心重仓|重仓首选", raw_role))
+                    else ("错杀主配" if cat == "dip" else "顺势主配")
+                )
                 tone = "sage"
                 role_bucket_key = "dip_value" if cat == "dip" else "core_offense"
             else:
-                role = raw_role or "卫星博弈"
+                role = (
+                    raw_role
+                    if (raw_role and not re.search(r"核心重仓|重仓首选|晋升主攻|核心主攻|顺势主配|错杀主配", raw_role))
+                    else ("轻仓试错" if pct <= 4 else "卫星博弈")
+                )
                 tone = "ochre"
                 role_bucket_key = "dip_value" if cat == "dip" else "core_offense"
             target_role_buckets[f"{role_bucket_key}_pct"] += pct

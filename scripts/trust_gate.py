@@ -737,9 +737,15 @@ def run_l0_checks(auto_root: Path, scout_root: Path, quant_root: Path) -> list[C
                     pass
     for label, wk_p in (("td_worker", auto_root / "worker/src/index.js"), ("sd_worker", scout_root / "worker/src/index.js")):
         if wk_p.is_file():
-            p = subprocess.run(["node", "--check", str(wk_p)], capture_output=True, text=True, encoding="utf-8")
-            if p.returncode != 0:
-                js_errors.append(f"{label}: {p.stderr.strip()[:160]}")
+            with tempfile.NamedTemporaryFile("w", suffix=".mjs", encoding="utf-8", delete=False) as tf_m:
+                tf_m.write(wk_p.read_text(encoding="utf-8"))
+                tmp_mjs_p = tf_m.name
+            try:
+                p = subprocess.run(["node", "--check", tmp_mjs_p], capture_output=True, text=True, encoding="utf-8")
+                if p.returncode != 0:
+                    js_errors.append(f"{label}: {p.stderr.strip()[:160]}")
+            finally:
+                Path(tmp_mjs_p).unlink(missing_ok=True)
     results.append(
         CheckResult(
             "L0",

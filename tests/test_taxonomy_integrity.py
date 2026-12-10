@@ -225,7 +225,8 @@ def test_out_of_universe_dynamic_tickers_cannot_drift_into_wrong_mainlines() -> 
 
 def test_full_real_universe_zero_known_taxonomy_violations() -> None:
     """Full-universe sweep over real CN & US manifests enforcing zero Shenwan/GICS taxonomy drift."""
-    cn_meta = get_cn_universe_meta(include_watchlist=True)
+    cn_meta = get_cn_universe_meta(include_watchlist=True, require_csv=False)
+    assert len(cn_meta) >= 1000, f'Expected >=1000 CN manifest symbols, got {len(cn_meta)}'
     for sym, info in cn_meta.items():
         name = str(info.get("name") or "")
         raw_cl = str(info.get("cluster") or "")
@@ -243,7 +244,8 @@ def test_full_real_universe_zero_known_taxonomy_violations() -> None:
         if sw.startswith("61") and sym != "601112.SH":
             assert ml_id == "M8", f"SW61 building materials {sym}({name}) leaked into {ml_title}"
 
-    us_meta = get_us_universe_meta(include_watchlist=True)
+    us_meta = get_us_universe_meta(include_watchlist=True, require_csv=False)
+    assert len(us_meta) >= 600, f'Expected >=600 US manifest symbols, got {len(us_meta)}'
     for sym, info in us_meta.items():
         name = str(info.get("name") or "")
         raw_cl = str(info.get("cluster") or "")

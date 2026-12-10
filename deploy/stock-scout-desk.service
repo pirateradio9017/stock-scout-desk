@@ -11,6 +11,7 @@ SupplementaryGroups=stockdesk
 WorkingDirectory=/opt/stock-scout-desk
 Environment=SCOUT_DEPLOY_MODE=cloud
 Environment=TQDM_DISABLE=1
+Environment=XDG_CACHE_HOME=/tmp/stockscout-cache
 EnvironmentFile=/opt/stock-scout-desk/.env
 ExecStart=/opt/stock-scout-desk/.venv/bin/python /opt/stock-scout-desk/backend/server.py --host 127.0.0.1 --port 8799
 Restart=always
@@ -19,6 +20,8 @@ TimeoutStopSec=20
 MemoryHigh=780M
 MemoryMax=950M
 NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=stock-scout-desk

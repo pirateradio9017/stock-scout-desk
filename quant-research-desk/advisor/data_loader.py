@@ -740,13 +740,13 @@ def _merge_incremental(base_df: pd.DataFrame, inc_df: pd.DataFrame, market: str)
                     adj_base[col] = adj_base[col] * scale
 
     keep_cols = ["timestamp", "open", "high", "low", "close", "raw_close", "volume", "amount", "date_str"]
-    for c in keep_cols:
-        if c not in adj_base.columns:
-            adj_base[c] = np.nan
-        if c not in inc_df.columns:
-            inc_df[c] = np.nan
-
-    merged = pd.concat([adj_base[keep_cols], inc_df[keep_cols]], ignore_index=True)
+    left_sub = adj_base.reindex(columns=keep_cols)
+    right_sub = inc_df.reindex(columns=keep_cols)
+    merged_records: list[dict[str, Any]] = []
+    for sub in (left_sub, right_sub):
+        if not sub.empty:
+            merged_records.extend(sub.to_dict(orient="records"))
+    merged = pd.DataFrame(merged_records, columns=keep_cols)
     merged = merged.drop_duplicates("date_str", keep="last").sort_values("date_str").reset_index(drop=True)
     return merged
 
