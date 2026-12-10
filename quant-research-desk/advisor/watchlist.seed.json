@@ -1,0 +1,70 @@
+{
+  "description": "Default research watchlist seed (read-only fallback when advisor/watchlist.json is absent; never overwrites VPS persistent watchlist.json)",
+  "US": [
+    {
+      "symbol": "CRWD",
+      "name": "CrowdStrike Holdings",
+      "asset_class": "equity",
+      "cluster": "US_TECH",
+      "leveraged": false,
+      "tags": ["AI网安", "自选池"]
+    },
+    {
+      "symbol": "COHR",
+      "name": "Coherent Corp",
+      "asset_class": "equity",
+      "cluster": "US_SEMI",
+      "leveraged": false,
+      "tags": ["AI光模块", "自选池"]
+    },
+    {
+      "symbol": "BE",
+      "name": "Bloom Energy Corp",
+      "asset_class": "equity",
+      "cluster": "US_IND",
+      "leveraged": false,
+      "tags": ["AI数据中心电力", "自选池"]
+    },
+    {
+      "symbol": "SOXL",
+      "name": "Direxion Daily Semiconductor Bull 3X",
+      "asset_class": "etf",
+      "cluster": "US_SEMI",
+      "leveraged": true,
+      "tags": ["3x杠杆ETF", "半导体", "仅短线纪律博弈"]
+    },
+    {
+      "symbol": "GDXU",
+      "name": "MicroSectors Gold Miners 3X Leveraged ETN",
+      "asset_class": "etf",
+      "cluster": "US_COMMOD",
+      "leveraged": true,
+      "tags": ["3x杠杆ETN", "金矿", "仅短线纪律博弈"]
+    },
+    {
+      "symbol": "NBIS",
+      "name": "Nebius Group N.V.",
+      "asset_class": "equity",
+      "cluster": "US_COMM",
+      "leveraged": false,
+      "tags": ["自选池"]
+    },
+    {
+      "symbol": "AEHR",
+      "name": "Aehr Test Systems",
+      "asset_class": "equity",
+      "cluster": "US_TECH",
+      "leveraged": false,
+      "tags": ["自选池"]
+    },
+    {
+      "symbol": "CRDO",
+      "name": "Credo Technology Group Holding",
+      "asset_class": "equity",
+      "cluster": "US_TECH",
+      "leveraged": false,
+      "tags": ["自选池"]
+    }
+  ],
+  "CN": []
+}

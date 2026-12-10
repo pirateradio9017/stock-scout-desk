@@ -1,0 +1,765 @@
+{
+  "schema_version": "1.0.0",
+  "source_doc": "E:\\Antigravity资料库\\股市投研\\QuantLeak_78策略全量深研与双台适配总纲.md",
+  "updated_at": "2026-12-06T13:18:00+08:00",
+  "allowed_roles_enum": [
+    "entry_signal",
+    "factor_score",
+    "regime_filter",
+    "portfolio_sizing",
+    "trailing_stop",
+    "hard_veto",
+    "macro_indicator",
+    "benchmark_only"
+  ],
+  "forbidden_strategy_tags": [
+    "martingale",
+    "scale_up_after_loss",
+    "short_vol",
+    "short_vix",
+    "inverse_vix_etp",
+    "naked_short_option",
+    "box_spread_american",
+    "crypto_arb",
+    "crypto_spot_or_perp",
+    "merger_arb_concentrated",
+    "hft_market_making",
+    "renko_daily_backtest",
+    "dividend_capture",
+    "calendar_superstition"
+  ],
+  "strategies": [
+    {
+      "strategy_id": "ql_55_hrp_allocator",
+      "quantleak_num": 55,
+      "name": "Hierarchical Risk Parity (HRP)",
+      "source_ref": "https://quantleak.zip/strategies#hrp",
+      "priority": "P0",
+      "wave": "Wave 1",
+      "desk_target": "stock-scout-desk",
+      "module_role": "portfolio_sizing",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj", "ewma_cov_60d"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_SHADOW_VERIFIED",
+        "oos_t_stat": 3.17,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "US/CN Equity Sector & CN Cross-Asset PASS (CN Sector MaxDD 20.59%->7.87%, Sharpe 0.50->1.28); US Cross-Asset un-tilted FAIL -> Shadow equity-basket only"
+      }
+    },
+    {
+      "strategy_id": "ql_51_vol_targeting",
+      "quantleak_num": 51,
+      "name": "Volatility Targeting (No-Leverage)",
+      "source_ref": "https://quantleak.zip/strategies#vol-target",
+      "priority": "P0",
+      "wave": "Wave 1",
+      "desk_target": "both",
+      "module_role": "portfolio_sizing",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj", "realized_vol_10d_20d"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_SHADOW_VERIFIED",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "L_max<=1.0 verified; US Sector HRP+VT MaxDD 12.78%->8.82%; CN Sector Sharpe 1.28"
+      }
+    },
+    {
+      "strategy_id": "ql_52_tipp_cppi",
+      "quantleak_num": 52,
+      "name": "TIPP-CPPI Smooth Drawdown Throttle",
+      "source_ref": "https://quantleak.zip/strategies#cppi",
+      "priority": "P0",
+      "wave": "Wave 1",
+      "desk_target": "both",
+      "module_role": "portfolio_sizing",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["account_equity", "account_high_water_mark"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_RISK_GUARD_VERIFIED",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "0/3 historical crisis 30% halts; 1000-path Block-Bootstrap 30% breach 11.6%->0.0%"
+      }
+    },
+    {
+      "strategy_id": "ql_53_shrunk_kelly",
+      "quantleak_num": 53,
+      "name": "Confidence-Shrunk Quarter-Kelly",
+      "source_ref": "https://quantleak.zip/strategies#kelly",
+      "priority": "P0",
+      "wave": "Wave 1",
+      "desk_target": "stock-scout-desk",
+      "module_role": "portfolio_sizing",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["strategy_oos_stats"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_RISK_GUARD_VERIFIED",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "Wilson 95% LCB + t^2/(t^2+1) shrunk Quarter-Kelly + nominal cap; 15/15 adversarial risk_gate inputs blocked"
+      }
+    },
+    {
+      "strategy_id": "ql_74_vix_term_signal",
+      "quantleak_num": 74,
+      "name": "VIX/VIX3M Term Structure Regime Signal (Signal-Only)",
+      "source_ref": "https://quantleak.zip/strategies#vix-futures-curve",
+      "priority": "P0",
+      "wave": "Wave 2",
+      "desk_target": "both",
+      "module_role": "macro_indicator",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["yahoo_^VIX", "yahoo_^VIX3M"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_READONLY_THERMOMETER_VERIFIED",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "Signal-only (no short-VIX); 4/4 major crises triggered; 2020 COVID DD -58.3% net of 10bps/side turnover"
+      }
+    },
+    {
+      "strategy_id": "ql_73_yield_curve_regime",
+      "quantleak_num": 73,
+      "name": "Treasury Yield Curve Slope 4-Quadrant Regime (Signal-Only Strip)",
+      "source_ref": "https://quantleak.zip/strategies#curve-steepener",
+      "priority": "P0",
+      "wave": "Wave 2",
+      "desk_target": "stock-trading-desk",
+      "module_role": "macro_indicator",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["fred_DGS2", "fred_DGS10", "fred_T10Y2Y", "fred_T10Y3M"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_READONLY_THERMOMETER_VERIFIED",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "FRED DGS2/T10Y2Y/T10Y3M + Yahoo ^TNX/^IRX NaN-safe 4-quadrant macro strip"
+      }
+    },
+    {
+      "strategy_id": "ql_46_dual_momentum_gem",
+      "quantleak_num": 46,
+      "name": "Dual Momentum GEM (2022 Inflation-Safe)",
+      "source_ref": "https://quantleak.zip/strategies#dual-momentum",
+      "priority": "P0",
+      "wave": "Wave 2",
+      "desk_target": "both",
+      "module_role": "regime_filter",
+      "mode": "off",
+      "enabled": false,
+      "markets": ["US"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["yahoo_SPY", "yahoo_VXUS", "yahoo_AGG", "yahoo_BIL", "yahoo_GLD", "yahoo_^IRX"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_1_OBSERVATION_ONLY_OOS_FAIL",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED_CODE_OOS_FAIL",
+        "paper_start_date": null,
+        "oos_note": "OOS Sharpe 0.26 / MaxDD 22.75% vs 60/40 0.51 / 12.30%; observation-only thermometer, mode=off"
+      }
+    },
+    {
+      "strategy_id": "ql_29_cross_asset_tsmom",
+      "quantleak_num": 29,
+      "name": "Cross-Asset Composite TSMOM & ETF Bear Gate",
+      "source_ref": "https://quantleak.zip/strategies#time-series-momentum",
+      "priority": "P0",
+      "wave": "Wave 2",
+      "desk_target": "both",
+      "module_role": "regime_filter",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj", "tbill_rf_rate"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_BEAR_FILTER_ONLY",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "US DD 2.58% / CN DD 8.26% via ~77% cash; Sharpe below 1/N -> ETF bear-gate only, not standalone allocator"
+      }
+    },
+    {
+      "strategy_id": "ql_27_adx_filter",
+      "quantleak_num": 27,
+      "name": "Wilder ADX(14) Trend Strength Filter",
+      "source_ref": "https://quantleak.zip/strategies#adx-trend-filter",
+      "priority": "P0",
+      "wave": "Wave 3",
+      "desk_target": "both",
+      "module_role": "regime_filter",
+      "mode": "off",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_1_OOS_BELOW_BAR",
+        "oos_t_stat": 2.41,
+        "oos_trade_count": 575,
+        "verifier_verdict": "ACCEPTED_CODE_BELOW_T3",
+        "paper_start_date": null,
+        "oos_note": "US PF 1.32 (t=2.41 < 3.0), CN PF 1.18 (t=0.71); kept off / diagnostic telemetry only"
+      }
+    },
+    {
+      "strategy_id": "ql_25_chandelier_supertrend",
+      "quantleak_num": 25,
+      "name": "One-Way Ratchet Chandelier Exit & Supertrend",
+      "source_ref": "https://quantleak.zip/strategies#atr-stop-and-supertrend",
+      "priority": "P0",
+      "wave": "Wave 3",
+      "desk_target": "stock-scout-desk",
+      "module_role": "trailing_stop",
+      "mode": "off",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_1_OOS_BELOW_BAR",
+        "oos_t_stat": 2.16,
+        "oos_trade_count": 836,
+        "verifier_verdict": "ACCEPTED_CODE_BELOW_T3",
+        "paper_start_date": null,
+        "oos_note": "One-way ratchet verified zero-lookahead; standalone exit t=2.16 US / -0.34 CN -> trade_plan reference only"
+      }
+    },
+    {
+      "strategy_id": "ql_37_z_avwap",
+      "quantleak_num": 37,
+      "name": "Volatility-Standardized Distance from AVWAP (Z-AVWAP)",
+      "source_ref": "https://quantleak.zip/strategies#distance-from-vwap",
+      "priority": "P0",
+      "wave": "Wave 3",
+      "desk_target": "stock-scout-desk",
+      "module_role": "entry_signal",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_1_SHADOW_DIAGNOSTIC",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "Zero-lookahead Z-AVWAP distance exposed in trade_plan for Shadow tracking"
+      }
+    },
+    {
+      "strategy_id": "ql_28_keltner_squeeze",
+      "quantleak_num": 28,
+      "name": "Keltner Channel (20, 1.5) Squeeze Component",
+      "source_ref": "https://quantleak.zip/strategies#keltner-breakout",
+      "priority": "P0",
+      "wave": "Wave 3",
+      "desk_target": "stock-scout-desk",
+      "module_role": "entry_signal",
+      "mode": "off",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_1_OOS_FAIL",
+        "oos_t_stat": 0.95,
+        "oos_trade_count": 98,
+        "verifier_verdict": "ACCEPTED_CODE_OOS_FAIL",
+        "paper_start_date": null,
+        "oos_note": "US N=98 t=0.95, CN N=38 t=-1.29 -> kept off"
+      }
+    },
+    {
+      "strategy_id": "ql_31_bollinger_squeeze_overheat",
+      "quantleak_num": 31,
+      "name": "Bollinger Bands (20, 2.0) Squeeze & Upper-Band Overheat Guard",
+      "source_ref": "https://quantleak.zip/strategies#bollinger-bands",
+      "priority": "P0",
+      "wave": "Wave 3",
+      "desk_target": "stock-scout-desk",
+      "module_role": "hard_veto",
+      "mode": "off",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_1_OOS_FAIL",
+        "oos_t_stat": 0.95,
+        "oos_trade_count": 98,
+        "verifier_verdict": "ACCEPTED_CODE_OOS_FAIL",
+        "paper_start_date": null,
+        "oos_note": "Exact BB20/KC20 squeeze & overheat telemetry verified; standalone breakout below bar -> kept off"
+      }
+    },
+    {
+      "strategy_id": "ql_24_donchian_breakout",
+      "quantleak_num": 24,
+      "name": "Lagged Donchian Breakout (20D/55D Entry, 10D/20D Exit)",
+      "source_ref": "https://quantleak.zip/strategies#donchian-breakout",
+      "priority": "P0",
+      "wave": "Wave 3",
+      "desk_target": "stock-scout-desk",
+      "module_role": "entry_signal",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_OOS_PASS_US_ONLY",
+        "oos_t_stat": 4.10,
+        "oos_trade_count": 710,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "US + Ice-God Veto PASS (N=710, WR=49.7%, AvgNet=+1.353%, PF=1.50, t=4.10); CN FAIL (t=0.59) -> US Shadow candidate only"
+      }
+    },
+    {
+      "strategy_id": "ql_38_xsec_mom_12_1",
+      "quantleak_num": 38,
+      "name": "Cross-Sectional Momentum (12-1) + DM Crash Switch",
+      "source_ref": "https://quantleak.zip/strategies#cross-sectional-momentum",
+      "priority": "P0",
+      "wave": "Wave 4",
+      "desk_target": "stock-scout-desk",
+      "module_role": "factor_score",
+      "mode": "off",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj", "universe_cross_section"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_1_OOS_FAIL",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED_CODE_OOS_FAIL",
+        "paper_start_date": null,
+        "oos_note": "Zero-lookahead OOS US Sharpe 1.13 vs EW 1.44, CN Sharpe 0.28 vs EW 0.50 -> kept off"
+      }
+    },
+    {
+      "strategy_id": "ql_44_low_vol_ivol",
+      "quantleak_num": 44,
+      "name": "Low Volatility (252D) & Residual IVOL (60D)",
+      "source_ref": "https://quantleak.zip/strategies#low-volatility",
+      "priority": "P0",
+      "wave": "Wave 4",
+      "desk_target": "stock-scout-desk",
+      "module_role": "factor_score",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj", "benchmark_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_SHADOW_VERIFIED_CN_DEFENSIVE",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "CN Defensive Low Vol Sharpe 1.15 / MaxDD 8.30% vs EW 0.50 / 15.66%; top-10% IVOL veto cuts CN/US mom MaxDD"
+      }
+    },
+    {
+      "strategy_id": "ql_40_pead_sue_car",
+      "quantleak_num": 40,
+      "name": "PEAD Price-Standardized SUE & CAR[-1,+1]",
+      "source_ref": "https://quantleak.zip/strategies#post-earnings-drift",
+      "priority": "P0",
+      "wave": "Wave 4",
+      "desk_target": "stock-scout-desk",
+      "module_role": "entry_signal",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj", "pit_earnings_surprises"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_OOS_PASS_US_SURVIVORSHIP_CAVEAT",
+        "oos_t_stat": 4.09,
+        "oos_trade_count": 160,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "US T+2 open + 20bps: SUE+CAR N=240 t=3.94 PF=2.05; +GP/A N=160 WR=63.1% AvgNet=+2.473% PF=2.48 t=4.09 (US 103-stock survivorship caveat)"
+      }
+    },
+    {
+      "strategy_id": "ql_42_gross_profitability",
+      "quantleak_num": 42,
+      "name": "Gross Profitability (GP/A) Quality Overlay",
+      "source_ref": "https://quantleak.zip/strategies#gross-profitability",
+      "priority": "P0",
+      "wave": "Wave 4",
+      "desk_target": "stock-scout-desk",
+      "module_role": "factor_score",
+      "mode": "shadow",
+      "enabled": false,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["pit_sec_quarterly", "pit_sina_quarterly"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "STAGE_2_SHADOW_VERIFIED_OVERLAY",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "ACCEPTED",
+        "paper_start_date": null,
+        "oos_note": "US tiered GP/A->OP/A->ROE (US_FIN/UTIL/ENERGY exempt) lifts US PEAD PF 2.05->2.48; CN Phase 1 uses CFO/Assets+ROA proxy"
+      }
+    },
+    {
+      "strategy_id": "ql_49_equal_weight_1n",
+      "quantleak_num": 49,
+      "name": "Equal Weight (1/N) Null Benchmark",
+      "source_ref": "https://quantleak.zip/strategies#equal-weight",
+      "priority": "P3",
+      "wave": "Wave 0",
+      "desk_target": "both",
+      "module_role": "benchmark_only",
+      "mode": "active",
+      "enabled": true,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "BENCHMARK_BASELINE",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "NOT_APPLICABLE",
+        "paper_start_date": null
+      }
+    },
+    {
+      "strategy_id": "ql_50_sixty_forty",
+      "quantleak_num": 50,
+      "name": "Sixty-Forty (60/40) Benchmark",
+      "source_ref": "https://quantleak.zip/strategies#sixty-forty",
+      "priority": "P3",
+      "wave": "Wave 0",
+      "desk_target": "both",
+      "module_role": "benchmark_only",
+      "mode": "active",
+      "enabled": true,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "BENCHMARK_BASELINE",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "NOT_APPLICABLE",
+        "paper_start_date": null
+      }
+    },
+    {
+      "strategy_id": "ql_21_sma200_benchmark",
+      "quantleak_num": 21,
+      "name": "SMA200 Trend Timing Null Benchmark",
+      "source_ref": "https://quantleak.zip/strategies#moving-average-cross",
+      "priority": "P3",
+      "wave": "Wave 0",
+      "desk_target": "both",
+      "module_role": "benchmark_only",
+      "mode": "active",
+      "enabled": true,
+      "markets": ["US", "CN"],
+      "causal_lag_bars": 1,
+      "data_dependencies": ["ohlcv_daily_adj"],
+      "friction_model": {
+        "us_roundtrip_bps": 20,
+        "cn_roundtrip_bps": 25,
+        "cn_min_commission_cny": 5,
+        "cn_t_plus_1": true
+      },
+      "risk_gate_compliance": {
+        "research_only_no_execution": true,
+        "crypto_excluded": true,
+        "max_leverage": 1.0,
+        "unbounded_short_risk": false
+      },
+      "ladder_status": {
+        "stage": "BENCHMARK_BASELINE",
+        "oos_t_stat": null,
+        "oos_trade_count": null,
+        "verifier_verdict": "NOT_APPLICABLE",
+        "paper_start_date": null
+      }
+    }
+  ]
+}

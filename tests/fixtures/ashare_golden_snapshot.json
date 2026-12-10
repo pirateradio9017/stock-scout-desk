@@ -1,0 +1,435 @@
+{
+  "recorded_at_cn": "2026-12-10T12:35:26+08:00",
+  "in_trading_hours": false,
+  "primary_source": "eastmoney",
+  "backup_source": "tencent",
+  "codes": [
+    "600519",
+    "000001",
+    "300750",
+    "688981",
+    "920001",
+    "002024"
+  ],
+  "primary_quotes": {
+    "000001": {
+      "code": "000001",
+      "name": "平安银行",
+      "board": "MAIN_10",
+      "status": "CLOSED",
+      "price": 12.03,
+      "prev_close": 12.08,
+      "pct_chg": -0.41,
+      "amount_cny": 747258193.15,
+      "volume_shares": 62096900,
+      "source": "eastmoney",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "002024": {
+      "code": "002024",
+      "name": "ST易购",
+      "board": "ST_5",
+      "status": "CLOSED",
+      "price": 1.03,
+      "prev_close": 1.02,
+      "pct_chg": 0.98,
+      "amount_cny": 13445826.21,
+      "volume_shares": 13062800,
+      "source": "eastmoney",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "300750": {
+      "code": "300750",
+      "name": "宁德时代",
+      "board": "GEM_STAR_20",
+      "status": "CLOSED",
+      "price": 203.86,
+      "prev_close": 199.58,
+      "pct_chg": 2.14,
+      "amount_cny": 5846256704.9,
+      "volume_shares": 28787700,
+      "source": "eastmoney",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "600519": {
+      "code": "600519",
+      "name": "贵州茅台",
+      "board": "MAIN_10",
+      "status": "CLOSED",
+      "price": 1526.51,
+      "prev_close": 1523.0,
+      "pct_chg": 0.23,
+      "amount_cny": 2802534553.0,
+      "volume_shares": 1835300,
+      "source": "eastmoney",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "688981": {
+      "code": "688981",
+      "name": "中芯国际",
+      "board": "GEM_STAR_20",
+      "status": "CLOSED",
+      "price": 132.8,
+      "prev_close": 130.5,
+      "pct_chg": 1.76,
+      "amount_cny": 4433562209.0,
+      "volume_shares": 33794500,
+      "source": "eastmoney",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "920001": {
+      "code": "920001",
+      "name": "纬达光电",
+      "board": "BSE_30",
+      "status": "CLOSED",
+      "price": 9.63,
+      "prev_close": 9.45,
+      "pct_chg": 1.9,
+      "amount_cny": 7914374.34,
+      "volume_shares": 826100,
+      "source": "eastmoney",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    }
+  },
+  "backup_quotes": {
+    "000001": {
+      "code": "000001",
+      "name": "平安银行",
+      "board": "MAIN_10",
+      "status": "CLOSED",
+      "price": 12.03,
+      "prev_close": 12.08,
+      "pct_chg": -0.41,
+      "amount_cny": 747260000.0,
+      "volume_shares": 62096900,
+      "source": "tencent",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "002024": {
+      "code": "002024",
+      "name": "ST易购",
+      "board": "ST_5",
+      "status": "CLOSED",
+      "price": 1.03,
+      "prev_close": 1.02,
+      "pct_chg": 0.98,
+      "amount_cny": 13450000.0,
+      "volume_shares": 13062800,
+      "source": "tencent",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "300750": {
+      "code": "300750",
+      "name": "宁德时代",
+      "board": "GEM_STAR_20",
+      "status": "CLOSED",
+      "price": 203.86,
+      "prev_close": 199.58,
+      "pct_chg": 2.14,
+      "amount_cny": 5846260000.0,
+      "volume_shares": 28787700,
+      "source": "tencent",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "600519": {
+      "code": "600519",
+      "name": "贵州茅台",
+      "board": "MAIN_10",
+      "status": "CLOSED",
+      "price": 1526.51,
+      "prev_close": 1523.0,
+      "pct_chg": 0.23,
+      "amount_cny": 2802530000.0,
+      "volume_shares": 1835300,
+      "source": "tencent",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "688981": {
+      "code": "688981",
+      "name": "中芯国际",
+      "board": "GEM_STAR_20",
+      "status": "CLOSED",
+      "price": 132.8,
+      "prev_close": 130.5,
+      "pct_chg": 1.76,
+      "amount_cny": 4433560000.0,
+      "volume_shares": 33794455,
+      "source": "tencent",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    },
+    "920001": {
+      "code": "920001",
+      "name": "纬达光电",
+      "board": "BSE_30",
+      "status": "CLOSED",
+      "price": 9.63,
+      "prev_close": 9.45,
+      "pct_chg": 1.9,
+      "amount_cny": 7914400.0,
+      "volume_shares": 826100,
+      "source": "tencent",
+      "as_of": "2026-12-10T12:35:26+08:00",
+      "is_new_listing": false
+    }
+  },
+  "boards": {
+    "industry_em": [
+      {
+        "board_code": "BK1599",
+        "name": "其他医疗服务",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 8.04,
+        "net_inflow_cny": 82174228.0,
+        "leader_name": "数字人",
+        "leader_pct_chg": 27.86
+      },
+      {
+        "board_code": "BK1326",
+        "name": "半导体设备",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 7.44,
+        "net_inflow_cny": 4321748224.0,
+        "leader_name": "北方华创",
+        "leader_pct_chg": 10.0
+      },
+      {
+        "board_code": "BK1325",
+        "name": "半导体材料",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 7.32,
+        "net_inflow_cny": 1593340288.0,
+        "leader_name": "臻宝科技",
+        "leader_pct_chg": 20.0
+      },
+      {
+        "board_code": "BK1563",
+        "name": "自然景区",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 6.16,
+        "net_inflow_cny": 270298019.0,
+        "leader_name": "峨眉山Ａ",
+        "leader_pct_chg": 9.98
+      },
+      {
+        "board_code": "BK1272",
+        "name": "旅游及景区",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 5.26,
+        "net_inflow_cny": 450091824.0,
+        "leader_name": "峨眉山Ａ",
+        "leader_pct_chg": 9.98
+      },
+      {
+        "board_code": "BK1562",
+        "name": "人工景区",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 5.24,
+        "net_inflow_cny": 115280604.0,
+        "leader_name": "云南旅游",
+        "leader_pct_chg": 8.6
+      },
+      {
+        "board_code": "BK1556",
+        "name": "教育运营及其他",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 5.0,
+        "net_inflow_cny": -139071.0,
+        "leader_name": "ST豆神",
+        "leader_pct_chg": 5.0
+      },
+      {
+        "board_code": "BK1500",
+        "name": "医美耗材",
+        "kind": "industry",
+        "source": "eastmoney_em",
+        "pct_chg": 4.88,
+        "net_inflow_cny": 41074470.0,
+        "leader_name": "爱美客",
+        "leader_pct_chg": 9.25
+      }
+    ],
+    "concept_em": [
+      {
+        "board_code": "BK1152",
+        "name": "高带宽内存",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 6.18,
+        "net_inflow_cny": 4498891264.0,
+        "leader_name": "北方华创",
+        "leader_pct_chg": 10.0
+      },
+      {
+        "board_code": "BK0935",
+        "name": "中芯概念",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 5.12,
+        "net_inflow_cny": 5408819968.0,
+        "leader_name": "快克智能",
+        "leader_pct_chg": 10.0
+      },
+      {
+        "board_code": "BK0485",
+        "name": "旅游酒店",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 5.0,
+        "net_inflow_cny": 653732544.0,
+        "leader_name": "西安饮食",
+        "leader_pct_chg": 10.07
+      },
+      {
+        "board_code": "BK1137",
+        "name": "存储芯片",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 4.79,
+        "net_inflow_cny": 9901672192.0,
+        "leader_name": "快克智能",
+        "leader_pct_chg": 10.0
+      },
+      {
+        "board_code": "BK1688",
+        "name": "大基金持股",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 4.78,
+        "net_inflow_cny": 4182788352.0,
+        "leader_name": "北方华创",
+        "leader_pct_chg": 10.0
+      },
+      {
+        "board_code": "BK1101",
+        "name": "先进封装",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 4.38,
+        "net_inflow_cny": 6983333632.0,
+        "leader_name": "快克智能",
+        "leader_pct_chg": 10.0
+      },
+      {
+        "board_code": "BK0884",
+        "name": "光刻机",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 4.23,
+        "net_inflow_cny": 2301644800.0,
+        "leader_name": "北方华创",
+        "leader_pct_chg": 10.0
+      },
+      {
+        "board_code": "BK0692",
+        "name": "旅游概念",
+        "kind": "concept",
+        "source": "eastmoney_em",
+        "pct_chg": 4.03,
+        "net_inflow_cny": 701771712.0,
+        "leader_name": "峨眉山Ａ",
+        "leader_pct_chg": 9.98
+      }
+    ],
+    "industry_ths": [
+      {
+        "board_code": "THS_IND_0",
+        "name": "旅游及酒店",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 5.25,
+        "net_inflow_cny": 501000000.0,
+        "leader_name": "西域旅游",
+        "leader_pct_chg": 16.44
+      },
+      {
+        "board_code": "THS_IND_1",
+        "name": "半导体",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 4.91,
+        "net_inflow_cny": 10670000000.0,
+        "leader_name": "托伦斯",
+        "leader_pct_chg": 20.0
+      },
+      {
+        "board_code": "THS_IND_2",
+        "name": "电子化学品",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 4.06,
+        "net_inflow_cny": 1326000000.0,
+        "leader_name": "中船特气",
+        "leader_pct_chg": 8.0
+      },
+      {
+        "board_code": "THS_IND_3",
+        "name": "白酒",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 3.88,
+        "net_inflow_cny": 722000000.0,
+        "leader_name": "酒鬼酒",
+        "leader_pct_chg": 10.02
+      },
+      {
+        "board_code": "THS_IND_4",
+        "name": "医疗服务",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 3.72,
+        "net_inflow_cny": 1375000000.0,
+        "leader_name": "数字人",
+        "leader_pct_chg": 27.86
+      },
+      {
+        "board_code": "THS_IND_5",
+        "name": "其他电子",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 3.5,
+        "net_inflow_cny": 1300000000.0,
+        "leader_name": "香农芯创",
+        "leader_pct_chg": 12.31
+      },
+      {
+        "board_code": "THS_IND_6",
+        "name": "食品加工制造",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 3.39,
+        "net_inflow_cny": 824000000.0,
+        "leader_name": "青海春天",
+        "leader_pct_chg": 10.08
+      },
+      {
+        "board_code": "THS_IND_7",
+        "name": "互联网电商",
+        "kind": "industry",
+        "source": "ths",
+        "pct_chg": 3.34,
+        "net_inflow_cny": 245000000.0,
+        "leader_name": "星徽股份",
+        "leader_pct_chg": 12.6
+      }
+    ],
+    "concept_ths": []
+  }
+}

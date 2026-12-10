@@ -1,0 +1,27 @@
+[Unit]
+Description=Stock Scout Desk (Always-On Local/VPS Quant Research Terminal)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stockscout
+Group=stockdesk
+SupplementaryGroups=stockdesk
+WorkingDirectory=/opt/stock-scout-desk
+Environment=SCOUT_DEPLOY_MODE=cloud
+Environment=TQDM_DISABLE=1
+EnvironmentFile=/opt/stock-scout-desk/.env
+ExecStart=/opt/stock-scout-desk/.venv/bin/python /opt/stock-scout-desk/backend/server.py --host 127.0.0.1 --port 8799
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+MemoryHigh=780M
+MemoryMax=950M
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=stock-scout-desk
+
+[Install]
+WantedBy=multi-user.target
