@@ -3469,6 +3469,7 @@
           .replace(/\bRISK_ON\b/g, "顺风进攻")
           .replace(/\bSELECTIVE\b/g, "震荡精选")
           .replace(/\bDEFENSIVE\b/g, "逆风防守")
+          .replace(/\bSTOP_BREACH_PENDING\b/g, "刺破止损·待确认")
           .replace(/\bBUY_NOW\b/g, "可分批买")
           .replace(/\bBUY_BREAKOUT\b/g, "等突破买")
           .replace(/\bWAIT_PULLBACK\b/g, "好票等回踩")
@@ -8501,7 +8502,7 @@
           ? (() => {
               const phaseLbl = intradayPriorUnretained[0].prior_phase_label || "早盘预选";
               const namesTxt = intradayPriorUnretained.map((r) => `${r.symbol} ${r.name || ""}`.trim()).join("、");
-              const ipToneOf = (st) => st === "EXIT_STOP_OR_VETO" ? "tone-terra" : (st === "HOLD_OUT_OF_ZONE" ? "tone-ochre" : (st === "HOLD_HEALTHY" ? "tone-sage" : "tone-slate"));
+              const ipToneOf = (st) => st === "EXIT_STOP_OR_VETO" ? "tone-terra" : ((st === "HOLD_OUT_OF_ZONE" || st === "STOP_BREACH_PENDING") ? "tone-ochre" : (st === "HOLD_HEALTHY" ? "tone-sage" : "tone-slate"));
               return `
                 <details class="intraday-prior-box" open>
                   <summary>
@@ -8610,9 +8611,9 @@
         const incSrcDate = String(snap.incumbent_source_date || (incTrackList[0] && incTrackList[0].prev_date) || "").slice(5, 10);
         const incTrackSection = incTrackList.length
           ? (() => {
-              const okC = incTrackList.filter((it) => ["HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH"].includes(it.status)).length;
+              const okC = incTrackList.filter((it) => ["HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH", "STOP_BREACH_PENDING"].includes(it.status)).length;
               const exC = incTrackList.length - okC;
-              const incToneOf = (st) => st === "HOLD_HEALTHY" ? "tone-sage" : (st === "HOLD_TRIM" ? "tone-ochre" : (st === "HOLD_WATCH" ? "tone-slate" : "tone-terra"));
+              const incToneOf = (st) => st === "HOLD_HEALTHY" ? "tone-sage" : ((st === "HOLD_TRIM" || st === "STOP_BREACH_PENDING") ? "tone-ochre" : (st === "HOLD_WATCH" ? "tone-slate" : "tone-terra"));
               return `
             <section class="card archive-card" id="picksIncumbentSec">
               <details class="archive-fold" open>

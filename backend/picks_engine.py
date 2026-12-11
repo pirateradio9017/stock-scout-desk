@@ -76,6 +76,10 @@ from backend.cn_l0_snapshot import (  # noqa: E402
     fetch_cn_l0_snapshot_and_thermometer,
     get_cached_cn_l0_thermometer,
 )
+from backend.holding_lifecycle import (  # noqa: E402
+    evaluate_holding_lifecycle_state,
+    overlay_persisted_lifecycle_on_snapshot,
+)
 from backend.strategy_pods import (  # noqa: E402
     adapt_to_scout_ssot_payload,
     build_sector_rrg_map_from_frames,
@@ -1923,6 +1927,10 @@ def _apply_pre_shortlist_regime_and_dual_track(
 def _build_cn_incumbent_tracking(
     prev_snapshot: dict[str, Any] | None,
     enriched_map: dict[str, dict[str, Any]],
+    *,
+    trade_date: str = "",
+    now_utc: datetime | None = None,
+    is_intraday_live: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Decouple CN prior-trading-day holding tracking from today's fresh new-buy top_picks."""
     prev_top = [
@@ -1967,48 +1975,58 @@ def _build_cn_incumbent_tracking(
             cur_score = None
             evicted_rows.append({"symbol": sym, "name": p_it.get("name") or sym, "reason": note})
         else:
-            cur_px = float((cand.get("trade_plan") or {}).get("price") or 0.0)
+            tp_c_inc = cand.get("trade_plan") or {}
+            cur_px = float(tp_c_inc.get("price") or 0.0)
             chg_since = round((cur_px / prev_px - 1.0) * 100.0, 2) if (prev_px > 0 and cur_px > 0) else None
             cur_tier = cand.get("conviction_tier")
             cur_score = cand.get("conviction_score")
-            ok, reason = _is_incumbent_still_healthy(cand, p_it, "CN")
-            if ok:
-                status = "HOLD_HEALTHY"
-                status_cn = "继续持有/跟踪"
-                note = f"结构健康({cur_tier}级 {cur_score}分)，防守参考 ¥{cand['trade_plan']['stop_loss']}"
-                healthy_syms.append(sym)
-            elif (
-                not (cand.get("veto") or {}).get("ice_veto")
-                and not (cand.get("veto") or {}).get("blacklist_veto")
-                and str(cur_tier or "") != "D"
-                and not (prev_stop > 0 and cur_px > 0 and cur_px <= prev_stop)
-                and (is_single_day_chase_gated(cand, "CN") or is_multi_day_chase_gated(cand, "CN") or is_overheat_gated(cand) or is_supply_fade_gated(cand) or is_cn_tail_spike_gated(cand))
-            ):
-                status = "HOLD_TRIM"
-                status_cn = "冲高分批止盈(勿新追)"
-                note = f"已有持仓可沿移动止损持有/分批兑现（新开仓因{reason}不新追 · 当前{cur_tier}级 {cur_score}分）"
-                healthy_syms.append(sym)
-            elif (
-                not (cand.get("veto") or {}).get("ice_veto")
-                and not (cand.get("veto") or {}).get("blacklist_veto")
-                and str(cur_tier or "") == "C"
-                and not is_sharp_drop_gated(cand)
-                and not is_cn_event_severe_gated(cand)[0]
-                and not (prev_stop > 0 and cur_px > 0 and cur_px <= prev_stop)
-            ):
-                status = "HOLD_WATCH"
-                status_cn = "转弱观察(守止损)"
-                note = f"动能转弱({cur_tier}级 {cur_score}分，{reason})，未破原止损 ¥{prev_stop:.2f} 暂观察不加仓"
+            veto_c_inc = cand.get("veto") or {}
+            ind_c_inc = cand.get("indicators") or {}
+            atr_v_cn = float(ind_c_inc.get("atr14") or 0.0)
+            atr_pct_cn = (atr_v_cn / cur_px) if (atr_v_cn > 0 and cur_px > 0) else None
+            cn_sev_flag, cn_sev_msg = is_cn_event_severe_gated(cand)
+            _, reason_raw_cn = _is_incumbent_still_healthy(cand, p_it, "CN")
+            dec_cn = evaluate_holding_lifecycle_state(
+                market="CN",
+                symbol=sym,
+                scope="INCUMBENT",
+                current_price=cur_px,
+                stop_loss=prev_stop,
+                new_stop_loss=float(tp_c_inc.get("stop_loss") or prev_stop),
+                asset_class=str(cand.get("asset_class") or p_it.get("asset_class") or "equity"),
+                atr_pct=atr_pct_cn,
+                conviction_tier=str(cur_tier or ""),
+                conviction_score=cur_score,
+                net_rr=cand.get("net_reward_risk"),
+                blacklist_veto=bool(veto_c_inc.get("blacklist_veto")),
+                cn_event_severe=cn_sev_flag,
+                cn_event_reason=cn_sev_msg,
+                chase_hot=bool(
+                    is_single_day_chase_gated(cand, "CN")
+                    or is_multi_day_chase_gated(cand, "CN")
+                    or is_overheat_gated(cand)
+                ),
+                fade_or_tail=bool(is_supply_fade_gated(cand) or is_cn_tail_spike_gated(cand)),
+                ice_veto=bool(veto_c_inc.get("ice_veto")),
+                sharp_drop=is_sharp_drop_gated(cand),
+                imminent_earnings_2d=is_imminent_earnings_gate(cand.get("event_risk"), max_days=2),
+                reason_hint=_clean_text(reason_raw_cn),
+                trade_date=trade_date,
+                now_utc=now_utc,
+                is_intraday_live=is_intraday_live,
+                persist_state=bool(trade_date),
+            )
+            status = dec_cn.status
+            status_cn = dec_cn.status_cn
+            note = dec_cn.note
+            if status in {"HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH", "STOP_BREACH_PENDING"}:
                 healthy_syms.append(sym)
             else:
-                status = "EXIT_STOP_OR_VETO"
-                status_cn = "触发风控/止损离场"
-                note = reason
                 evicted_rows.append(
                     {
                         "symbol": sym,
                         "name": cand.get("name") or p_it.get("name") or sym,
-                        "reason": reason,
+                        "reason": note,
                         "prev_score": p_it.get("conviction_score"),
                         "new_score": cur_score,
                     }
@@ -2054,6 +2072,10 @@ def _build_cn_incumbent_tracking(
 def _build_us_incumbent_tracking(
     prev_snapshot: dict[str, Any] | None,
     enriched_map: dict[str, dict[str, Any]],
+    *,
+    trade_date: str = "",
+    now_utc: datetime | None = None,
+    is_intraday_live: bool = False,
 ) -> list[dict[str, Any]]:
     """Build prior-trading-day US holding tracking rows (strictly date < today) for Zone 3."""
     prev_top = [
@@ -2080,45 +2102,49 @@ def _build_us_incumbent_tracking(
             cur_tier = None
             cur_score = None
         else:
-            cur_px = float((cand.get("trade_plan") or {}).get("price") or 0.0)
+            tp_u_inc = cand.get("trade_plan") or {}
+            cur_px = float(tp_u_inc.get("price") or 0.0)
             chg_since = round((cur_px / prev_px - 1.0) * 100.0, 2) if (prev_px > 0 and cur_px > 0) else None
             cur_tier = cand.get("conviction_tier")
             cur_score = cand.get("conviction_score")
-            ok, reason = _is_incumbent_still_healthy(cand, p_it, "US")
-            if ok:
-                status = "HOLD_HEALTHY"
-                status_cn = "继续持有/跟踪"
-                note = f"结构健康({cur_tier}级 {cur_score}分)，防守参考 ${cand['trade_plan']['stop_loss']}"
-            elif (
-                not (cand.get("veto") or {}).get("ice_veto")
-                and not (cand.get("veto") or {}).get("blacklist_veto")
-                and str(cur_tier or "") != "D"
-                and not (prev_stop > 0 and cur_px > 0 and cur_px <= prev_stop)
-                and (
+            veto_u_inc = cand.get("veto") or {}
+            ext_g_inc = cand.get("extended_guard") or {}
+            ind_u_inc = cand.get("indicators") or {}
+            atr_v_us = float(ind_u_inc.get("atr14") or 0.0)
+            atr_pct_us = (atr_v_us / cur_px) if (atr_v_us > 0 and cur_px > 0) else None
+            _, reason_raw_us = _is_incumbent_still_healthy(cand, p_it, "US")
+            dec_us = evaluate_holding_lifecycle_state(
+                market="US",
+                symbol=sym,
+                scope="INCUMBENT",
+                current_price=cur_px,
+                stop_loss=prev_stop,
+                new_stop_loss=float(tp_u_inc.get("stop_loss") or prev_stop),
+                asset_class=str(cand.get("asset_class") or p_it.get("asset_class") or "equity"),
+                atr_pct=atr_pct_us,
+                conviction_tier=str(cur_tier or ""),
+                conviction_score=cur_score,
+                net_rr=cand.get("net_reward_risk"),
+                blacklist_veto=bool(veto_u_inc.get("blacklist_veto")),
+                ext_gap_below_stop=bool(ext_g_inc.get("code") == "EXT_GAP_BELOW_STOP"),
+                chase_hot=bool(
                     is_single_day_chase_gated(cand, "US")
                     or is_multi_day_chase_gated(cand, "US")
-                    or is_overheat_gated(cand)
-                    or is_supply_fade_gated(cand)
-                )
-            ):
-                status = "HOLD_TRIM"
-                status_cn = "冲高分批止盈(勿新追)"
-                note = f"已有持仓可沿移动止损持有/分批兑现（新开仓因{reason}不新追 · 当前{cur_tier}级 {cur_score}分）"
-            elif (
-                not (cand.get("veto") or {}).get("ice_veto")
-                and not (cand.get("veto") or {}).get("blacklist_veto")
-                and str(cur_tier or "") == "C"
-                and not is_sharp_drop_gated(cand)
-                and not is_imminent_earnings_gate(cand.get("event_risk"), max_days=2)
-                and not (prev_stop > 0 and cur_px > 0 and cur_px <= prev_stop)
-            ):
-                status = "HOLD_WATCH"
-                status_cn = "转弱观察(守止损)"
-                note = f"动能转弱({cur_tier}级 {cur_score}分，{reason})，未破原止损 ${prev_stop:.2f} 暂观察不加仓"
-            else:
-                status = "EXIT_STOP_OR_VETO"
-                status_cn = "触发风控/止损离场"
-                note = reason
+                    or is_overheat_gated(cand, ext_g_inc)
+                ),
+                fade_or_tail=is_supply_fade_gated(cand),
+                ice_veto=bool(veto_u_inc.get("ice_veto")),
+                sharp_drop=is_sharp_drop_gated(cand),
+                imminent_earnings_2d=is_imminent_earnings_gate(cand.get("event_risk"), max_days=2),
+                reason_hint=_clean_text(reason_raw_us),
+                trade_date=trade_date,
+                now_utc=now_utc,
+                is_intraday_live=is_intraday_live,
+                persist_state=bool(trade_date),
+            )
+            status = dec_us.status
+            status_cn = dec_us.status_cn
+            note = dec_us.note
         tracking_rows.append(
             {
                 "symbol": sym,
@@ -2720,10 +2746,29 @@ def _reconcile_same_screen_tracking(
                 if prev_px > 0.0:
                     row["chg_since_prev_pct"] = round((sp_px / prev_px - 1.0) * 100.0, 2)
                 prev_stop = float(row.get("prev_stop") or 0.0)
-                if prev_stop > 0.0 and sp_px <= prev_stop and row.get("status") != "EXIT_STOP_OR_VETO":
-                    row["status"] = "EXIT_STOP_OR_VETO"
-                    row["status_cn"] = "触发风控/止损离场"
-                    row["note"] = f"现价 {cur_sym}{sp_px:.2f} 跌破原止损位 {cur_sym}{prev_stop:.2f}，按纪律止损离场"
+                if (
+                    prev_stop > 0.0
+                    and sp_px <= prev_stop
+                    and row.get("status") not in {"EXIT_STOP_OR_VETO", "STOP_BREACH_PENDING"}
+                    and not row.get("latched_exit")
+                ):
+                    snap_td_r = str(snapshot.get("date") or "")[:10]
+                    dec_sp_inc = evaluate_holding_lifecycle_state(
+                        market=mkt,
+                        symbol=sym_u,
+                        scope="INCUMBENT",
+                        current_price=sp_px,
+                        stop_loss=prev_stop,
+                        asset_class=str(row.get("asset_class") or "equity"),
+                        conviction_tier=str(row.get("conviction_tier") or ""),
+                        conviction_score=row.get("conviction_score"),
+                        prior_status=str(row.get("status") or ""),
+                        trade_date=snap_td_r,
+                        persist_state=False,
+                    )
+                    row["status"] = dec_sp_inc.status
+                    row["status_cn"] = dec_sp_inc.status_cn
+                    row["note"] = dec_sp_inc.note
 
         for row in ip_list:
             if not isinstance(row, dict) or not row.get("symbol") or row.get("live_synced_at"):
@@ -2737,10 +2782,29 @@ def _reconcile_same_screen_tracking(
                 if prior_px > 0.0:
                     row["chg_since_prior_pct"] = round((sp_px / prior_px - 1.0) * 100.0, 2)
                 prior_stop = float(row.get("prior_stop") or 0.0)
-                if prior_stop > 0.0 and sp_px <= prior_stop and row.get("status") != "EXIT_STOP_OR_VETO":
-                    row["status"] = "EXIT_STOP_OR_VETO"
-                    row["status_cn"] = "触发止损/风控退出"
-                    row["note"] = f"现价 {cur_sym}{sp_px:.2f} 跌破早盘止损 {cur_sym}{prior_stop:.2f}，按纪律止损离场"
+                if (
+                    prior_stop > 0.0
+                    and sp_px <= prior_stop
+                    and row.get("status") not in {"EXIT_STOP_OR_VETO", "STOP_BREACH_PENDING"}
+                    and not row.get("latched_exit")
+                ):
+                    snap_td_ip = str(snapshot.get("date") or "")[:10]
+                    dec_sp_ip = evaluate_holding_lifecycle_state(
+                        market=mkt,
+                        symbol=sym_u,
+                        scope="INTRADAY_PRIOR",
+                        current_price=sp_px,
+                        stop_loss=prior_stop,
+                        asset_class=str(row.get("asset_class") or "equity"),
+                        conviction_tier=str(row.get("conviction_tier") or ""),
+                        conviction_score=row.get("conviction_score"),
+                        prior_status=str(row.get("status") or ""),
+                        trade_date=snap_td_ip,
+                        persist_state=False,
+                    )
+                    row["status"] = dec_sp_ip.status
+                    row["status_cn"] = dec_sp_ip.status_cn
+                    row["note"] = dec_sp_ip.note
 
     # 2. Cross-card reconciliation for symbols visible in BOTH sections simultaneously
     inc_by_sym = {
@@ -2866,64 +2930,73 @@ def _build_intraday_prior_picks(
 
         rr_only_cap = False
         rr_only_reason = ""
-        if retained:
-            st_code = "RETAINED"
-            st_cn = "本批续选保留"
-            note = f"本批继续入选核心推票（实时 {cur_tier}级 {cur_score or '--'}分），原止损参考 {cur_sym}{prior_stop:.2f}"
-        elif isinstance(cand, dict):
-            veto_c = cand.get("veto") or {}
-            gate_rs = list(cand.get("hard_gate_reasons") or [])
-            hard_bad = bool(
-                (prior_stop > 0 and cur_px > 0 and cur_px <= prior_stop)
-                or veto_c.get("ice_veto")
-                or veto_c.get("blacklist_veto")
-                or cur_tier == "D"
-                or cand.get("category") == "avoid"
-                or (mkt == "CN" and is_cn_event_severe_gated(cand)[0])
-                or is_sharp_drop_gated(cand)
-            )
+        if retained or isinstance(cand, dict):
+            veto_c = (cand or {}).get("veto") or {} if isinstance(cand, dict) else {}
+            gate_rs = list((cand or {}).get("hard_gate_reasons") or []) if isinstance(cand, dict) else []
+            cn_sev_ip, cn_sev_msg_ip = is_cn_event_severe_gated(cand) if (mkt == "CN" and isinstance(cand, dict)) else (False, "")
             chase_hot = bool(
-                is_single_day_chase_gated(cand, mkt)
-                or is_multi_day_chase_gated(cand, mkt)
-                or is_overheat_gated(cand)
+                isinstance(cand, dict)
+                and (
+                    is_single_day_chase_gated(cand, mkt)
+                    or is_multi_day_chase_gated(cand, mkt)
+                    or is_overheat_gated(cand)
+                )
             )
             fade_or_tail = bool(
-                is_supply_fade_gated(cand)
-                or (mkt == "CN" and is_cn_tail_spike_gated(cand))
+                isinstance(cand, dict)
+                and (
+                    is_supply_fade_gated(cand)
+                    or (mkt == "CN" and is_cn_tail_spike_gated(cand))
+                )
             )
-            rr_only_cap = bool(not hard_bad and not chase_hot and not fade_or_tail and cur_tier == "C" and _is_rr_or_plan_only_cap(gate_rs))
-            if hard_bad:
-                st_code = "EXIT_STOP_OR_VETO"
-                st_cn = "触发止损/风控退出"
-                if prior_stop > 0 and cur_px > 0 and cur_px <= prior_stop:
-                    note = f"现价 {cur_sym}{cur_px:.2f} 跌破早盘止损 {cur_sym}{prior_stop:.2f}，按纪律止损离场"
-                else:
-                    r0 = (veto_c.get("ice_reasons") or gate_rs or ["触发盘中风控否决"])[0]
-                    note = f"{_clean_text(str(r0))}（实时 {cur_tier}级 {cur_score or '--'}分），已移出新开仓榜"
-            elif chase_hot:
-                st_code = "HOLD_OUT_OF_ZONE"
-                st_cn = "已涨超买区·勿新追"
-                r0 = gate_rs[0] if gate_rs else "触发防追高门控"
-                note = f"因{_clean_text(str(r0))}未续选新开仓（结构未破，实时 {cur_tier}级 {cur_score or '--'}分）；已买者守原止损 {cur_sym}{prior_stop:.2f}"
-            elif fade_or_tail:
-                st_code = "HOLD_WATCH"
-                st_cn = "冲高回落/尾盘警戒" if is_tail_session_window(mkt) else "盘中冲高回落/VWAP警戒"
-                r0 = (veto_c.get("supply_fade_reasons") or gate_rs or [st_cn])[0]
-                note = f"{_clean_text(str(r0))}，未续选新开仓；已买者守原止损 {cur_sym}{prior_stop:.2f} 观察承接"
-            elif cur_tier in ("A", "B"):
-                st_code = "HOLD_HEALTHY"
-                st_cn = "结构健康·轮换让位"
-                note = f"未触发风控（实时 {cur_tier}级 {cur_score or '--'}分），因本批组合名额/赔率排序轮换未续选；已买者守原止损 {cur_sym}{prior_stop:.2f}"
-            elif rr_only_cap:
-                st_code = "HOLD_WATCH"
-                st_cn = "新买赔率偏紧·守原止损"
+            ice_flag_ip = bool(veto_c.get("ice_veto"))
+            bl_flag_ip = bool(veto_c.get("blacklist_veto"))
+            sharp_ip = bool(isinstance(cand, dict) and is_sharp_drop_gated(cand))
+            rr_only_cap = bool(
+                not retained
+                and not (prior_stop > 0 and cur_px > 0 and cur_px <= prior_stop)
+                and not bl_flag_ip
+                and not cn_sev_ip
+                and not ice_flag_ip
+                and not sharp_ip
+                and not chase_hot
+                and not fade_or_tail
+                and cur_tier == "C"
+                and _is_rr_or_plan_only_cap(gate_rs)
+            )
+            if rr_only_cap and gate_rs:
                 rr_only_reason = _extract_rr_plan_reason_snippet(gate_rs[0])
-                note = f"结构未破，仅新开仓{rr_only_reason}未续选（实时 {cur_tier}级 {cur_score or '--'}分）；已买者守原止损 {cur_sym}{prior_stop:.2f} 暂不加仓"
-            else:
-                st_code = "HOLD_WATCH"
-                st_cn = "动能转弱·守止损"
-                r0 = gate_rs[0] if gate_rs else "动能转弱降级观察"
-                note = f"{_clean_text(str(r0))}（实时 {cur_tier}级 {cur_score or '--'}分）；未破原止损 {cur_sym}{prior_stop:.2f} 暂观察不加仓"
+            raw_hint_ip = (
+                (veto_c.get("supply_fade_reasons") or [None])[0]
+                or (veto_c.get("ice_reasons") or [None])[0]
+                or (gate_rs[0] if gate_rs else "")
+            )
+            dec_ip = evaluate_holding_lifecycle_state(
+                market=mkt,
+                symbol=sym,
+                scope="INTRADAY_PRIOR",
+                current_price=cur_px,
+                stop_loss=prior_stop,
+                asset_class=str((cand or p_it).get("asset_class") or "equity"),
+                conviction_tier=cur_tier,
+                conviction_score=cur_score,
+                blacklist_veto=bl_flag_ip,
+                cn_event_severe=cn_sev_ip,
+                cn_event_reason=cn_sev_msg_ip,
+                chase_hot=chase_hot,
+                fade_or_tail=fade_or_tail,
+                is_tail_window=is_tail_session_window(mkt),
+                ice_veto=ice_flag_ip,
+                sharp_drop=sharp_ip,
+                retained_in_current=retained,
+                rr_or_plan_only_cap=rr_only_cap,
+                rr_or_plan_reason=rr_only_reason,
+                reason_hint=_clean_text(str(raw_hint_ip or "")),
+                persist_state=False,
+            )
+            st_code = dec_ip.status
+            st_cn = dec_ip.status_cn
+            note = dec_ip.note
         else:
             st_code = "HOLD_WATCH"
             st_cn = "未续选·守原止损"
@@ -4337,9 +4410,13 @@ def _run_daily_picks_locked(
                 macro_budget_pct=macro_budget_pct,
                 latest_market_date=latest_mkt_date if live else None,
             )
+            sess_inc_cn = is_market_live_intraday("CN") if live else {"is_intraday": False}
             incumbent_tracking, anchor_stability = _build_cn_incumbent_tracking(
                 prev_snapshot if apply_hysteresis else None,
                 enriched_map,
+                trade_date=(latest_mkt_date or datetime.now(TZ_CN).strftime("%Y-%m-%d")) if live else "",
+                now_utc=datetime.now(timezone.utc) if live else None,
+                is_intraday_live=bool(live and sess_inc_cn.get("is_intraday")),
             )
             for it in selected_picks:
                 it["anchor_retained"] = False
@@ -4360,9 +4437,13 @@ def _run_daily_picks_locked(
                 market=mkt,
                 max_picks=n,
             )
+            us_is_reg_now = bool(live and us_sess and us_sess.get("session") == "REGULAR")
             incumbent_tracking = _build_us_incumbent_tracking(
                 prev_day_snapshot if apply_hysteresis else None,
                 enriched_map,
+                trade_date=(latest_mkt_date or datetime.now(TZ_CN).strftime("%Y-%m-%d")) if live else "",
+                now_utc=datetime.now(timezone.utc) if live else None,
+                is_intraday_live=us_is_reg_now,
             )
         # Resolve optional dated account drawdown from config (None -> honest DATA_UNAVAILABLE, never fake 0.0)
         acct_dd_raw = cfg.get("account_drawdown_pct")
@@ -6949,9 +7030,9 @@ def refresh_snapshot_live_integrity(
                 kept.append(it)
         snapshot[list_key] = kept
 
-    # Single Source of Truth: re-sync EVERY incumbent_tracking row (CN & US) from live_eval_map so top alerts & holding table NEVER contradict!
+    # Single Source of Truth: re-sync EVERY incumbent_tracking row (CN & US) via `evaluate_holding_lifecycle_state`
+    is_intraday_li = bool(sess_info.get("is_intraday")) if mkt == "CN" else True
     if isinstance(snapshot.get("incumbent_tracking"), list) and snapshot["incumbent_tracking"]:
-        cur_sym_inc = "$" if mkt == "US" else "¥"
         synced_rows: list[dict[str, Any]] = []
         retained_cnt = 0
         evicted_cnt = 0
@@ -6963,6 +7044,8 @@ def refresh_snapshot_live_integrity(
             ev = live_eval_map.get(sym_u)
             if ev is not None:
                 tp_ev = ev["tp"]
+                diag_ev = ev["diag"]
+                ind_ev = diag_ev.get("indicators") or {}
                 live_px = float(tp_ev.get("price") or 0.0)
                 prev_px = float(r_upd.get("prev_price") or 0.0)
                 prev_stop = float(r_upd.get("prev_stop") or 0.0)
@@ -6970,55 +7053,60 @@ def refresh_snapshot_live_integrity(
                 cur_tier = ev["conv_tier"]
                 cur_score = ev["conv_score"]
                 veto_ev = ev["veto"]
-                hard_bad = bool(
-                    (prev_stop > 0 and live_px > 0 and live_px <= prev_stop)
-                    or veto_ev.get("ice_veto")
-                    or veto_ev.get("blacklist_veto")
-                    or cur_tier == "D"
-                    or ev["category"] == "avoid"
-                    or (mkt == "CN" and ev.get("cn_ev_severe"))
-                    or (mkt == "US" and ev.get("imminent_2d"))
-                    or ev.get("sharp_drop")
+                atr_v_li = float(ind_ev.get("atr14") or 0.0)
+                atr_pct_li = (atr_v_li / live_px) if (atr_v_li > 0 and live_px > 0) else None
+                hint_li = (
+                    (veto_ev.get("supply_fade_reasons") or [None])[0]
+                    or (veto_ev.get("ice_reasons") or [None])[0]
+                    or ((ev.get("gate_reasons") or [None])[0])
+                    or ""
                 )
-                chase_or_hot = bool(
-                    ev.get("single_day_chase")
-                    or ev.get("multi_day_chase")
-                    or ev.get("overheat")
-                    or ev.get("supply_fade")
-                    or (mkt == "CN" and ev.get("cn_tail_spike"))
+                dec_li = evaluate_holding_lifecycle_state(
+                    market=mkt,
+                    symbol=sym_u,
+                    scope="INCUMBENT",
+                    current_price=live_px,
+                    stop_loss=prev_stop,
+                    new_stop_loss=float(tp_ev.get("stop_loss") or prev_stop),
+                    asset_class=str(r_upd.get("asset_class") or diag_ev.get("asset_class") or "equity"),
+                    atr_pct=atr_pct_li,
+                    conviction_tier=str(cur_tier or ""),
+                    conviction_score=cur_score,
+                    net_rr=ev.get("net_rr"),
+                    blacklist_veto=bool(veto_ev.get("blacklist_veto")),
+                    cn_event_severe=bool(mkt == "CN" and ev.get("cn_ev_severe")),
+                    chase_hot=bool(
+                        ev.get("single_day_chase")
+                        or ev.get("multi_day_chase")
+                        or ev.get("overheat")
+                    ),
+                    fade_or_tail=bool(ev.get("supply_fade") or (mkt == "CN" and ev.get("cn_tail_spike"))),
+                    is_tail_window=is_tail_session_window(mkt, now_cn),
+                    ice_veto=bool(veto_ev.get("ice_veto")),
+                    sharp_drop=bool(ev.get("sharp_drop")),
+                    imminent_earnings_2d=bool(ev.get("imminent_2d")),
+                    reason_hint=_clean_text(str(hint_li)),
+                    prior_status=str(r_upd.get("status") or ""),
+                    trade_date=snap_date_str,
+                    now_utc=cur_utc,
+                    is_intraday_live=is_intraday_li,
+                    persist_state=bool(snap_date_str),
                 )
-                if hard_bad:
-                    r_upd["status"] = "EXIT_STOP_OR_VETO"
-                    r_upd["status_cn"] = "触发风控/止损离场"
-                    if prev_stop > 0 and live_px > 0 and live_px <= prev_stop:
-                        r_upd["note"] = f"现价 {cur_sym_inc}{live_px:.2f} 跌破原止损位 {cur_sym_inc}{prev_stop:.2f}，按纪律止损离场"
-                    else:
-                        reason_s = (veto_ev.get("ice_reasons") or ev.get("gate_reasons") or ["触发风控否决"])[0]
-                        r_upd["note"] = f"{_clean_text(str(reason_s))}（实时 {cur_tier}级 {cur_score}分）"
-                    evicted_cnt += 1
-                elif chase_or_hot:
-                    r_upd["status"] = "HOLD_TRIM"
-                    r_upd["status_cn"] = "冲高分批止盈(勿新追)"
-                    reason_s = (ev.get("gate_reasons") or ["偏热/超追高线"])[0]
-                    r_upd["note"] = f"已持仓可沿移动止损持有/分批兑现（新开仓因{_clean_text(str(reason_s))}勿追高 · 实时 {cur_tier}级 {cur_score}分）"
-                    retained_cnt += 1
-                elif cur_tier in ("A", "B") and (ev.get("net_rr") is None or float(ev["net_rr"]) >= 1.0):
-                    r_upd["status"] = "HOLD_HEALTHY"
-                    r_upd["status_cn"] = "继续持有/跟踪"
-                    r_upd["note"] = f"结构健康（实时 {cur_tier}级 {cur_score}分），防守参考 {cur_sym_inc}{tp_ev['stop_loss']}"
+                r_upd["status"] = dec_li.status
+                r_upd["status_cn"] = dec_li.status_cn
+                r_upd["note"] = dec_li.note
+                r_upd["latched_exit"] = dec_li.latched_exit
+                if dec_li.status in {"HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH", "STOP_BREACH_PENDING"}:
                     retained_cnt += 1
                 else:
-                    r_upd["status"] = "HOLD_WATCH"
-                    r_upd["status_cn"] = "转弱观察(守止损)"
-                    r_upd["note"] = f"动能转弱（实时 {cur_tier}级 {cur_score}分），未破原止损 {cur_sym_inc}{prev_stop:.2f} 暂观察不加仓"
-                    retained_cnt += 1
+                    evicted_cnt += 1
                 r_upd["current_price"] = round(live_px, 3) if live_px > 0 else r_upd.get("current_price")
                 r_upd["chg_since_prev_pct"] = chg_since
                 r_upd["conviction_tier"] = cur_tier
                 r_upd["conviction_score"] = cur_score
                 r_upd["live_synced_at"] = verified_ts[11:19]
             else:
-                if r_upd.get("status") in {"HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH"}:
+                if r_upd.get("status") in {"HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH", "STOP_BREACH_PENDING"}:
                     retained_cnt += 1
                 else:
                     evicted_cnt += 1
@@ -7028,9 +7116,8 @@ def refresh_snapshot_live_integrity(
             snapshot["anchor_stability"]["retained_count"] = retained_cnt
             snapshot["anchor_stability"]["risk_evicted_count"] = evicted_cnt
 
-    # Re-sync same-day earlier official picks (e.g. CN 10:15 morning picks tracked in 14:45 snapshot) from live_eval_map
+    # Re-sync same-day earlier official picks (e.g. CN 10:15 morning picks tracked in 14:45 snapshot) via SSOT FSM
     if isinstance(snapshot.get("intraday_prior_picks"), list) and snapshot["intraday_prior_picks"]:
-        cur_sym_ip = "$" if mkt == "US" else "¥"
         cur_top_syms_live = {
             str(x.get("symbol") or "").upper()
             for x in (snapshot.get("top_picks") or [])
@@ -7046,6 +7133,8 @@ def refresh_snapshot_live_integrity(
             r_ip["retained_in_current"] = sym_u in cur_top_syms_live
             if ev is not None:
                 tp_ev = ev["tp"]
+                diag_ev_ip = ev["diag"]
+                ind_ev_ip = diag_ev_ip.get("indicators") or {}
                 live_px = float(tp_ev.get("price") or 0.0)
                 prior_px = float(r_ip.get("prior_price") or 0.0)
                 prior_stop = float(r_ip.get("prior_stop") or 0.0)
@@ -7053,59 +7142,67 @@ def refresh_snapshot_live_integrity(
                 cur_tier = ev["conv_tier"]
                 cur_score = ev["conv_score"]
                 veto_ev = ev["veto"]
-                hard_bad = bool(
-                    (prior_stop > 0 and live_px > 0 and live_px <= prior_stop)
-                    or veto_ev.get("ice_veto")
-                    or veto_ev.get("blacklist_veto")
-                    or cur_tier == "D"
-                    or ev["category"] == "avoid"
-                    or (mkt == "CN" and ev.get("cn_ev_severe"))
-                    or (mkt == "US" and ev.get("imminent_2d"))
-                    or ev.get("sharp_drop")
-                )
+                atr_v_ip = float(ind_ev_ip.get("atr14") or 0.0)
+                atr_pct_ip = (atr_v_ip / live_px) if (atr_v_ip > 0 and live_px > 0) else None
                 chase_hot = bool(
                     ev.get("single_day_chase")
                     or ev.get("multi_day_chase")
                     or ev.get("overheat")
                 )
                 fade_or_tail = bool(ev.get("supply_fade") or (mkt == "CN" and ev.get("cn_tail_spike")))
-                if r_ip["retained_in_current"] and not hard_bad:
-                    r_ip["status"] = "RETAINED"
-                    r_ip["status_cn"] = "本批续选保留"
-                    r_ip["note"] = f"本批继续入选核心推票（实时 {cur_tier}级 {cur_score}分），原止损参考 {cur_sym_ip}{prior_stop:.2f}"
-                elif hard_bad:
-                    r_ip["status"] = "EXIT_STOP_OR_VETO"
-                    r_ip["status_cn"] = "触发止损/风控退出"
-                    if prior_stop > 0 and live_px > 0 and live_px <= prior_stop:
-                        r_ip["note"] = f"现价 {cur_sym_ip}{live_px:.2f} 跌破早盘止损 {cur_sym_ip}{prior_stop:.2f}，按纪律止损离场"
-                    else:
-                        reason_s = (veto_ev.get("ice_reasons") or ev.get("gate_reasons") or ["触发风控否决"])[0]
-                        r_ip["note"] = f"{_clean_text(str(reason_s))}（实时 {cur_tier}级 {cur_score}分）"
-                elif chase_hot:
-                    r_ip["status"] = "HOLD_OUT_OF_ZONE"
-                    r_ip["status_cn"] = "已涨超买区·勿新追"
-                    reason_s = (ev.get("gate_reasons") or ["单日防追高门控"])[0]
-                    r_ip["note"] = f"因{_clean_text(str(reason_s))}未续选新开仓（结构未破，实时 {cur_tier}级 {cur_score}分）；已买者守原止损 {cur_sym_ip}{prior_stop:.2f}"
-                elif fade_or_tail:
-                    r_ip["status"] = "HOLD_WATCH"
-                    r_ip["status_cn"] = "冲高回落/尾盘警戒" if is_tail_session_window(mkt, now_cn) else "盘中冲高回落/VWAP警戒"
-                    reason_s = (veto_ev.get("supply_fade_reasons") or ev.get("gate_reasons") or [r_ip["status_cn"]])[0]
-                    r_ip["note"] = f"{_clean_text(str(reason_s))}，未续选新开仓；已买者守原止损 {cur_sym_ip}{prior_stop:.2f}"
-                elif cur_tier in ("A", "B"):
-                    r_ip["status"] = "HOLD_HEALTHY"
-                    r_ip["status_cn"] = "结构健康·轮换让位"
-                    r_ip["note"] = f"未触发风控（实时 {cur_tier}级 {cur_score}分），因本批组合排序轮换未续选；已买者守原止损 {cur_sym_ip}{prior_stop:.2f}"
-                elif cur_tier == "C" and _is_rr_or_plan_only_cap(ev.get("gate_reasons")):
-                    rr_sn = _extract_rr_plan_reason_snippet((ev.get("gate_reasons") or [""])[0])
-                    r_ip["status"] = "HOLD_WATCH"
-                    r_ip["status_cn"] = "新买赔率偏紧·守原止损"
+                rr_cap_li = bool(
+                    not r_ip["retained_in_current"]
+                    and not (prior_stop > 0 and live_px > 0 and live_px <= prior_stop)
+                    and not veto_ev.get("blacklist_veto")
+                    and not veto_ev.get("ice_veto")
+                    and not chase_hot
+                    and not fade_or_tail
+                    and cur_tier == "C"
+                    and _is_rr_or_plan_only_cap(ev.get("gate_reasons"))
+                )
+                rr_sn_li = _extract_rr_plan_reason_snippet((ev.get("gate_reasons") or [""])[0]) if rr_cap_li else ""
+                if rr_cap_li:
                     r_ip["rr_or_plan_only_cap"] = True
-                    r_ip["rr_or_plan_reason"] = rr_sn
-                    r_ip["note"] = f"结构未破，仅新开仓{rr_sn}未续选（实时 {cur_tier}级 {cur_score}分）；已买者守原止损 {cur_sym_ip}{prior_stop:.2f} 暂不加仓"
-                else:
-                    r_ip["status"] = "HOLD_WATCH"
-                    r_ip["status_cn"] = "动能转弱·守止损"
-                    r_ip["note"] = f"动能转弱（实时 {cur_tier}级 {cur_score}分），未破早盘止损 {cur_sym_ip}{prior_stop:.2f} 暂观察不加仓"
+                    r_ip["rr_or_plan_reason"] = rr_sn_li
+                hint_ip_li = (
+                    (veto_ev.get("supply_fade_reasons") or [None])[0]
+                    or (veto_ev.get("ice_reasons") or [None])[0]
+                    or ((ev.get("gate_reasons") or [None])[0])
+                    or ""
+                )
+                dec_ip_li = evaluate_holding_lifecycle_state(
+                    market=mkt,
+                    symbol=sym_u,
+                    scope="INTRADAY_PRIOR",
+                    current_price=live_px,
+                    stop_loss=prior_stop,
+                    asset_class=str(r_ip.get("asset_class") or diag_ev_ip.get("asset_class") or "equity"),
+                    atr_pct=atr_pct_ip,
+                    conviction_tier=str(cur_tier or ""),
+                    conviction_score=cur_score,
+                    net_rr=ev.get("net_rr"),
+                    blacklist_veto=bool(veto_ev.get("blacklist_veto")),
+                    cn_event_severe=bool(mkt == "CN" and ev.get("cn_ev_severe")),
+                    chase_hot=chase_hot,
+                    fade_or_tail=fade_or_tail,
+                    is_tail_window=is_tail_session_window(mkt, now_cn),
+                    ice_veto=bool(veto_ev.get("ice_veto")),
+                    sharp_drop=bool(ev.get("sharp_drop")),
+                    imminent_earnings_2d=bool(ev.get("imminent_2d")),
+                    retained_in_current=bool(r_ip["retained_in_current"]),
+                    rr_or_plan_only_cap=rr_cap_li,
+                    rr_or_plan_reason=rr_sn_li,
+                    reason_hint=_clean_text(str(hint_ip_li)),
+                    prior_status=str(r_ip.get("status") or ""),
+                    trade_date=snap_date_str,
+                    now_utc=cur_utc,
+                    is_intraday_live=is_intraday_li,
+                    persist_state=bool(snap_date_str),
+                )
+                r_ip["status"] = dec_ip_li.status
+                r_ip["status_cn"] = dec_ip_li.status_cn
+                r_ip["note"] = dec_ip_li.note
+                r_ip["latched_exit"] = dec_ip_li.latched_exit
                 r_ip["current_price"] = round(live_px, 3) if live_px > 0 else r_ip.get("current_price")
                 r_ip["chg_since_prior_pct"] = chg_ip
                 r_ip["conviction_tier"] = cur_tier
@@ -8059,26 +8156,27 @@ def get_picks_payload(
                                 cur_tier = (cur_item or p).get("conviction_tier")
                                 cur_score = (cur_item or p).get("conviction_score")
 
-                                if (prev_stop > 0 and cur_px > 0 and cur_px <= prev_stop) or sym_u in evicted_map or sym_u in risk_syms:
-                                    st_code = "EXIT_STOP_OR_VETO"
-                                    st_cn = "触发风控/止损离场"
-                                    if prev_stop > 0 and cur_px > 0 and cur_px <= prev_stop:
-                                        note_s = f"现价 ${cur_px:.2f} 跌破原止损位 ${prev_stop:.2f}，按纪律止损离场"
-                                    else:
-                                        note_s = evicted_map.get(sym_u) or "触发今日风控排雷，按纪律离场"
-                                elif sym_u in cur_top_map:
-                                    st_code = "HOLD_HEALTHY"
-                                    st_cn = "继续持有/跟踪"
-                                    new_sl = float((cur_top_map[sym_u].get("trade_plan") or {}).get("stop_loss") or prev_stop)
-                                    note_s = f"仍在今日官方主榜（{cur_tier}级 {cur_score}分），防守参考 ${new_sl:.2f}"
-                                else:
-                                    st_code = "HOLD_WATCH"
-                                    st_cn = "转弱观察(守止损)"
-                                    note_s = (
-                                        f"已轮出今日前排，未破原止损 ${prev_stop:.2f} 暂守止损观察不加仓"
-                                        if prev_stop > 0
-                                        else "已轮出今日前排，暂守止损观察不加仓"
-                                    )
+                                new_sl_bf = float(((cur_top_map.get(sym_u) or {}).get("trade_plan") or {}).get("stop_loss") or prev_stop)
+                                bl_bf = bool(((cur_item or {}).get("veto") or {}).get("blacklist_veto")) if isinstance(cur_item, dict) else False
+                                dec_bf = evaluate_holding_lifecycle_state(
+                                    market="US",
+                                    symbol=sym_u,
+                                    scope="INCUMBENT",
+                                    current_price=cur_px,
+                                    stop_loss=prev_stop,
+                                    new_stop_loss=new_sl_bf,
+                                    asset_class=str((cur_item or p).get("asset_class") or "equity"),
+                                    conviction_tier=str(cur_tier or ("B" if sym_u in cur_top_map else "C")),
+                                    conviction_score=cur_score,
+                                    net_rr=1.2 if sym_u in cur_top_map else 0.9,
+                                    blacklist_veto=bl_bf,
+                                    reason_hint=evicted_map.get(sym_u) or "已轮出今日前排",
+                                    trade_date=snap_d_s,
+                                    persist_state=False,
+                                )
+                                st_code = dec_bf.status
+                                st_cn = dec_bf.status_cn
+                                note_s = dec_bf.note
                                 backfilled_rows.append(
                                     {
                                         "symbol": sym_u,
@@ -8186,6 +8284,7 @@ def get_picks_payload(
                     if mkt == "CN"
                     else get_us_universe_cache().get_spot_map_snapshot()
                 )
+            overlay_persisted_lifecycle_on_snapshot(snapshot, mkt)
             _reconcile_same_screen_tracking(snapshot, mkt, spot_cache=spot_cache_sync)
         except Exception:
             pass

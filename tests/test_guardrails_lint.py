@@ -728,6 +728,10 @@ def test_core_pipeline_modules_wired_in_production() -> None:
             "compute_cn_l0_thermometer",
             "get_cached_cn_l0_thermometer",
         ),
+        "backend/holding_lifecycle.py": (
+            "evaluate_holding_lifecycle_state",
+            "overlay_persisted_lifecycle_on_snapshot",
+        ),
         "backend/universe_pool.py": (
             "compute_liquidity_visibility_metrics",
             "filter_cn_l0_promotion_anomalies",
