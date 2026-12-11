@@ -132,7 +132,7 @@ def harmonize_stock_response(payload: dict[str, Any], *, now_dt: datetime | None
     gated = bool(
         veto.get("ice_veto")
         or veto.get("blacklist_veto")
-        or is_overheat_gated(d, eff_ext_g)
+        or (not bool((d.get("dual_track") or {}).get("chase_exemption_active")) and is_overheat_gated(d, eff_ext_g))
         or is_supply_fade_gated(d)
         or is_sharp_drop_gated(d)
         or is_single_day_chase_gated(d, mkt)
@@ -266,7 +266,7 @@ def harmonize_picks_response(payload: dict[str, Any], *, now_dt: datetime | None
                 it.get("veto_ice")
                 or veto_obj.get("ice_veto")
                 or veto_obj.get("blacklist_veto")
-                or veto_obj.get("overheat_brake")
+                or (not bool((it.get("dual_track") or {}).get("chase_exemption_active")) and bool(veto_obj.get("overheat_brake")))
                 or veto_obj.get("supply_fade_warn")
                 or it.get("chase_locked_in_place")
                 or live_st in {"OUT_OF_BUY_ZONE", "DOWNGRADED", "INVALIDATED"}
@@ -426,6 +426,1027 @@ from backend.picks_engine import (  # noqa: E402
     save_schedule_config,
     start_daily_picks_async,
 )
+
+# ---------------------------------------------------------------------------
+# SSOT Production Pipeline Wiring (3-Wire End-to-End Closure):
+#   1. Additive Live Dynamic Universe Expansion (CN Eastmoney+Sina / US Nasdaq)
+#   2. Pre-Shortlist MarketRegimeDetector + Full-Universe RS + Dual-Track Rank Fix
+#   3. Production Orthogonal Dual-Track Portfolio Router (CN & US) + 10-Seat Sizing
+# ---------------------------------------------------------------------------
+import re as _re  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor as _WPool, as_completed as _was_completed  # noqa: E402
+
+import pandas as _pd  # noqa: E402
+import requests as _requests  # noqa: E402
+
+from backend import conviction_engine as _ce_mod  # noqa: E402
+from backend import picks_engine as _pe_mod  # noqa: E402
+from backend import regime_router as _rr_mod  # noqa: E402
+from backend.decision_plan import classify_cn_board_regime as _classify_board  # noqa: E402
+from backend.universe_pool import compute_liquidity_visibility_metrics as _compute_vis_metrics  # noqa: E402
+
+_DYN_UNIV_LOCK = threading.RLock()
+_DYN_UNIV_MEM: dict[str, tuple[str, float, dict[str, Any]]] = {}
+_LAST_REGIME_ROUTER_BY_MKT: dict[str, dict[str, Any]] = {}
+_HYDRATE_LOCKS: dict[str, threading.RLock] = {
+    "CN": threading.RLock(),
+    "US": threading.RLock(),
+}
+_DEFENSIVE_HEDGE_ETFS: frozenset[str] = frozenset({
+    "510880.SH", "512890.SH", "515080.SH", "515180.SH", "518880.SH", "517520.SH",
+    "511010.SH", "511260.SH", "511090.SH", "511360.SH",
+    "GLD", "IAU", "TLT", "IEF", "SHY", "SGOV", "BIL",
+})
+_US_TICKER_CLEAN_RE = _re.compile(r"^[A-Z]{1,5}$")
+_CN_ST_NAME_RE = _re.compile(r"(?:\*?ST|退市|退$|PT|S\*?ST)", _re.IGNORECASE)
+_US_EXCLUDE_NAME_TOKENS: tuple[str, ...] = (
+    "warrant",
+    "preferred",
+    " right",
+    "rights",
+    " units",
+    " unit ",
+    "depositary shares representing a ",
+    "notes due",
+    "debenture",
+)
+_NASDAQ_SECTOR_TO_CLUSTER: dict[str, str] = {
+    "technology": "US_TECH",
+    "health care": "US_HEALTH",
+    "finance": "US_FIN",
+    "energy": "US_ENERGY",
+    "consumer discretionary": "US_CONS",
+    "consumer staples": "US_STAPLE",
+    "industrials": "US_IND",
+    "utilities": "US_UTIL",
+    "telecommunications": "US_COMM",
+    "basic materials": "US_MAT",
+    "real estate": "US_REIT",
+}
+_DISCOVERY_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
+
+
+def _parse_num_clean(val: Any) -> float:
+    if val is None:
+        return 0.0
+    s = str(val).replace("$", "").replace(",", "").replace("%", "").strip()
+    if not s or s in {"--", "N/A", "nan", "NaN"}:
+        return 0.0
+    try:
+        f = float(s)
+        return f if f == f else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _expansion_cache_file(mkt_u: str) -> Path:
+    return APP_ROOT / "data" / f"dynamic_universe_expansion_{mkt_u}.json"
+
+
+def _market_day_stamp(mkt_u: str) -> str:
+    tz = _SSOT_TZ_CN if mkt_u == "CN" else _SSOT_TZ_ET
+    return datetime.now(tz).strftime("%Y-%m-%d")
+
+
+def _fetch_cn_sina_top_turnover_rows(
+    *,
+    max_pages: int = 10,
+    min_turnover_yi: float = 5.8,
+) -> list[dict[str, Any]]:
+    """Overseas-VPS-resilient A-share top-turnover snapshot via Sina Market_Center."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    sess = _requests.Session()
+    sess.headers.update(_DISCOVERY_HEADERS)
+    try:
+        for pg in range(1, max_pages + 1):
+            arr: Any = None
+            try:
+                resp = sess.get(
+                    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData",
+                    params={
+                        "page": pg,
+                        "num": 100,
+                        "sort": "amount",
+                        "asc": 0,
+                        "node": "hs_a",
+                        "symbol": "",
+                        "_s_r_a": "page",
+                    },
+                    timeout=(3.0, 4.5),
+                )
+                if resp.status_code == 200:
+                    arr = resp.json()
+            except Exception:
+                break
+            if not isinstance(arr, list) or not arr:
+                break
+            last_amt_yi = 0.0
+            for row in arr:
+                if not isinstance(row, dict):
+                    continue
+                raw_sym = str(row.get("symbol") or "").strip().lower()
+                code = str(row.get("code") or "").strip()
+                name = str(row.get("name") or "").strip()
+                if not code or not name or _CN_ST_NAME_RE.search(name):
+                    continue
+                sym = ""
+                if raw_sym.startswith("sh"):
+                    sym = f"{code}.SH"
+                elif raw_sym.startswith("sz"):
+                    sym = f"{code}.SZ"
+                if not sym or sym in seen:
+                    continue
+                px = _parse_num_clean(row.get("trade"))
+                amt_yi = _parse_num_clean(row.get("amount")) / 1e8
+                cap_yi = _parse_num_clean(row.get("mktcap")) / 1e4
+                fcap_yi = _parse_num_clean(row.get("nmc")) / 1e4
+                last_amt_yi = amt_yi
+                if px <= 0 or amt_yi <= 0:
+                    continue
+                seen.add(sym)
+                out.append(
+                    {
+                        "symbol": sym,
+                        "name": name,
+                        "price": round(px, 3),
+                        "turnover_yi": round(amt_yi, 3),
+                        "total_cap_yi": round(cap_yi, 2) if cap_yi > 0 else None,
+                        "float_cap_yi": round(fcap_yi, 2) if fcap_yi > 0 else None,
+                        "pe_dyn": _parse_num_clean(row.get("per")) or None,
+                        "pb": _parse_num_clean(row.get("pb")) or None,
+                        "turnover_rate_pct": _parse_num_clean(row.get("turnoverratio")) or None,
+                        "source": "SINA_HS_A_SNAPSHOT",
+                    }
+                )
+            if last_amt_yi < min_turnover_yi:
+                break
+    finally:
+        sess.close()
+    return out
+
+
+def _fetch_us_nasdaq_liquid_rows(
+    *,
+    min_price: float = 15.0,
+    min_cap_b: float = 5.0,
+    min_dollar_vol_m: float = 150.0,
+) -> list[dict[str, Any]]:
+    """Single-request US full-market liquid equity discovery via Nasdaq Screener JSON."""
+    out: list[dict[str, Any]] = []
+    try:
+        resp = _requests.get(
+            "https://api.nasdaq.com/api/screener/stocks",
+            params={"tableonly": "true", "limit": "6500", "download": "true"},
+            headers=_DISCOVERY_HEADERS,
+            timeout=(3.5, 7.5),
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        rows = ((payload.get("data") or {}).get("rows")) if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sym = str(r.get("symbol") or "").strip().upper()
+            if not sym or not _US_TICKER_CLEAN_RE.match(sym):
+                continue
+            name = str(r.get("name") or sym).strip()
+            low_nm = name.lower()
+            if any(tok in low_nm for tok in _US_EXCLUDE_NAME_TOKENS):
+                continue
+            px = _parse_num_clean(r.get("lastsale"))
+            cap_b = _parse_num_clean(r.get("marketCap")) / 1e9
+            vol = _parse_num_clean(r.get("volume"))
+            dvol_m = (px * vol) / 1e6
+            if px >= min_price and cap_b >= min_cap_b and dvol_m >= min_dollar_vol_m:
+                sec = str(r.get("sector") or "").strip().lower()
+                raw_cl = _NASDAQ_SECTOR_TO_CLUSTER.get(sec, "US_OTHER")
+                out.append(
+                    {
+                        "symbol": sym,
+                        "name": name,
+                        "price": round(px, 2),
+                        "market_cap_b": round(cap_b, 2),
+                        "avg_dollar_vol_20d_m": round(dvol_m, 1),
+                        "cluster": raw_cl,
+                        "source": "NASDAQ_SCREENER_SNAPSHOT",
+                    }
+                )
+        out.sort(key=lambda x: float(x.get("avg_dollar_vol_20d_m") or 0.0), reverse=True)
+    except Exception:
+        return []
+    return out
+
+
+def discover_additive_dynamic_universe(
+    market: str,
+    base_meta: dict[str, dict[str, Any]],
+    *,
+    allow_network: bool = True,
+    force: bool = False,
+    max_additions: int | None = None,
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Discover high-liquidity CN/US leaders missing from static manifests (100% additive union)."""
+    mkt_u = str(market or "CN").strip().upper()
+    day_key = _market_day_stamp(mkt_u)
+    base_keys = {str(k).upper() for k in base_meta.keys()}
+    cap_add = int(max_additions if max_additions is not None else (220 if mkt_u == "CN" else 200))
+    cache_p = _expansion_cache_file(mkt_u)
+    cached_payload: dict[str, Any] | None = None
+
+    if not force:
+        with _DYN_UNIV_LOCK:
+            mem_hit = _DYN_UNIV_MEM.get(mkt_u)
+            if mem_hit and mem_hit[0] == day_key and (time.monotonic() - mem_hit[1]) < 14400.0:
+                cached_payload = mem_hit[2]
+        if cached_payload is None and cache_p.is_file():
+            try:
+                disk_obj = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(disk_obj, dict) and disk_obj.get("trade_date") == day_key and isinstance(disk_obj.get("items"), list):
+                    cached_payload = disk_obj
+                    with _DYN_UNIV_LOCK:
+                        _DYN_UNIV_MEM[mkt_u] = (day_key, time.monotonic(), disk_obj)
+            except Exception:
+                cached_payload = None
+
+    raw_items: list[dict[str, Any]] = []
+    short_syms: set[str] = set()
+    if cached_payload is not None:
+        raw_items = [x for x in (cached_payload.get("items") or []) if isinstance(x, dict)]
+        short_syms = {str(s).upper() for s in (cached_payload.get("short_history_syms") or []) if s}
+    elif allow_network:
+        if mkt_u == "CN":
+            em_rows: list[dict[str, Any]] = []
+            try:
+                from backend.eastmoney_cn import fetch_cn_em_liquidity_snapshot
+
+                em_rows = fetch_cn_em_liquidity_snapshot(
+                    top_n=800,
+                    min_cap_yi=120.0,
+                    min_turnover_yi=6.0,
+                    force=force,
+                    allow_network=True,
+                )
+            except Exception:
+                em_rows = []
+            merged_cn: dict[str, dict[str, Any]] = {str(r["symbol"]).upper(): r for r in em_rows if r.get("symbol")}
+            if len(merged_cn) < 60:
+                for sr in _fetch_cn_sina_top_turnover_rows(max_pages=10, min_turnover_yi=5.8):
+                    su = str(sr.get("symbol") or "").upper()
+                    if su and su not in merged_cn:
+                        merged_cn[su] = sr
+            cn_cands: list[dict[str, Any]] = []
+            for su, row in merged_cn.items():
+                nm = str(row.get("name") or su).strip()
+                if _CN_ST_NAME_RE.search(nm):
+                    continue
+                b_info = _classify_board(su, "CN", "equity")
+                if b_info["sub_board"] == "BSE_30":
+                    continue
+                min_cap = 150.0 if b_info["sub_board"] == "STAR_20" else 120.0
+                min_amt = 8.0 if b_info["sub_board"] == "STAR_20" else 6.0
+                cap_v = float(row.get("total_cap_yi") or 0.0)
+                amt_v = float(row.get("turnover_yi") or 0.0)
+                if cap_v >= min_cap and amt_v >= min_amt:
+                    cn_cands.append({**row, "symbol": su, "name": nm})
+            cn_cands.sort(key=lambda x: float(x.get("turnover_yi") or 0.0), reverse=True)
+            raw_items = cn_cands
+        else:
+            raw_items = _fetch_us_nasdaq_liquid_rows(
+                min_price=15.0,
+                min_cap_b=5.0,
+                min_dollar_vol_m=150.0,
+            )
+
+        if not raw_items and cache_p.is_file():
+            try:
+                fb_obj = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(fb_obj, dict) and isinstance(fb_obj.get("items"), list):
+                    raw_items = [x for x in fb_obj["items"] if isinstance(x, dict)]
+                    short_syms = {str(s).upper() for s in (fb_obj.get("short_history_syms") or []) if s}
+            except Exception:
+                raw_items = []
+        elif raw_items:
+            save_obj = {
+                "market": mkt_u,
+                "trade_date": day_key,
+                "updated_at": datetime.now(_SSOT_TZ_CN).strftime("%Y-%m-%d %H:%M:%S UTC+8"),
+                "items": raw_items,
+                "short_history_syms": sorted(short_syms),
+            }
+            with _DYN_UNIV_LOCK:
+                _DYN_UNIV_MEM[mkt_u] = (day_key, time.monotonic(), save_obj)
+            if os.environ.get("SCOUT_NO_CACHE_WRITE") != "1":
+                try:
+                    cache_p.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_c = cache_p.with_suffix(".tmp")
+                    tmp_c.write_text(json.dumps(save_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp_c, cache_p)
+                except Exception:
+                    pass
+
+    added: dict[str, dict[str, Any]] = {}
+    for row in raw_items:
+        su = str(row.get("symbol") or "").strip().upper()
+        if not su or su in base_keys or su in short_syms or su in added:
+            continue
+        nm = str(row.get("name") or su).strip()
+        if mkt_u == "CN":
+            cl_norm = _pe_mod.normalize_symbol_cluster("CN", su, "CN_OTHER", name=nm)
+            added[su] = {
+                "symbol": su,
+                "name": nm,
+                "market": "CN",
+                "asset_class": "equity",
+                "cluster": cl_norm,
+                "is_delisted": False,
+                "discovered_dynamic": True,
+                "pool_tier": "DYNAMIC",
+                "avg_amount_20d_yi": row.get("turnover_yi"),
+                "market_cap_yi": row.get("total_cap_yi"),
+                "cn_spot_valuation": {
+                    "pe_dyn": row.get("pe_dyn"),
+                    "pb": row.get("pb"),
+                    "total_cap_yi": row.get("total_cap_yi"),
+                    "float_cap_yi": row.get("float_cap_yi"),
+                    "turnover_pct": row.get("turnover_rate_pct"),
+                },
+            }
+        else:
+            raw_cl = str(row.get("cluster") or "US_OTHER")
+            cl_norm = _pe_mod.normalize_symbol_cluster("US", su, raw_cl, name=nm)
+            added[su] = {
+                "symbol": su,
+                "name": nm,
+                "market": "US",
+                "asset_class": "equity",
+                "cluster": cl_norm,
+                "leveraged": False,
+                "is_otc": False,
+                "is_delisted": False,
+                "discovered_dynamic": True,
+                "pool_tier": "DYNAMIC",
+                "price": row.get("price"),
+                "market_cap_b": row.get("market_cap_b"),
+                "avg_dollar_vol_20d_m": row.get("avg_dollar_vol_20d_m"),
+            }
+        if len(added) >= cap_add:
+            break
+    return added, short_syms
+
+
+def _record_short_history_symbols(mkt_u: str, new_short_syms: set[str]) -> None:
+    if not new_short_syms:
+        return
+    day_key = _market_day_stamp(mkt_u)
+    cache_p = _expansion_cache_file(mkt_u)
+    with _DYN_UNIV_LOCK:
+        mem_hit = _DYN_UNIV_MEM.get(mkt_u)
+        if mem_hit and mem_hit[0] == day_key:
+            payload = dict(mem_hit[2])
+            merged_s = sorted(set(payload.get("short_history_syms") or []) | {s.upper() for s in new_short_syms})
+            payload["short_history_syms"] = merged_s
+            _DYN_UNIV_MEM[mkt_u] = (day_key, time.monotonic(), payload)
+            if os.environ.get("SCOUT_NO_CACHE_WRITE") != "1":
+                try:
+                    cache_p.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_c = cache_p.with_suffix(".tmp")
+                    tmp_c.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp_c, cache_p)
+                except Exception:
+                    pass
+
+
+def expand_warm_universe_cache(
+    market: str,
+    *,
+    allow_network: bool = True,
+    hydrate_missing_frames: bool = True,
+    on_progress: Any = None,
+) -> int:
+    """Merge live additive dynamic leaders into warm UniverseCache safely under 780MB RAM."""
+    mkt_u = str(market or "CN").strip().upper()
+    cache = get_us_universe_cache() if mkt_u == "US" else get_cn_universe_cache()
+    cache.ensure_warm(force=False)
+    with cache._lock:
+        base_len = len(cache.meta_map)
+    # Only expand full production universes (>=400 static base symbols); leave synthetic unit-test micro-caches untouched
+    if base_len < 400:
+        return base_len
+
+    h_lock = _HYDRATE_LOCKS.get(mkt_u) or _DYN_UNIV_LOCK
+    with h_lock:
+        with cache._lock:
+            snap_meta = dict(cache.meta_map)
+        added_meta, short_known = discover_additive_dynamic_universe(
+            mkt_u, snap_meta, allow_network=allow_network, force=False
+        )
+        if short_known:
+            with cache._lock:
+                for sk in short_known:
+                    if cache.meta_map.get(sk, {}).get("discovered_dynamic"):
+                        cache.meta_map.pop(sk, None)
+                        cache.frames.pop(sk, None)
+                        if hasattr(cache, "base_stats"):
+                            cache.base_stats.pop(sk, None)
+        if not added_meta:
+            with cache._lock:
+                return len(cache.meta_map)
+
+        missing_net_syms: list[str] = []
+        disk_loaded: dict[str, Any] = {}
+        for dsym in list(added_meta.keys()):
+            with cache._lock:
+                existing_df = cache.frames.get(dsym)
+            if existing_df is not None and len(existing_df) >= 60:
+                continue
+            hot_df = _pe_mod._read_live_cache(mkt_u, dsym)
+            if hot_df is not None and not hot_df.empty:
+                if len(hot_df) >= 60:
+                    disk_loaded[dsym] = hot_df.tail(320).reset_index(drop=True)
+                else:
+                    added_meta.pop(dsym, None)
+                continue
+            missing_net_syms.append(dsym)
+
+        with cache._lock:
+            for dsym, df_d in disk_loaded.items():
+                cache.frames[dsym] = df_d
+                st_d = cache._compute_symbol_base_stats(df_d)
+                if st_d is not None and hasattr(cache, "base_stats"):
+                    cache.base_stats[dsym] = st_d
+            for dsym, dinfo in added_meta.items():
+                if dsym not in missing_net_syms or not hydrate_missing_frames:
+                    if dsym in cache.frames and len(cache.frames[dsym]) >= 60:
+                        cache.meta_map[dsym] = dinfo
+
+        if hydrate_missing_frames and allow_network and missing_net_syms:
+            est_tot = base_len + len(disk_loaded) + len(missing_net_syms)
+            if callable(on_progress):
+                on_progress("loading_cache", base_len + len(disk_loaded), est_tot)
+            fetched_ok: dict[str, Any] = {}
+            newly_short: set[str] = set()
+            disk_to_save: list[tuple[str, Any]] = []
+
+            if mkt_u == "US":
+                us_chunks: list[list[str]] = [
+                    missing_net_syms[i : i + 25] for i in range(0, len(missing_net_syms), 25)
+                ]
+
+                def _dl_us_chunk(chk: list[str]) -> tuple[list[str], dict[str, Any]]:
+                    return chk, _pe_mod.fetch_us_live_batch(chk, period="1y")
+
+                done_cnt = 0
+                with _WPool(max_workers=min(2, max(1, len(us_chunks))), thread_name_prefix="us_dyn_hyd") as pool:
+                    for fut in _was_completed([pool.submit(_dl_us_chunk, c) for c in us_chunks]):
+                        chk_s, got_map = fut.result()
+                        for s_u in chk_s:
+                            df_g = (got_map or {}).get(s_u)
+                            if df_g is not None and len(df_g) >= 60:
+                                trimmed = df_g.tail(320).reset_index(drop=True)
+                                fetched_ok[s_u] = trimmed
+                                disk_to_save.append((s_u, trimmed))
+                            elif df_g is not None and 0 < len(df_g) < 60:
+                                newly_short.add(s_u)
+                        done_cnt += len(chk_s)
+                        if callable(on_progress):
+                            on_progress("loading_cache", min(est_tot, base_len + len(disk_loaded) + done_cnt), est_tot)
+            else:
+                def _dl_cn_one(sym_c: str) -> tuple[str, Any]:
+                    return sym_c, _pe_mod.fetch_cn_live_one(sym_c, days=300)
+
+                done_cnt_cn = 0
+                with _WPool(max_workers=8, thread_name_prefix="cn_dyn_hyd") as pool:
+                    for fut in _was_completed([pool.submit(_dl_cn_one, s) for s in missing_net_syms]):
+                        s_c, df_c = fut.result()
+                        if df_c is not None and len(df_c) >= 60:
+                            trimmed_c = df_c.tail(320).reset_index(drop=True)
+                            fetched_ok[s_c] = trimmed_c
+                            disk_to_save.append((s_c, trimmed_c))
+                        elif df_c is not None and 0 < len(df_c) < 60:
+                            newly_short.add(s_c)
+                        done_cnt_cn += 1
+                        if callable(on_progress) and (done_cnt_cn % 16 == 0 or done_cnt_cn == len(missing_net_syms)):
+                            on_progress("loading_cache", min(est_tot, base_len + len(disk_loaded) + done_cnt_cn), est_tot)
+
+            if newly_short:
+                _record_short_history_symbols(mkt_u, newly_short)
+            if disk_to_save:
+                _pe_mod._persist_live_cache_async(mkt_u, disk_to_save)
+
+            with cache._lock:
+                for dsym, df_f in fetched_ok.items():
+                    if dsym in added_meta:
+                        cache.frames[dsym] = df_f
+                        cache.meta_map[dsym] = added_meta[dsym]
+                        st_f = cache._compute_symbol_base_stats(df_f)
+                        if st_f is not None and hasattr(cache, "base_stats"):
+                            cache.base_stats[dsym] = st_f
+
+        with cache._lock:
+            return len(cache.meta_map)
+
+
+def _resolve_production_regime_router(
+    mkt_u: str,
+    regime_info: dict[str, Any],
+    macro_budget_pct: int,
+) -> dict[str, Any]:
+    det = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
+    freeze = bool(mkt_u == "CN" and det.get("cn_sentiment_freeze"))
+    existing = regime_info.get("regime_router")
+    if isinstance(existing, dict) and existing.get("regime_state") in {"RISK_ON", "NEUTRAL", "RISK_OFF"}:
+        if freeze and existing.get("regime_state") != "RISK_OFF":
+            return {
+                **existing,
+                "regime_state": "RISK_OFF",
+                "track_a_ratio": 0.0,
+                "track_b_ratio": 1.0,
+                "allow_chase_exemption": False,
+            }
+        return existing
+
+    reg_raw = str(regime_info.get("regime") or "").upper()
+    if freeze or reg_raw == "DEFENSIVE" or macro_budget_pct <= 45:
+        state = "RISK_OFF"
+    elif reg_raw in {"RISK_ON", "OFFENSE"} and macro_budget_pct >= 72:
+        state = "RISK_ON"
+    else:
+        state = "NEUTRAL"
+    q = _rr_mod.REGIME_QUOTAS[state]
+    return {
+        "market": mkt_u,
+        "regime_state": state,
+        "track_a_ratio": q["track_a_ratio"],
+        "track_b_ratio": q["track_b_ratio"],
+        "allow_chase_exemption": q["allow_chase_exemption"],
+    }
+
+
+def _select_production_avoids(
+    mkt_u: str,
+    enriched_pool: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if mkt_u == "CN":
+        avoids = [
+            x for x in enriched_pool
+            if (x.get("category") == "avoid" or x.get("conviction_tier") == "D" or is_cn_event_severe_gated(x)[0])
+            and not x.get("leveraged", False)
+            and x.get("asset_class") == "equity"
+        ]
+        avoids.sort(
+            key=lambda x: (
+                not x.get("is_watchlist", False),
+                not is_cn_event_severe_gated(x)[0],
+                not x.get("veto_ice", False),
+                -abs(float((x.get("indicators") or {}).get("ret_5d_pct") or 0.0)),
+            )
+        )
+    else:
+        avoids = [
+            x for x in enriched_pool
+            if (x.get("category") == "avoid" or x.get("conviction_tier") == "D")
+            and not x.get("leveraged", False)
+            and x.get("asset_class") == "equity"
+        ]
+        avoids.sort(
+            key=lambda x: (
+                not x.get("is_watchlist", False),
+                -abs(float((x.get("extended_quote") or {}).get("chg_pct") or 0.0)),
+                not x.get("veto_ice", False),
+                -abs(float((x.get("indicators") or {}).get("ret_5d_pct") or 0.0)),
+            )
+        )
+    return avoids[:2]
+
+
+def _route_production_dual_track_portfolio(
+    enriched_pool: list[dict[str, Any]],
+    *,
+    market: str,
+    regime_info: dict[str, Any],
+    max_picks: int,
+    macro_budget_pct: int,
+    latest_market_date: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Production Orthogonal Dual-Track Portfolio Router for both CN & US."""
+    mkt_u = str(market or "CN").strip().upper()
+    det = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
+    track_mode = str(det.get("cn_track_mode") or "BALANCED_SELECTIVE")
+    sentiment_freeze = bool(mkt_u == "CN" and det.get("cn_sentiment_freeze"))
+    amt_ratio = det.get("cn_amt_ratio")
+    liq_shrink = bool(mkt_u == "CN" and amt_ratio is not None and float(amt_ratio) < 0.90)
+    req_date = str(latest_market_date or "")[:10]
+
+    def _is_fresh(x: dict[str, Any]) -> bool:
+        if not req_date or len(req_date) != 10:
+            return True
+        ad = str(x.get("as_of_date") or "")[:10]
+        return bool(ad and ad >= req_date)
+
+    reg_res = _resolve_production_regime_router(mkt_u, regime_info, macro_budget_pct)
+    reg_state = str(reg_res.get("regime_state") or "NEUTRAL").upper()
+
+    clean_pool: list[dict[str, Any]] = []
+    for cand in enriched_pool:
+        if not _is_fresh(cand):
+            continue
+        if cand.get("category") == "avoid" or cand.get("conviction_tier") == "D":
+            continue
+        if cand.get("leveraged", False) or (cand.get("veto") or {}).get("blacklist_veto") or cand.get("veto_ice"):
+            continue
+        sym_cu = str(cand.get("symbol") or "").upper()
+        # Keep non-hedge broad/sector ETFs on their dedicated ETF board (`etf_top_picks`), reserving main `top_picks` for equities + defensive hedges
+        if str(cand.get("asset_class") or "equity").lower() == "etf":
+            is_def_etf = bool(
+                cand.get("category") == "hedge"
+                or cand.get("signal_track") == "DEFENSIVE_HEDGE"
+                or sym_cu in _DEFENSIVE_HEDGE_ETFS
+            )
+            if not is_def_etf:
+                continue
+        if is_sharp_drop_gated(cand) or is_supply_fade_gated(cand):
+            continue
+        if mkt_u == "CN" and (is_cn_event_severe_gated(cand)[0] or is_cn_tail_spike_gated(cand)):
+            continue
+        if is_imminent_earnings_gate(cand.get("event_risk"), max_days=2):
+            continue
+        dt_c = cand.get("dual_track") if isinstance(cand.get("dual_track"), dict) else {}
+        chase_exempt = bool(reg_state == "RISK_ON" and dt_c.get("chase_exemption_active") and not dt_c.get("exceeds_chase_redline"))
+        if not chase_exempt and (is_single_day_chase_gated(cand, mkt_u) or is_multi_day_chase_gated(cand, mkt_u)):
+            continue
+        if sentiment_freeze:
+            is_def = bool(cand.get("category") == "hedge" or sym_cu in _DEFENSIVE_HEDGE_ETFS)
+            if not is_def:
+                continue
+        clean_pool.append(cand)
+
+    routed_picks, router_meta = _rr_mod.route_dual_track_portfolio(
+        clean_pool,
+        market=mkt_u,
+        regime_result=reg_res,
+        max_picks=max_picks,
+    )
+
+    synced_picks: list[dict[str, Any]] = []
+    for it in routed_picks:
+        cp = dict(it)
+        if isinstance(cp.get("decision_plan"), dict):
+            dp_cp = dict(cp["decision_plan"])
+            dp_cp["signal_track"] = cp.get("signal_track")
+            dp_cp["signal_track_label"] = cp.get("signal_track_label")
+            cp["decision_plan"] = dp_cp
+        synced_picks.append(cp)
+
+    off_cnt = sum(1 for x in synced_picks if x.get("cn_track") == "OFFENSE")
+    def_cnt = sum(1 for x in synced_picks if x.get("cn_track") == "DEFENSE")
+    eff_track_mode = (
+        "DEFENSIVE_SHELTER"
+        if (sentiment_freeze or reg_state == "RISK_OFF")
+        else ("OFFENSE_MAINLINE" if reg_state == "RISK_ON" else track_mode)
+    )
+    dual_meta = {
+        **router_meta,
+        "track_mode": eff_track_mode,
+        "sentiment_freeze": sentiment_freeze,
+        "liquidity_shrink": liq_shrink,
+        "offense_count": off_cnt,
+        "defense_count": def_cnt,
+        "sparse_empty_offense": off_cnt == 0,
+    }
+    avoids = _select_production_avoids(mkt_u, enriched_pool)
+    return synced_picks[:max_picks], avoids, dual_meta
+
+
+_WIRING_INSTALLED = False
+
+
+def install_ssot_pipeline_wiring() -> None:
+    """Idempotently wire dynamic universe expansion, pre-shortlist dual-track ranking & orthogonal router."""
+    global _WIRING_INSTALLED
+    if _WIRING_INSTALLED:
+        return
+    _WIRING_INSTALLED = True
+
+    orig_load_univ_fast = _pe_mod._load_universe_fast_for_rebalance
+    orig_run_cn_radar_v2 = _pe_mod._run_cn_fast_radar_v2
+    orig_scan_single_mkt = _pe_mod.scan_single_market
+    orig_enrich_pick = _pe_mod._enrich_pick_item
+    orig_rs_ranks = _rr_mod.compute_cross_section_rs_ranks
+    orig_alloc_positions = _pe_mod.allocate_portfolio_positions
+
+    def _wired_compute_cross_section_rs_ranks(candidates: list[dict[str, Any]]) -> dict[str, float]:
+        base_ranks = orig_rs_ranks(candidates)
+        for raw in candidates:
+            sym = str(raw.get("symbol") or "").upper()
+            full_rk = raw.get("full_universe_rs_pct_rank")
+            if sym and full_rk is not None:
+                try:
+                    base_ranks[sym] = float(full_rk)
+                except (TypeError, ValueError):
+                    pass
+        return base_ranks
+
+    def _wired_load_universe_fast_for_rebalance(
+        mkt: str,
+        *,
+        live: bool,
+        on_progress: Any,
+    ) -> tuple[dict[str, _pd.DataFrame], dict[str, dict[str, Any]], dict[str, Any]] | None:
+        if not live:
+            return None
+        mkt_u = str(mkt or "CN").upper()
+        expanded_tot = expand_warm_universe_cache(
+            mkt_u,
+            allow_network=True,
+            hydrate_missing_frames=True,
+            on_progress=on_progress,
+        )
+
+        def _wrapped_progress(stage: str, done: int, total: int) -> None:
+            if callable(on_progress):
+                eff_tot = max(int(total or 0), int(expanded_tot or 0))
+                on_progress(stage, done, eff_tot)
+
+        res = orig_load_univ_fast(mkt, live=live, on_progress=_wrapped_progress)
+        if res is not None and isinstance(res[2], dict):
+            res[2]["dynamic_universe_expanded"] = True
+        return res
+
+    def _wired_run_cn_fast_radar_v2(**kwargs: Any) -> dict[str, Any] | None:
+        orig_prog = kwargs.get("on_progress")
+        if kwargs.get("live"):
+            expand_warm_universe_cache("CN", allow_network=True, hydrate_missing_frames=False)
+        cache_cn = get_cn_universe_cache()
+        with cache_cn._lock:
+            dyn_tot = max(1025, len(cache_cn.meta_map))
+        if callable(orig_prog):
+            def _radar_prog(st: str, dn: int, tt: int) -> None:
+                orig_prog(st, dn, dyn_tot if tt == 1025 else tt)
+            kwargs["on_progress"] = _radar_prog
+        return orig_run_cn_radar_v2(**kwargs)
+
+    def _wired_scan_single_market(market: str, **scan_kwargs: Any) -> dict[str, Any]:
+        raw = orig_scan_single_mkt(market, **scan_kwargs)
+        if not isinstance(raw, dict):
+            return raw
+        ctx = raw.get("_context")
+        if not isinstance(ctx, dict):
+            return raw
+        all_evaluated = ctx.get("evaluated")
+        frames = ctx.get("frames")
+        if not isinstance(all_evaluated, list) or not all_evaluated:
+            return raw
+
+        mkt_u = str(market or "CN").strip().upper()
+        frames_d = frames if isinstance(frames, dict) else {}
+        reg_d = raw.get("regime") if isinstance(raw.get("regime"), dict) else {}
+        reg_det = reg_d.get("details") if isinstance(reg_d.get("details"), dict) else {}
+        sent_d = reg_det.get("cn_sentiment") if isinstance(reg_det.get("cn_sentiment"), dict) else {}
+
+        try:
+            pool_breadth = _rr_mod.compute_pool_ema20_breadth_and_highs(
+                frames_d, exclude_syms={"510300.SH", "SPY"}
+            )
+            router_res = _rr_mod.MarketRegimeDetector.detect(
+                mkt_u,
+                index_frames=frames_d,
+                pct_above_ema20=pool_breadth.get("pct_above_ema20"),
+                zt_count=sent_d.get("zt_count") if sent_d.get("available") else None,
+                dt_count=sent_d.get("dt_count") if sent_d.get("available") else None,
+                new_high_ratio=pool_breadth.get("new_high_ratio"),
+                cn_amt_ratio=reg_det.get("cn_amt_ratio"),
+                vix=reg_det.get("vix"),
+            )
+            if mkt_u == "CN" and reg_det.get("cn_sentiment_freeze"):
+                router_res = {
+                    **router_res,
+                    "regime_state": "RISK_OFF",
+                    "track_a_ratio": 0.0,
+                    "track_b_ratio": 1.0,
+                    "allow_chase_exemption": False,
+                }
+            if isinstance(raw.get("regime"), dict):
+                raw["regime"]["regime_router"] = router_res
+                raw["regime"]["regime_state"] = router_res["regime_state"]
+            _LAST_REGIME_ROUTER_BY_MKT[mkt_u] = dict(router_res)
+
+            vis_map_all = _compute_vis_metrics(mkt_u, all_evaluated, frames=frames_d)
+            rs_ranks_all = orig_rs_ranks(all_evaluated)
+            pool_sz = len(all_evaluated)
+            reg_state_now = str(router_res.get("regime_state") or "NEUTRAL").upper()
+
+            track_a_cands: list[dict[str, Any]] = []
+            track_b_cands: list[dict[str, Any]] = []
+            for ev in all_evaluated:
+                su = str(ev.get("symbol") or "").upper()
+                ev["cluster"] = _pe_mod.normalize_symbol_cluster(
+                    mkt_u, su, str(ev.get("cluster") or ""), name=str(ev.get("name") or "")
+                )
+                vm = vis_map_all.get(su)
+                if vm:
+                    ev["visibility"] = vm
+                    ev["visibility_tier"] = vm.get("visibility_tier")
+                    ev["visibility_boost"] = vm.get("visibility_boost")
+                    ev["liquidity_pct_rank"] = vm.get("liquidity_pct_rank")
+                    ev["track_a_liquidity_ok"] = vm.get("track_a_liquidity_ok")
+                    ev["avg_amount_20d_yi"] = vm.get("avg_amount_20d_yi")
+                    ev["avg_dollar_vol_20d_m"] = vm.get("avg_dollar_vol_20d_m")
+                rk_val = rs_ranks_all.get(su)
+                if rk_val is not None:
+                    ev["rs_pct_rank"] = rk_val
+                    if pool_sz >= 40:
+                        ev["full_universe_rs_pct_rank"] = rk_val
+
+                dt_pre = _rr_mod.evaluate_dual_track_profile(
+                    ev,
+                    market=mkt_u,
+                    regime_state=reg_state_now,  # type: ignore[arg-type]
+                    rs_pct_rank=rk_val,
+                    pool_size=pool_sz,
+                )
+                ev["dual_track"] = dt_pre
+                ev["signal_track"] = dt_pre["assigned_track"]
+                ev["signal_track_label"] = dt_pre["assigned_track_label"]
+                ev["rank_score"] = _pe_mod.compute_pick_rank_score(ev)
+
+                veto_e = ev.get("veto") if isinstance(ev.get("veto"), dict) else {}
+                is_eq = str(ev.get("asset_class") or "equity").lower() == "equity"
+                if is_eq and not ev.get("leveraged", False) and not veto_e.get("blacklist_veto") and not veto_e.get("ice_veto"):
+                    if dt_pre.get("track_a_eligible") and not dt_pre.get("exceeds_chase_redline") and not dt_pre.get("turnaround_watch_only"):
+                        track_a_cands.append(ev)
+                    elif dt_pre.get("track_b_eligible") and not dt_pre.get("turnaround_watch_only"):
+                        track_b_cands.append(ev)
+
+            track_a_cands.sort(
+                key=lambda x: (
+                    float((x.get("dual_track") or {}).get("track_a_score") or 0.0),
+                    float(x.get("rank_score") or 0.0),
+                ),
+                reverse=True,
+            )
+            track_b_cands.sort(
+                key=lambda x: (
+                    float((x.get("dual_track") or {}).get("track_b_score") or 0.0),
+                    float(x.get("rank_score") or 0.0),
+                ),
+                reverse=True,
+            )
+            existing_tp = list(raw.get("top_picks") or [])
+            seen_tp: set[str] = set()
+            merged_tp: list[dict[str, Any]] = []
+            cl_a_cnt: dict[str, int] = {}
+            for cand_a in track_a_cands:
+                s_a = str(cand_a.get("symbol") or "").upper()
+                cl_a = str(cand_a.get("cluster") or "")
+                if not s_a or s_a in seen_tp or (cl_a and cl_a_cnt.get(cl_a, 0) >= 4):
+                    continue
+                merged_tp.append(cand_a)
+                seen_tp.add(s_a)
+                if cl_a:
+                    cl_a_cnt[cl_a] = cl_a_cnt.get(cl_a, 0) + 1
+                if len(merged_tp) >= 16:
+                    break
+            for old_p in existing_tp:
+                s_o = str(old_p.get("symbol") or "").upper()
+                if s_o and s_o not in seen_tp:
+                    merged_tp.append(old_p)
+                    seen_tp.add(s_o)
+            raw["top_picks"] = merged_tp
+
+            existing_pb = list(raw.get("pullback_watch") or [])
+            seen_pb: set[str] = set()
+            merged_pb: list[dict[str, Any]] = []
+            for cand_b in track_b_cands[:14] + existing_pb:
+                s_b = str(cand_b.get("symbol") or "").upper()
+                if s_b and s_b not in seen_pb:
+                    merged_pb.append(cand_b)
+                    seen_pb.add(s_b)
+            raw["pullback_watch"] = merged_pb
+        except Exception:
+            pass
+        return raw
+
+    def _wired_enrich_pick_item(item: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = orig_enrich_pick(item, *args, **kwargs)
+        if isinstance(out, dict) and isinstance(item, dict):
+            if item.get("rs_pct_rank") is not None:
+                out["rs_pct_rank"] = item["rs_pct_rank"]
+            if item.get("full_universe_rs_pct_rank") is not None:
+                out["full_universe_rs_pct_rank"] = item["full_universe_rs_pct_rank"]
+            if item.get("track_a_liquidity_ok") is not None:
+                out["track_a_liquidity_ok"] = item["track_a_liquidity_ok"]
+        return out
+
+    def _wired_select_cn_dual_track(
+        enriched_pool: list[dict[str, Any]],
+        *,
+        regime_info: dict[str, Any],
+        max_picks: int,
+        macro_budget_pct: int,
+        latest_market_date: str | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        return _route_production_dual_track_portfolio(
+            enriched_pool,
+            market="CN",
+            regime_info=regime_info,
+            max_picks=max_picks,
+            macro_budget_pct=macro_budget_pct,
+            latest_market_date=latest_market_date,
+        )
+
+    def _wired_select_us_dual_track(
+        enriched_pool: list[dict[str, Any]],
+        *,
+        max_picks: int,
+        macro_budget_pct: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        cached_us_router = _LAST_REGIME_ROUTER_BY_MKT.get("US")
+        has_live_tags = any("full_universe_rs_pct_rank" in x or "dual_track" in x for x in enriched_pool)
+        reg_stub: dict[str, Any] = {}
+        if has_live_tags and isinstance(cached_us_router, dict):
+            reg_stub = {
+                "regime": "RISK_ON" if cached_us_router.get("regime_state") == "RISK_ON" else ("DEFENSIVE" if cached_us_router.get("regime_state") == "RISK_OFF" else "SELECTIVE"),
+                "regime_router": cached_us_router,
+            }
+        else:
+            reg_state_us = "RISK_ON" if macro_budget_pct >= 72 else ("RISK_OFF" if macro_budget_pct <= 45 else "NEUTRAL")
+            reg_stub = {"regime": "RISK_ON" if reg_state_us == "RISK_ON" else ("DEFENSIVE" if reg_state_us == "RISK_OFF" else "SELECTIVE")}
+        picks_us, avoids_us, _ = _route_production_dual_track_portfolio(
+            enriched_pool,
+            market="US",
+            regime_info=reg_stub,
+            max_picks=max_picks,
+            macro_budget_pct=macro_budget_pct,
+            latest_market_date=None,
+        )
+        return picks_us, avoids_us
+
+    def _wired_allocate_portfolio_positions(
+        items: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        mkt_alloc = str(kwargs.get("market") or "CN").upper()
+        req_max_pos = kwargs.get("max_active_positions", 7)
+        if isinstance(req_max_pos, int) and req_max_pos == 7 and len(items) > 7:
+            kwargs["max_active_positions"] = min(10, len(items))
+
+        saved_flags: dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
+        staged_items: list[dict[str, Any]] = []
+        for idx_i, it in enumerate(items):
+            dt_i = it.get("dual_track") if isinstance(it.get("dual_track"), dict) else {}
+            eg_i = it.get("extended_guard") if isinstance(it.get("extended_guard"), dict) else {}
+            exempt_ok = bool(
+                dt_i.get("chase_exemption_active")
+                and not dt_i.get("exceeds_chase_redline")
+                and eg_i.get("code") != "EXT_GAP_CHASE_GUARD"
+                and not is_single_day_chase_gated(it, mkt_alloc)
+                and not is_multi_day_chase_gated(it, mkt_alloc)
+            )
+            if exempt_ok and is_overheat_gated(it, eg_i):
+                orig_v = dict(it["veto"]) if isinstance(it.get("veto"), dict) else None
+                orig_ind = dict(it["indicators"]) if isinstance(it.get("indicators"), dict) else None
+                saved_flags[idx_i] = (orig_v, orig_ind)
+                cp_i = dict(it)
+                if orig_v is not None:
+                    cp_i["veto"] = {**orig_v, "overheat_brake": False}
+                if orig_ind is not None:
+                    cp_i["indicators"] = {**orig_ind, "fly_overheat": False, "fly_cmf_div": False}
+                staged_items.append(cp_i)
+            else:
+                staged_items.append(it)
+
+        alloc_items, meta_out = orig_alloc_positions(staged_items, **kwargs)
+        if saved_flags:
+            for idx_i, (orig_v, orig_ind) in saved_flags.items():
+                if idx_i < len(alloc_items):
+                    if orig_v is not None:
+                        alloc_items[idx_i]["veto"] = orig_v
+                    if orig_ind is not None:
+                        alloc_items[idx_i]["indicators"] = orig_ind
+        return alloc_items, meta_out
+
+    _rr_mod.compute_cross_section_rs_ranks = _wired_compute_cross_section_rs_ranks
+    _pe_mod._load_universe_fast_for_rebalance = _wired_load_universe_fast_for_rebalance
+    _pe_mod._run_cn_fast_radar_v2 = _wired_run_cn_fast_radar_v2
+    _pe_mod.scan_single_market = _wired_scan_single_market
+    _pe_mod._enrich_pick_item = _wired_enrich_pick_item
+    _pe_mod._select_cn_dual_track_portfolio = _wired_select_cn_dual_track
+    _pe_mod._select_multi_archetype_portfolio = _wired_select_us_dual_track
+    _pe_mod.allocate_portfolio_positions = _wired_allocate_portfolio_positions
+    _ce_mod.allocate_portfolio_positions = _wired_allocate_portfolio_positions
+
+
+install_ssot_pipeline_wiring()
 
 FRONTEND_HTML = APP_ROOT / "frontend" / "index.html"
 SESSION_COOKIE_NAME = "scout_session"
@@ -1267,13 +2288,18 @@ def main() -> None:
     _wl_timer.start()
     def _warm_cn_and_settle() -> None:
         get_cn_universe_cache().ensure_warm(force=False)
+        expand_warm_universe_cache("CN", allow_network=True, hydrate_missing_frames=True)
         settle_cn_post_close_snapshot_if_needed()
+
+    def _warm_us_and_expand() -> None:
+        get_us_universe_cache().ensure_warm(force=False)
+        expand_warm_universe_cache("US", allow_network=True, hydrate_missing_frames=True)
 
     _warm_timer = threading.Timer(18.0, _warm_cn_and_settle)
     _warm_timer.daemon = True
     _warm_timer.name = "CNStartupWarmup"
     _warm_timer.start()
-    _us_warm_timer = threading.Timer(38.0, lambda: get_us_universe_cache().ensure_warm(force=False))
+    _us_warm_timer = threading.Timer(38.0, _warm_us_and_expand)
     _us_warm_timer.daemon = True
     _us_warm_timer.name = "USStartupWarmup"
     _us_warm_timer.start()
