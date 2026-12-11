@@ -17,6 +17,7 @@ Protected by 3 Hard Veto Gates:
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -573,7 +574,41 @@ def score_fundamentals(
             notes.append("现金资产回报偏弱")
 
     score = float(np.clip(score, 0.0, 100.0))
+    # Hard Cap (Phase 4.4): negative ROE or negative recurring/deducted profit MUST NEVER earn Grade A
+    neg_roe_or_profit = False
+    if market == "US":
+        roe_chk = fund.get("roe")
+        om_chk = fund.get("operating_margin")
+        ded_chk = fund.get("deducted_net_profit")
+        if (
+            (roe_chk is not None and float(roe_chk) <= 0.0)
+            or (om_chk is not None and float(om_chk) < 0.0)
+            or (ded_chk is not None and float(ded_chk) < 0.0)
+        ):
+            neg_roe_or_profit = True
+    else:
+        roe_chk_cn = ttm_roe if ttm_roe is not None else fund.get("roe_pct")
+        net_m_chk = fund.get("net_margin_pct")
+        ded_chk_cn = fund.get("deducted_net_profit")
+        if ded_chk_cn is None:
+            ded_chk_cn = fund.get("net_profit_non_gaap")
+        if (
+            (roe_chk_cn is not None and float(roe_chk_cn) <= 0.0)
+            or (net_m_chk is not None and float(net_m_chk) < 0.0)
+            or (ded_chk_cn is not None and float(ded_chk_cn) < 0.0)
+        ):
+            neg_roe_or_profit = True
+    if neg_roe_or_profit and score >= 73.0:
+        score = 72.0
     grade = "A" if score >= 75 else ("B" if score >= 58 else ("C" if score >= 42 else "D"))
+    if neg_roe_or_profit and grade == "A":
+        grade = "B"
+    if neg_roe_or_profit:
+        cap_note = "ROE<=0或扣非净利为负(财报最高B级)"
+        if cap_note not in notes:
+            notes.append(cap_note)
+        if cap_note not in red_flags:
+            red_flags.append(cap_note)
     if not notes:
         notes = ["核心财务指标总体中性"]
     if market == "US":
@@ -1311,6 +1346,77 @@ def evaluate_playbooks(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_board_regime_for_plan(symbol: str, market: str, asset_class: str = "equity") -> dict[str, Any]:
+    """Import canonical `classify_cn_board_regime` with standalone fallback for isolated quant-research-desk runs."""
+    try:
+        from backend.decision_plan import classify_cn_board_regime
+
+        return classify_cn_board_regime(symbol, market, asset_class)
+    except Exception:
+        mkt = str(market or "CN").strip().upper()
+        sym_u = str(symbol or "").strip().upper()
+        ac = str(asset_class or "equity").strip().lower()
+        if mkt != "CN":
+            return {
+                "board_regime": "US_ETF" if ac == "etf" else "US",
+                "sub_board": "US_ETF" if ac == "etf" else "US_EQUITY",
+                "label_cn": "美股ETF" if ac == "etf" else "美股",
+                "limit_pct": None,
+                "chase_atr_mult": 2.5,
+                "stop_min_pct": None,
+                "stop_max_pct": None,
+            }
+        if ac == "etf" or sym_u.startswith(("51", "15", "56", "58", "16")):
+            return {
+                "board_regime": "CN_ETF",
+                "sub_board": "CN_ETF",
+                "label_cn": "A股ETF",
+                "limit_pct": 20 if sym_u.startswith(("588", "159915")) else 10,
+                "chase_atr_mult": 2.5,
+                "stop_min_pct": None,
+                "stop_max_pct": None,
+            }
+        if sym_u.startswith(("688", "689")):
+            return {
+                "board_regime": "GEM_STAR_20",
+                "sub_board": "STAR_20",
+                "label_cn": "科创板(20cm)",
+                "limit_pct": 20,
+                "chase_atr_mult": 2.6,
+                "stop_min_pct": 0.045,
+                "stop_max_pct": 0.125,
+            }
+        if sym_u.startswith(("300", "301")):
+            return {
+                "board_regime": "GEM_STAR_20",
+                "sub_board": "CHINEXT_20",
+                "label_cn": "创业板(20cm)",
+                "limit_pct": 20,
+                "chase_atr_mult": 2.6,
+                "stop_min_pct": 0.045,
+                "stop_max_pct": 0.125,
+            }
+        if sym_u.endswith(".BJ") or sym_u.startswith(("8", "4", "920")):
+            return {
+                "board_regime": "BSE_30",
+                "sub_board": "BSE_30",
+                "label_cn": "北交所(30cm)",
+                "limit_pct": 30,
+                "chase_atr_mult": 2.6,
+                "stop_min_pct": 0.050,
+                "stop_max_pct": 0.140,
+            }
+        return {
+            "board_regime": "MAIN_10",
+            "sub_board": "MAIN_10",
+            "label_cn": "沪深主板(10cm)",
+            "limit_pct": 10,
+            "chase_atr_mult": 2.2,
+            "stop_min_pct": 0.035,
+            "stop_max_pct": 0.090,
+        }
+
+
 def compute_trade_plan(
     market: str,
     feat_df: pd.DataFrame,
@@ -1318,20 +1424,47 @@ def compute_trade_plan(
     vol_profile: dict[str, Any],
     smc: dict[str, Any],
     *,
+    symbol: str = "",
     asset_class: str = "equity",
+    is_intraday_bar: bool = False,
+    signal_track: str = "PULLBACK_DIP",
 ) -> dict[str, Any]:
-    """Synthesize concrete, broker-ready entry zone, breakout trigger, stop loss & targets."""
-    row = feat_df.iloc[-1]
-    close = _f(row, "close")
-    atr = _f(row, "atr14", close * 0.025)
-    if not np.isfinite(atr) or atr <= 0:
-        atr = max(close * 0.025, 0.01)
+    """Synthesize concrete, broker-ready static EOD entry zone, breakout trigger, stop loss & targets.
 
-    bbi = _f(row, "bbi", close)
-    ema20 = _f(row, "ema20", close)
-    ema50 = _f(row, "ema50", close)
-    pivot20 = _f(row, "pivot20", close * 1.03)
-    pivot60 = _f(row, "pivot60", close * 1.06)
+    SSOT Invariants (Phase 4):
+      - `ideal_buy_low` / `ideal_buy_high` are anchored strictly to confirmed EOD structure (NEVER clamped
+        by `min(upper, current_price)` so WAIT_PULLBACK never collapses into `buy_zone_high == current_price`).
+      - `stop_loss` is anchored strictly to confirmed prior EOD structure (`prev_eod_EMA50`, `10日波谷`,
+        `AVWAP - 1.5*ATR_eod`, etc.) and NEVER drifts downward when intraday price falls.
+      - `stop_loss_anchor_label` records the exact formula anchor that produced `stop_loss`.
+    """
+    row = feat_df.iloc[-1]
+    eod_idx = -2 if (is_intraday_bar and len(feat_df) >= 2) else -1
+    eod_row = feat_df.iloc[eod_idx]
+    eod_df = feat_df.iloc[:-1] if (is_intraday_bar and len(feat_df) >= 2) else feat_df
+
+    close = _f(row, "close")
+    eod_close = _f(eod_row, "close", close)
+    atr = _f(eod_row, "atr14", eod_close * 0.025)
+    if not np.isfinite(atr) or atr <= 0:
+        atr = max(eod_close * 0.025, 0.01)
+
+    bbi = _f(eod_row, "bbi", eod_close)
+    ema5 = _f(eod_row, "ema5", np.nan)
+    ema10 = _f(eod_row, "ema10", np.nan)
+    ema20 = _f(eod_row, "ema20", eod_close)
+    ema50 = _f(eod_row, "ema50", np.nan)
+    if not np.isfinite(ema5) and len(eod_df) >= 5:
+        ema5 = float(eod_df["close"].astype(float).ewm(span=5, adjust=False).mean().iloc[-1])
+    if not np.isfinite(ema10) and len(eod_df) >= 10:
+        ema10 = float(eod_df["close"].astype(float).ewm(span=10, adjust=False).mean().iloc[-1])
+    pivot20 = _f(eod_row, "pivot20", eod_close * 1.03)
+    pivot60 = _f(eod_row, "pivot60", eod_close * 1.06)
+    swing_low_10d = (
+        float(eod_df["low"].astype(float).tail(10).min())
+        if ("low" in eod_df.columns and len(eod_df) >= 5)
+        else (eod_close - 2.0 * atr)
+    )
     chand = _f(row, "chandelier_22", close - 2.5 * atr)
     chand_ratchet = _f(row, "chandelier_ratchet_22", chand)
     supertrend_val = _f(row, "supertrend_10_3", np.nan)
@@ -1343,12 +1476,12 @@ def compute_trade_plan(
     plus_di14 = _f(row, "plus_di14", np.nan)
     minus_di14 = _f(row, "minus_di14", np.nan)
 
-    # 1. Gather all valid structural supports below current price
+    # 1. Gather all valid structural supports strictly from confirmed EOD close (static intraday!)
     sup_candidates: list[tuple[str, float]] = []
     for nm, val in [
         ("BBI多空线", bbi),
-        ("EMA20", ema20),
-        ("EMA50", ema50),
+        ("日线EMA20", ema20),
+        ("日线EMA50", ema50),
         ("60日低点AVWAP", avwaps.get("avwap_low60")),
         ("财报日AVWAP", avwaps.get("avwap_event")),
         ("90日筹码峰POC", vol_profile.get("poc")),
@@ -1357,37 +1490,33 @@ def compute_trade_plan(
         ("SMC波段前低", smc.get("last_swing_low")),
         ("MACD平台支撑", smc.get("macd_platform_support")),
     ]:
-        if val is not None and np.isfinite(float(val)) and 0 < float(val) <= close * 1.005:
+        if val is not None and np.isfinite(float(val)) and 0 < float(val) <= eod_close * 1.005:
             sup_candidates.append((nm, float(val)))
     if smc.get("bull_ob_zone"):
         ob_lo, ob_hi = smc["bull_ob_zone"]
-        if ob_hi <= close * 1.01:
+        if ob_hi <= eod_close * 1.01:
             sup_candidates.append(("SMC看涨订单块", float(ob_hi)))
     if smc.get("bull_fvg_zone"):
         fvg_lo, fvg_hi = smc["bull_fvg_zone"]
-        if fvg_hi <= close * 1.01:
+        if fvg_hi <= eod_close * 1.01:
             sup_candidates.append(("SMC失衡区FVG", float(fvg_hi)))
 
-    # Sort supports descending (nearest below close first)
     sup_candidates.sort(key=lambda x: x[1], reverse=True)
-
-    # Primary support: highest level within [close - 2.6*ATR, close*0.998]
-    near_sups = [x for x in sup_candidates if close - 2.6 * atr <= x[1] <= close * 0.998]
+    near_sups = [x for x in sup_candidates if eod_close - 2.6 * atr <= x[1] <= eod_close * 0.998]
     if near_sups:
         sup1_name, sup1 = near_sups[0]
     elif sup_candidates:
         sup1_name, sup1 = sup_candidates[0]
     else:
-        sup1_name, sup1 = "ATR动态支撑", close - 1.2 * atr
+        sup1_name, sup1 = "ATR动态支撑", max(0.01, eod_close - 1.2 * atr)
 
-    # Secondary support strictly below sup1 - 0.5*ATR
     deeper_sups = [x for x in sup_candidates if x[1] <= sup1 - 0.6 * atr]
     if deeper_sups:
         sup2_name, sup2 = deeper_sups[0]
     else:
         sup2_name, sup2 = "深层ATR缓冲位", max(0.01, sup1 - 1.5 * atr)
 
-    # 2. Gather all valid resistances above current price
+    # 2. Gather valid resistances strictly above confirmed EOD close
     res_candidates: list[tuple[str, float]] = []
     for nm, val in [
         ("20日突破临界位", pivot20),
@@ -1397,114 +1526,193 @@ def compute_trade_plan(
         ("上方密集成交HVN", vol_profile.get("resist_hvn")),
         ("SMC波段前高", smc.get("last_swing_high")),
     ]:
-        if val is not None and np.isfinite(float(val)) and float(val) >= close * 1.008:
+        if val is not None and np.isfinite(float(val)) and float(val) >= eod_close * 1.008:
             res_candidates.append((nm, float(val)))
     res_candidates.sort(key=lambda x: x[1])
 
     if res_candidates:
         res1_name, res1 = res_candidates[0]
     else:
-        res1_name, res1 = "2.2xATR延展位", close + 2.2 * atr
+        res1_name, res1 = "2.5xATR趋势延展", eod_close + 2.5 * atr
 
     higher_res = [x for x in res_candidates if x[1] >= res1 + 0.8 * atr]
     if higher_res:
         res2_name, res2 = higher_res[0]
     else:
-        res2_name, res2 = "3.8xATR主升延展", max(res1 + 1.5 * atr, close + 3.8 * atr)
+        res2_name, res2 = "4.0xATR主升延展", max(res1 + 1.5 * atr, eod_close + 4.0 * atr)
 
-    # 3. Synthesize actionable entry zone, chase limit, hard stop & targets
-    ideal_low = max(0.01, sup1 - 0.15 * atr)
-    # Anchor upper buy-zone edge structurally near support_1; on elevated single-day surges
-    # (ret_1d >= +3.5%), cap the buffer above support_1 AND stay strictly below surging close
-    # so wide-ATR stocks never drift ideal_buy_high == close and trigger false "in buy zone" cues.
-    ret_1d_raw = _f(row, "ret_1d", np.nan)
-    ret_1d_pct = (ret_1d_raw * 100.0) if np.isfinite(ret_1d_raw) else 0.0
-    if ret_1d_pct >= 3.5:
-        surge_cap = min(close * 0.992, sup1 + min(0.30 * atr, 0.018 * sup1))
-        ideal_high = min(close, surge_cap)
-    elif ret_1d_pct >= 2.5:
-        ideal_high = min(close, sup1 + min(0.35 * atr, 0.022 * sup1))
+    # 3. Decoupled Static Buy Zone (NEVER clamped by intraday `min(close, ...)`!)
+    board_info = _resolve_board_regime_for_plan(symbol, market, asset_class)
+    chase_atr_mult = float(board_info["chase_atr_mult"])
+    stop_min_pct = board_info.get("stop_min_pct")
+    stop_max_pct = board_info.get("stop_max_pct")
+    is_track_a = str(signal_track or "").upper() == "RIGHT_SIDE_LEADER"
+    chase_redline = (ema10 + chase_atr_mult * atr) if np.isfinite(ema10) else (ema20 + (chase_atr_mult + 0.5) * atr)
+    if is_track_a:
+        e10_v = ema10 if np.isfinite(ema10) else ema20
+        e5_v = ema5 if np.isfinite(ema5) else max(e10_v, eod_close * 0.995)
+        ideal_low = max(0.01, e10_v - 0.25 * atr)
+        ideal_high = min(chase_redline * 0.99, max(e5_v + 0.25 * atr, pivot20 * 1.01 if np.isfinite(pivot20) else e5_v + 0.25 * atr))
+        if ideal_high <= ideal_low:
+            ideal_high = ideal_low + 0.45 * atr
+        buy_zone_anchor_label = "EMA5/EMA10强势承接带"
     else:
-        ideal_high = min(close, sup1 + 0.40 * atr)
-    if ideal_high < ideal_low:
-        ideal_low = max(0.01, min(sup1, close - 0.6 * atr, ideal_high))
-        ideal_high = min(close, max(ideal_low, sup1 + 0.25 * atr))
-        if ret_1d_pct >= 3.5 and ideal_low < close * 0.992:
-            ideal_high = min(ideal_high, close * 0.992)
+        ideal_low = max(0.01, sup1 - 0.20 * atr)
+        ideal_high = sup1 + 0.35 * atr
+        buy_zone_anchor_label = f"{sup1_name}结构买区"
     ideal_mid = 0.5 * (ideal_low + ideal_high)
 
-    breakout_trigger = max(pivot20 * 1.002, close * 1.002) if np.isfinite(pivot20) else close * 1.01
-    chase_limit = min(ideal_high + 1.25 * atr, bbi + 2.0 * atr) if np.isfinite(bbi) else (ideal_high + 1.25 * atr)
-    chase_limit = max(chase_limit, ideal_high * 1.01)
+    breakout_trigger = max(pivot20 * 1.002, ideal_high * 1.005) if np.isfinite(pivot20) else ideal_high * 1.01
+    chase_limit = max(chase_redline, ideal_high * 1.015)
 
-    # Hard Stop anchored structurally below support_1 with ATR noise buffer, clamped cleanly
-    raw_stop = sup1 - 0.65 * atr
-    # Keep stop within reasonable [1.1*ATR, 2.8*ATR] below ideal entry
-    stop_loss = float(np.clip(raw_stop, ideal_mid - 2.8 * atr, ideal_mid - 1.1 * atr))
-    # Ultra-low-volatility bond/money-market ETFs (ATR < 0.4% of price) use tight 0.8% floor instead of 2.5%
-    max_stop_ratio = 0.992 if (close > 0 and (atr / close) < 0.004) else 0.975
-    stop_loss = max(0.01, min(stop_loss, close * max_stop_ratio))
+    # 4. Static Daily Structural Stop-Loss (anchored to confirmed EOD bar; NEVER drops with intraday close!)
+    nd = 2 if market == "US" or close >= 10 else 3
+    av_ref = avwaps.get("avwap_event") or avwaps.get("avwap_low60")
+    stop_cands: list[tuple[str, float]] = []
+    if np.isfinite(ema50) and ema50 > 0:
+        stop_cands.append(("日线EMA50", float(ema50)))
+    if np.isfinite(swing_low_10d) and swing_low_10d > 0:
+        stop_cands.append(("10日波谷", float(swing_low_10d)))
+    if av_ref is not None and np.isfinite(float(av_ref)) and float(av_ref) > 0:
+        stop_cands.append(("AVWAP-1.5ATR", max(0.01, float(av_ref) - 1.5 * atr)))
+    if is_track_a and np.isfinite(ema20) and ema20 > 0:
+        stop_cands.append(("日线EMA20-1.0ATR", max(0.01, float(ema20) - 1.0 * atr)))
+
+    if stop_min_pct is not None and stop_max_pct is not None:
+        # Board-adaptive CN equity structural stop width band: MAIN_10 [3.5%, 9.0%] vs GEM_STAR_20 [4.5%, 12.5%]
+        # Enforce >= 1.35 * ATR_eod anti-whipsaw noise floor (clamped inside board band) so low-vol blue chips
+        # keep tight stops while high-beta Main-Board tech leaders avoid 3.5%-floor whipsaws & over-sizing.
+        scale = float(10 ** nd)
+        pct_floor = max(0.01, math.ceil(ideal_mid * (1.0 - float(stop_max_pct)) * scale) / scale)
+        pct_ceil = max(pct_floor, math.floor(ideal_mid * (1.0 - float(stop_min_pct)) * scale) / scale)
+        atr_ref = min(ideal_mid, eod_close) if eod_close > 0 else ideal_mid
+        atr_ceil = max(0.01, math.floor((atr_ref - 1.35 * atr) * scale) / scale)
+        ideal_low_ceil = math.floor((ideal_low * 0.992) * scale) / scale
+        max_stop_ceil = max(pct_floor, min(pct_ceil, atr_ceil, ideal_low_ceil))
+        # Cap excessive ATR distance (<= 2.8*ATR_eod) so low-vol blue chips never grab a 4.5xATR distant stop
+        atr_floor = max(0.01, math.ceil((ideal_mid - 2.8 * atr) * scale) / scale)
+        min_stop_floor = max(pct_floor, min(max_stop_ceil, atr_floor))
+        in_band_stops = [(nm, v) for nm, v in stop_cands if min_stop_floor <= v <= max_stop_ceil]
+        if in_band_stops:
+            in_band_stops.sort(key=lambda x: x[1], reverse=True)
+            stop_loss_anchor_label, stop_loss = in_band_stops[0]
+        else:
+            raw_fb = max(0.01, sup1 - 0.85 * atr)
+            if raw_fb < min_stop_floor:
+                stop_loss = min_stop_floor
+                stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}止损上限({float(stop_max_pct)*100:.1f}%)"
+            elif raw_fb > max_stop_ceil:
+                stop_loss = max_stop_ceil
+                if atr_ceil <= pct_ceil + 1e-9 and atr_ceil <= ideal_low_ceil + 1e-9 and max_stop_ceil > pct_floor + 1e-9:
+                    stop_loss_anchor_label = f"{sup1_name}·1.35ATR防洗盘"
+                elif max_stop_ceil <= pct_floor + 1e-9:
+                    stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}止损上限({float(stop_max_pct)*100:.1f}%)"
+                else:
+                    stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}最小缓冲({float(stop_min_pct)*100:.1f}%)"
+            else:
+                stop_loss = raw_fb
+                stop_loss_anchor_label = f"{sup1_name}-0.85ATR"
+        stop_loss = min(pct_ceil, max(pct_floor, round(stop_loss, nd)))
+    else:
+        is_low_vol_etf = str(asset_class or "equity").lower() == "etf" and eod_close > 0 and (atr / eod_close) < 0.004
+        min_stop_floor = max(0.01, ideal_mid - 2.8 * atr)
+        max_stop_ceil = min(
+            ideal_mid - (0.6 * atr if is_low_vol_etf else 1.1 * atr),
+            ideal_low * (0.992 if is_low_vol_etf else 0.985),
+        )
+
+        in_band_stops = [(nm, v) for nm, v in stop_cands if min_stop_floor <= v <= max_stop_ceil]
+        if in_band_stops:
+            in_band_stops.sort(key=lambda x: x[1], reverse=True)
+            stop_loss_anchor_label, stop_loss = in_band_stops[0]
+        else:
+            below_ceil = [(nm, v) for nm, v in stop_cands if max(0.01, ideal_mid - 3.5 * atr) <= v <= max_stop_ceil]
+            if below_ceil:
+                below_ceil.sort(key=lambda x: x[1], reverse=True)
+                stop_loss_anchor_label, stop_loss = below_ceil[0]
+            else:
+                stop_loss = max(0.01, min(max_stop_ceil, sup1 - 0.85 * atr))
+                stop_loss_anchor_label = f"{sup1_name}-0.85ATR"
 
     risk_now = max(close - stop_loss, 0.01)
     risk_ideal = max(ideal_mid - stop_loss, 0.01)
 
-    # Take profit T1 & T2: HONEST structural resistances (never invent a fake 3.0R floor under overhead resistance!)
-    # True blue-sky extension requires NO overhead structural resistance AND clear overhead supply (<=15%).
-    # Low-volatility/defensive ETFs are capped at realistic 1.85R / 2.8xATR instead of inflated 3.0R equity targets.
+    # Take profit T1 & T2: HONEST structural resistances (never invent fake 3.0R under resistance!)
+    # For Track A blue-sky right-side leaders with clear overhead, use trend momentum targets (+2.5*ATR / +4.0*ATR).
     ov_supply_tp = float(vol_profile.get("overhead_supply_pct") or 0.0)
     dist_hi252_tp = _f(row, "dist_high252", np.nan)
     is_etf_tp = str(asset_class or "equity").lower() == "etf"
-    # True blue-sky breakout: either no overhead resistance OR within 3% of 52w high with <=15% supply
     is_true_blue_sky = (not res_candidates) or (
         ov_supply_tp <= 0.15 and np.isfinite(dist_hi252_tp) and dist_hi252_tp >= -0.03
     )
+    # Track A right-side leader sitting near immediate breakout pivot with light overhead (<25%):
+    # do NOT treat the immediate breakout pivot itself as a hard T1 resistance ceiling!
+    is_track_a_clear_breakout = (
+        is_track_a
+        and not is_etf_tp
+        and ov_supply_tp < 0.25
+        and (not res_candidates or res1 <= eod_close + 1.2 * atr)
+    )
 
-    if res_candidates and not is_true_blue_sky:
+    if res_candidates and not is_true_blue_sky and not is_track_a_clear_breakout:
         t1 = res1
-        t1_label = f"结构阻力·{res1_name}" if res_candidates else "2.2xATR延展位"
+        t1_label = f"结构阻力·{res1_name}"
         if higher_res:
             t2 = res2
             t2_label = f"上层阻力·{res2_name}"
             t2_is_structural = True
-        elif res_candidates:
-            # Single known overhead resistance: cap conservative extension, never fake 3.0R
+        else:
             ext_mult = 1.0 if is_etf_tp else 1.2
             rr_cap = 1.75 if is_etf_tp else 2.2
-            t2 = min(res1 + ext_mult * atr, max(res1 * 1.012, close + rr_cap * risk_now))
+            t2 = min(res1 + ext_mult * atr, max(res1 * 1.012, eod_close + rr_cap * max(eod_close - stop_loss, 0.01)))
             t2_label = f"阻力突破延展({res1_name}上方{ext_mult:.1f}xATR)"
             t2_is_structural = False
-        else:
-            # No explicit resistance found, but heavy overhead supply (>15%) — stay conservative
-            t2 = min(close + 2.0 * risk_now, close + 3.2 * atr)
-            t2_label = "筹码承压保守延展(套牢>15%)"
-            t2_is_structural = False
     elif is_etf_tp:
-        # Blue-sky ETF: realistic bounded extension (prevents defensive ETFs from getting synthetic ~2.8R / A-tier inflation)
-        t1 = close + 1.25 * risk_now
+        t1 = eod_close + 1.25 * max(eod_close - stop_loss, 0.01)
         t1_label = "ETF顺势目标T1(1.25R)"
-        t2 = min(close + 1.85 * risk_now, close + 2.8 * atr)
-        t2 = max(t2, t1 + 0.35 * risk_now)
+        t2 = min(eod_close + 1.85 * max(eod_close - stop_loss, 0.01), eod_close + 2.8 * atr)
+        t2 = max(t2, t1 + 0.35 * max(eod_close - stop_loss, 0.01))
         t2_label = "ETF稳健蓝海目标(封顶1.85R)"
         t2_is_structural = True
+    elif is_track_a or is_true_blue_sky:
+        # Blue-sky right-side leader: dynamic trend momentum targets (+2.5*ATR / +4.0*ATR from entry anchor)
+        entry_anchor_tp = max(eod_close, ideal_mid)
+        t1 = entry_anchor_tp + 2.5 * atr
+        t1_label = "主升动量目标T1(2.5xATR)"
+        t2 = entry_anchor_tp + 4.0 * atr
+        t2_label = "主升趋势延展T2(4.0xATR·上方无明显套牢)"
+        t2_is_structural = True
     else:
-        # Genuine equity blue-sky breakout (no overhead resistance & <=15% overhead supply)
-        t1 = close + 1.8 * risk_now
+        t1 = eod_close + 1.8 * max(eod_close - stop_loss, 0.01)
         t1_label = "1.8R蓝海顺势目标"
-        t2 = max(t1 + 1.0 * risk_now, close + 3.0 * risk_now)
+        t2 = max(t1 + 1.0 * max(eod_close - stop_loss, 0.01), eod_close + 3.0 * max(eod_close - stop_loss, 0.01))
         t2_label = "3.0R蓝海主升目标(上方无明显套牢阻力)"
         t2_is_structural = True
 
     real_resist1_rr = (res1 - close) / risk_now if res_candidates else ((t1 - close) / risk_now)
     rr_now = (t2 - close) / risk_now
     rr_ideal = (t2 - ideal_mid) / risk_ideal
-    stop_pct_now = (close - stop_loss) / close * 100.0
-    dist_to_ideal_pct = (close - ideal_high) / close * 100.0
+    stop_pct_now = max(0.0, (close - stop_loss) / close * 100.0) if close > 0 else 0.0
+    stop_width_pct = max(0.0, (ideal_mid - stop_loss) / ideal_mid * 100.0) if ideal_mid > 0 else stop_pct_now
+    dist_to_ideal_pct = (close - ideal_high) / close * 100.0 if close > 0 else 0.0
 
-    nd = 2 if market == "US" or close >= 10 else 3
     return {
         "price": round(close, nd),
+        "eod_close": round(eod_close, nd),
         "atr14": round(atr, nd),
-        "atr_pct": round(atr / close * 100.0, 2),
+        "atr14_eod": round(atr, nd),
+        "atr_pct": round(atr / close * 100.0, 2) if close > 0 else 0.0,
+        "board_regime": board_info["board_regime"],
+        "sub_board": board_info["sub_board"],
+        "limit_pct": board_info["limit_pct"],
+        "chase_atr_mult": chase_atr_mult,
+        "stop_band_pct": (
+            [round(float(stop_min_pct) * 100.0, 1), round(float(stop_max_pct) * 100.0, 1)]
+            if (stop_min_pct is not None and stop_max_pct is not None)
+            else None
+        ),
+        "stop_width_pct": round(stop_width_pct, 2),
+        "is_intraday_anchored": bool(is_intraday_bar and len(feat_df) >= 2),
         "support_1": round(sup1, nd),
         "support_1_label": sup1_name,
         "support_2": round(sup2, nd),
@@ -1515,9 +1723,12 @@ def compute_trade_plan(
         "resist_2_label": res2_name,
         "ideal_buy_low": round(ideal_low, nd),
         "ideal_buy_high": round(ideal_high, nd),
+        "buy_zone_anchor_label": buy_zone_anchor_label,
         "breakout_trigger": round(breakout_trigger, nd),
         "chase_limit": round(chase_limit, nd),
+        "chase_redline": round(chase_redline, nd),
         "stop_loss": round(stop_loss, nd),
+        "stop_loss_anchor_label": stop_loss_anchor_label,
         "stop_pct_from_now": round(stop_pct_now, 2),
         "chandelier_trail": round(max(0.01, chand), nd) if np.isfinite(chand) else None,
         "chandelier_ratchet": round(max(0.01, chand_ratchet), nd) if np.isfinite(chand_ratchet) else None,
@@ -1888,8 +2099,26 @@ def evaluate_stock_fusion(
 
     fusion_score = round(float(np.clip(fusion_score, 0.0, 99.0)), 1)
 
-    # Trade plan prices
-    plan = compute_trade_plan(market, feat_df, avwaps, vol_profile, smc, asset_class=asset_class)
+    # Trade plan prices (static EOD buy zone & structural stop loss!)
+    is_intra_eval = bool((regime_info or {}).get("is_intraday_bar", False))
+    plan_track = "RIGHT_SIDE_LEADER" if (
+        stage_code == "STAGE_2_UPTREND"
+        and ov_supply < 0.30
+        and np.isfinite(dist_high252)
+        and dist_high252 >= -0.20
+        and _f(row, "ret_60d", -1.0) > 0.0
+    ) else "PULLBACK_DIP"
+    plan = compute_trade_plan(
+        market,
+        feat_df,
+        avwaps,
+        vol_profile,
+        smc,
+        symbol=symbol,
+        asset_class=asset_class,
+        is_intraday_bar=is_intra_eval,
+        signal_track=plan_track,
+    )
 
     # Optional 1h multi-timeframe alignment (when available in `ask_stock`)
     mtf_1h = None
@@ -2325,6 +2554,8 @@ def evaluate_stock_fusion(
             "ret_5d_pct": round(_f(row, "ret_5d", 0.0) * 100.0, 2),
             "ret_20d_pct": round(_f(row, "ret_20d", 0.0) * 100.0, 2),
             "bbi": round(bbi, 3) if np.isfinite(bbi) else None,
+            "ema5": round(_f(row, "ema5"), 3) if np.isfinite(_f(row, "ema5")) else None,
+            "ema10": round(_f(row, "ema10"), 3) if np.isfinite(_f(row, "ema10")) else None,
             "ema20": round(_f(row, "ema20"), 3) if np.isfinite(_f(row, "ema20")) else None,
             "ema50": round(ema50, 3) if np.isfinite(ema50) else None,
             "ma200": round(_f(row, "ma200"), 3) if np.isfinite(_f(row, "ma200")) else None,
@@ -2368,6 +2599,8 @@ def evaluate_stock_fusion(
             "rsi2": round(_f(row, "rsi2", 50.0), 1),
         },
         "weakest_link": weakest_links[0],
+        "invalidation_rule": f"日线收盘有效跌破止损位 {'$' if str(market).upper() == 'US' else '¥'}{plan['stop_loss']} ({plan['stop_loss_anchor_label']}) 则无条件止损离场",
+        "core_resistance_notes": [w for w in weakest_links if "无条件止损" not in w],
         "all_warnings": weakest_links,
         "path_a": path_a,
         "path_b": path_b,

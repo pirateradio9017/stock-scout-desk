@@ -1186,6 +1186,8 @@ def build_symbol_feature_frame(df: pd.DataFrame, bench_close: pd.Series | None =
     # Classic pirateradio indicators (as foundation)
     out["bbi"] = compute_bbi(close)
     out["bbi_slope"] = out["bbi"] - out["bbi"].shift(3)
+    out["ema5"] = compute_ema(close, 5)
+    out["ema10"] = compute_ema(close, 10)
     out["ema20"] = compute_ema(close, 20)
     out["ema50"] = compute_ema(close, 50)
     out["ema120"] = compute_ema(close, 120)

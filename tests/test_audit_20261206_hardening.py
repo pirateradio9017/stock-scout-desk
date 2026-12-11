@@ -274,8 +274,9 @@ def test_m3_star_market_200_share_minimum_in_account_sizing() -> None:
     assert sz_blocked["shares"] == 0
     assert sz_blocked["min_order_qty"] == 200
     assert sz_blocked["qty_step"] == 1
+    assert sz_blocked["sizing_binding_constraint"] == "MIN_LOT_OVER_BUDGET"
 
-    # When budget allows 237.6 shares on STAR -> valid 237 shares (1-share increment above 200!)
+    # When budget allows 237.6 shares on STAR -> real SSE STAR rule (>=200, +1 share increment) yields 237 shares!
     sz_ok = ce.compute_aligned_account_sizing(
         "CN",
         price=100.0,
@@ -288,6 +289,7 @@ def test_m3_star_market_200_share_minimum_in_account_sizing() -> None:
         asset_class="equity",
     )
     assert sz_ok["shares"] == 237
+    assert sz_ok["actual_risk"] <= sz_ok["risk_budget"] + 1e-6
 
 
 def test_m4_m5_extended_session_halt_priority_transition_pause_and_future_print() -> None:

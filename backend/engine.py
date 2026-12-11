@@ -112,6 +112,14 @@ from backend.cn_market_intel import (  # noqa: E402
     fetch_cn_event_risk_batch,
     load_cached_cn_weather,
 )
+from backend.decision_plan import (  # noqa: E402
+    build_decision_plan,
+    compute_resistance_aware_rr,
+    is_tail_session_window,
+    resolve_action_consistent_conviction_label,
+    sanitize_intraday_tail_copy,
+)
+from backend.regime_router import evaluate_dual_track_profile  # noqa: E402
 from backend.cn_national_team import (  # noqa: E402
     NT_ETF_BY_SYMBOL,
     fetch_cn_stock_national_team_holders,
@@ -2070,43 +2078,39 @@ def _compute_sizing_reference(
     equity: float | None = None,
     symbol: str = "",
     asset_class: str = "equity",
+    entry_price: float | None = None,
+    entry_basis: str = "reference_price",
+    plan_violations: list[str] | None = None,
 ) -> dict[str, Any]:
     """Deterministic paper risk sizing reference ($500,000 US / ¥1,000,000 CN, 0.5% default risk).
 
-    Applies real volatility scaling (when atr_ratio > 1.5), market regime sizing multiplier
-    (RISK_ON 1.0x / SELECTIVE 0.7x / DEFENSIVE 0.4x), leveraged ETF half-size discipline,
-    exchange lot rules (including STAR 688/689 200-share minimum + 1-share step), and
-    optional Trading-Desk top-down portfolio weight (`position_pct` / `position_label`) cap.
+    Applies volatility scaling (atr_ratio > 1.5), market regime multiplier, leveraged ETF cap,
+    and real A-share exchange order-quantity rounding (STAR >=200 & +1 share; BSE >=100 & +1 share; Main/ChiNext/ETF 100-share multiples).
     """
     from backend.conviction_engine import _resolve_cn_order_lot_rules
+    from backend.decision_plan import round_market_shares
 
-    equity = float(equity) if (equity is not None and float(equity) > 0) else (500_000.0 if market == "US" else 1_000_000.0)
-    cur = "$" if market == "US" else "¥"
+    eff_equity = float(equity) if (equity is not None and float(equity) > 0) else (500_000.0 if market.upper() == "US" else 1_000_000.0)
+    mkt = market.upper()
+    cur = "$" if mkt == "US" else "¥"
     base_risk_pct = 0.005
     eff_risk_pct = base_risk_pct * max(0.2, min(1.0, float(regime_mult)))
     if atr_ratio and atr_ratio > 1.5:
         eff_risk_pct = eff_risk_pct / float(atr_ratio)
-    risk_budget = equity * eff_risk_pct
+    risk_budget = eff_equity * eff_risk_pct
     max_notional_pct = 0.15 if leveraged else 0.35
     if position_pct is not None:
-        if position_pct <= 0:
-            max_notional_pct = 0.0
-        else:
-            max_notional_pct = min(max_notional_pct, float(position_pct) / 100.0)
-    max_notional = equity * max_notional_pct
-    stop_dist = max(price - stop_loss, 0.01)
-    min_order_qty, qty_step, board_code = _resolve_cn_order_lot_rules(
-        market, symbol=symbol, asset_class=asset_class
-    )
-    lot = min_order_qty
-
-    raw_shares = min(risk_budget / stop_dist, max_notional / max(price, 0.01)) if max_notional > 0 else 0.0
-    if raw_shares + 1e-9 < min_order_qty or raw_shares <= 0:
-        shares = 0
-    else:
-        shares = min_order_qty + int(math.floor((raw_shares + 1e-9 - min_order_qty) / float(qty_step)) * qty_step)
-    notional = shares * price
+        max_notional_pct = 0.0 if position_pct <= 0 else min(max_notional_pct, float(position_pct) / 100.0)
+    max_notional = eff_equity * max_notional_pct
+    px = max(float(entry_price if (entry_price is not None and float(entry_price) > 0) else price), 0.01)
+    stop_dist = max(px - float(stop_loss), 0.01)
+    min_order_qty, qty_step, board_code = _resolve_cn_order_lot_rules(mkt, symbol=symbol, asset_class=asset_class)
+    raw_shares = min(risk_budget / stop_dist, max_notional / px) if max_notional > 0 else 0.0
+    shares = round_market_shares(mkt, symbol, raw_shares, asset_class=asset_class) if raw_shares > 0 else 0
+    notional = shares * px
     actual_risk = shares * stop_dist
+    acct_pct = round(notional / eff_equity * 100.0, 1) if eff_equity > 0 else 0.0
+    camp_pct = round(float(position_pct), 1) if position_pct is not None else acct_pct
     adj_tags: list[str] = []
     if position_label:
         adj_tags.append(position_label)
@@ -2117,41 +2121,77 @@ def _compute_sizing_reference(
     if leveraged:
         adj_tags.append("杠杆ETF上限15%")
     adj_str = f"（{' / '.join(adj_tags)}）" if adj_tags else ""
-    lot_desc = f"科创板最小申报({min_order_qty}股起)" if board_code == "STAR" else (f"手({min_order_qty}股)" if min_order_qty > 1 else "股")
+    if board_code == "STAR":
+        lot_desc = f"科创板最小申报({min_order_qty}股起、超{min_order_qty}股按1股递增)"
+    elif board_code == "BSE":
+        lot_desc = f"北交所最小申报({min_order_qty}股起、超{min_order_qty}股按1股递增)"
+    else:
+        lot_desc = f"手({min_order_qty}股)" if min_order_qty > 1 else "股"
+    one_lot_risk = min_order_qty * stop_dist
+    min_lot_risk_pct = round((one_lot_risk / eff_equity) * 100.0, 2) if eff_equity > 0 else 0.0
     if position_pct is not None and position_pct <= 0:
         note = f"交易台仓位纪律：{position_label or '0% 观察/规避'}，当前不分配实盘股票风险预算。"
     else:
         note = (
-            f"按 {cur}{equity:,.0f} 参考账户、单笔 {eff_risk_pct*100:.2f}% 风险预算（{cur}{risk_budget:.1f}）{adj_str}测算："
+            f"按 {cur}{eff_equity:,.0f} 参考账户、单笔 {eff_risk_pct*100:.2f}% 风险预算（{cur}{risk_budget:.1f}）{adj_str}测算："
             + (
-                f"上限约 {shares} 股（市值 {cur}{notional:,.0f}，账户实占 {notional/equity*100:.1f}%，触发止损约亏 {cur}{actual_risk:.1f}）。"
+                f"上限约 {shares} 股（市值 {cur}{notional:,.0f}，账户实占 {acct_pct:.1f}%，触发止损约亏 {cur}{actual_risk:.1f}）。"
                 if shares > 0
-                else f"单{lot_desc}止损风险已超过 {cur}{risk_budget:.1f} 预算线，小账户不宜强开（组合建议比例 {position_pct:.0f}% 可用行业ETF替代）。"
-                if position_pct
                 else f"单{lot_desc}止损风险已超过 {cur}{risk_budget:.1f} 预算线，小账户不宜强开。"
             )
         )
-    acct_pct = round(notional / equity * 100.0, 1) if equity > 0 else 0.0
     return {
-        "default_equity": equity,
+        "default_equity": eff_equity,
         "currency": cur,
-        "lot_size": lot,
+        "board": board_code,
+        "lot_size": min_order_qty,
+        "min_order_qty": min_order_qty,
+        "qty_step": qty_step,
         "base_risk_pct": round(base_risk_pct * 100.0, 2),
         "effective_risk_pct": round(eff_risk_pct * 100.0, 3),
         "regime_mult": round(float(regime_mult), 2),
         "atr_ratio": round(float(atr_ratio), 2) if atr_ratio else None,
         "risk_budget": round(risk_budget, 2),
-        "portfolio_position_pct": round(float(position_pct), 1) if position_pct is not None else acct_pct,
+        "one_lot_risk": round(one_lot_risk, 2),
+        "min_lot_risk_pct": min_lot_risk_pct,
+        "portfolio_position_pct": camp_pct,
+        "campaign_max_pct": camp_pct,
+        "tranche_exec_pct": acct_pct,
+        "exec_shares": shares,
         "position_label": position_label,
         "position_tone": position_tone,
         "shares": shares,
         "suggested_shares": shares,
         "notional": round(notional, 2),
-        "notional_pct": round(float(position_pct), 1) if (position_pct is not None and position_pct > 0) else acct_pct,
+        "notional_pct": camp_pct if (position_pct is not None and position_pct > 0) else acct_pct,
         "account_notional_pct": acct_pct,
         "actual_risk": round(actual_risk, 2),
         "note": note,
+        "summary": note,
     }
+
+
+def _read_snapshot_pick_ssot(market: str, symbol: str, as_of_date: str | None = None) -> dict[str, Any] | None:
+    """Lookup matching symbol in today's official latest_{MKT}.json snapshot for list/detail SSOT parity."""
+    if not as_of_date:
+        return None
+    snap_p = APP_ROOT / "data" / "daily_picks" / f"latest_{market.upper()}.json"
+    if not snap_p.is_file():
+        return None
+    try:
+        snap = json.loads(snap_p.read_text(encoding="utf-8"))
+        if not isinstance(snap, dict):
+            return None
+        sym_u = str(symbol or "").upper()
+        for key in ("top_picks", "pullback_watch", "tech_top_picks", "etf_top_picks", "bottom_ignition_picks", "risk_warnings"):
+            for it in (snap.get(key) or []):
+                if isinstance(it, dict) and str(it.get("symbol") or "").upper() == sym_u:
+                    snap_d = str(it.get("as_of_date") or snap.get("date") or "")[:10]
+                    if snap_d and snap_d == str(as_of_date)[:10]:
+                        return it
+    except Exception:
+        return None
+    return None
 
 
 def _analyze_news_catalysts(
@@ -2215,6 +2255,7 @@ def build_cio_reasoning(
     ext_quote: dict[str, Any] | None = None,
     ext_guard: dict[str, Any] | None = None,
     news_signal: dict[str, Any] | None = None,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any]:
     """Build structured, strictly grounded CIO V3 reasoning (Stage + 6-Axis Alignment + Conflict + Street Alpha + Red-Team)."""
     sym = diag["symbol"]
@@ -2581,6 +2622,21 @@ def build_cio_reasoning(
         else f"基本面 {fund_grade_cn}（{fund_short}）"
     )
 
+    # Strict Risk-Field Separation (Phase 4.6):
+    # - `invalidation_rule` / 红队底线 / 失效底线 MUST ONLY carry the sole quantitative stop-loss exit condition.
+    # - Overhead supply ("上方近90日套牢筹码偏重") & non-stop warnings live in `core_resistance_notes`.
+    stop_anchor_lbl = str(tp.get("stop_loss_anchor_label") or tp.get("support_1_label") or "日线结构止损")
+    invalidation_rule = str(
+        diag.get("invalidation_rule")
+        or f"日线收盘有效跌破止损位 {cur}{tp['stop_loss']} ({stop_anchor_lbl}) 则无条件止损离场"
+    )
+    core_resistance_notes: list[str] = list(diag.get("core_resistance_notes") or [])
+    if ov_pct >= 45 and not any("套牢筹码" in x for x in core_resistance_notes):
+        core_resistance_notes.insert(0, f"上方近90日套牢筹码偏重({ov_pct}%)")
+    for w_item in red_items:
+        if w_item and w_item not in core_resistance_notes and "无条件止损" not in w_item:
+            core_resistance_notes.append(w_item)
+
     glance_bullets = [
         {
             "tag": "核心驱动",
@@ -2600,20 +2656,25 @@ def build_cio_reasoning(
         {
             "tag": "红队底线",
             "tone": "bad",
-            "text": (red_items[0] if red_items else f"跌破 {cur}{tp['stop_loss']} 多头失效，严禁向下摊平"),
+            "text": invalidation_rule,
         },
     ]
+
+    def _st(s: str) -> str:
+        return sanitize_intraday_tail_copy(s, diag["market"], now_dt=now_dt) if now_dt is not None else s
 
     llm = get_llm_status()
     return {
         "mode": "DETERMINISTIC_CIO_V3",
         "cio_schema": CIO_SCHEMA_VERSION,
         "conviction": diag.get("conviction", "LOW"),
-        "conviction_cn": conv_cn,
+        "conviction_cn": _st(conv_cn),
         "stage": stage,
         "alignment": alignment,
         "alignment_summary": {"bull": bull_cnt, "warn": warn_cnt, "total": len(alignment)},
-        "key_conflict": key_conflict,
+        "key_conflict": _st(key_conflict),
+        "invalidation_rule": _st(invalidation_rule),
+        "core_resistance_notes": [_st(x) for x in core_resistance_notes[:6]],
         "insider_signal": insider_sig,
         "score_breakdown": sb,
         "news_signal": nsig,
@@ -2622,15 +2683,15 @@ def build_cio_reasoning(
         "ai_model": llm["active_model"],
         "action_short": ACTION_SHORT_CN.get(act, act),
         "regime_short": REGIME_SHORT_CN.get(reg["regime"], reg["regime"]),
-        "short_call": short_call,
-        "glance_bullets": glance_bullets,
-        "headline": headline,
-        "edge": " ".join(edge_parts),
-        "priced_in": " ".join(priced_parts),
-        "execution": " ".join(exec_parts),
-        "red_team": red_items[:6],
-        "path_a": diag["path_a"],
-        "path_b": diag["path_b"],
+        "short_call": _st(short_call),
+        "glance_bullets": [{**b, "text": _st(str(b.get("text") or ""))} for b in glance_bullets],
+        "headline": _st(headline),
+        "edge": _st(" ".join(edge_parts)),
+        "priced_in": _st(" ".join(priced_parts)),
+        "execution": _st(" ".join(exec_parts)),
+        "red_team": [_st(x) for x in red_items[:6]],
+        "path_a": _st(diag["path_a"]),
+        "path_b": _st(diag["path_b"]),
     }
 
 
@@ -2711,7 +2772,7 @@ def _lookup_known_meta(market: str, sym: str) -> dict[str, Any]:
     return {}
 
 
-def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any]:
+def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datetime | None = None) -> dict[str, Any]:
     """Run complete single-stock telemetry, 6-playbook diagnosis, flow, news, chart & CIO reasoning."""
     _load_disk_watchlist_cache()
     raw_clean = str(raw_ticker or "").strip()
@@ -2941,6 +3002,8 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
         regime_info = assess_market_regime(market, bench_df, b_bbi, b_ma50, macro_info=macro_info)
         regime_info["breadth_source"] = b_src
         signal_as_of_date = str(df_1d["date_str"].iloc[-1])[:10] if ("date_str" in df_1d.columns and len(df_1d) > 0) else None
+        is_intraday_live_bar = bool(sess_live["is_intraday"] and signal_as_of_date == sess_live["trade_date"])
+        regime_info["is_intraday_bar"] = is_intraday_live_bar
         fund_store = fut_fund.result()
         calibration = fut_cal.result()
         fund = dict(fund_store.get_snapshot(market, sym, as_of_date=signal_as_of_date))
@@ -3108,17 +3171,32 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
         from backend.conviction_engine import compute_net_reward_risk_detail
 
         is_etf_flag = str(meta.get("asset_class") or "equity").lower() == "etf"
-        rr_det = compute_net_reward_risk_detail(
+        tp_d = diag["trade_plan"]
+        ov_pct_d = round(float((diag.get("volume_profile") or {}).get("overhead_supply_pct") or 0.0) * 100.0, 1)
+        buy_mid_d = 0.5 * (float(tp_d.get("ideal_buy_low") or px) + float(tp_d.get("ideal_buy_high") or px))
+        rr_pack = compute_resistance_aware_rr(
             market,
-            px,
-            diag["trade_plan"].get("stop_loss"),
-            diag["trade_plan"].get("target_2"),
+            current_price=px,
+            buy_zone_mid=buy_mid_d,
+            stop_loss=float(tp_d.get("stop_loss") or 0.0),
+            target_1=float(tp_d.get("target_1") or 0.0),
+            target_2=float(tp_d.get("target_2") or 0.0),
+            overhang_90d_pct=ov_pct_d,
             is_etf=is_etf_flag,
         )
-        net_rr = rr_det["net_rr"]
-        cost_bps = float(rr_det["est_cost_bps"])
-        rr_missing_reason = rr_det["missing_reason"]
+        net_rr = rr_pack["effective_rr"] if rr_pack["effective_rr"] is not None else rr_pack["net_rr_market"]
+        cost_bps = float(rr_pack["est_cost_bps"])
+        rr_missing_reason = rr_pack["missing_reason"]
         macro_budget_pct, _, macro_budget_lbl = compute_macro_risk_budget(regime_info)
+        reg_state_single = "RISK_ON" if str(regime_info.get("regime") or "").upper() == "RISK_ON" else ("RISK_OFF" if str(regime_info.get("regime") or "").upper() == "DEFENSIVE" else "NEUTRAL")
+        dual_track_single = evaluate_dual_track_profile(
+            {**diag, "valuation": setup_val, "category": category, "mainline_score": ml_score},
+            market=market,
+            regime_state=reg_state_single,
+        )
+        diag["dual_track"] = dual_track_single
+        diag["signal_track"] = dual_track_single["assigned_track"]
+        diag["signal_track_label"] = dual_track_single["assigned_track_label"]
         conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(
             market,
             diag,
@@ -3130,6 +3208,9 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
             ext_guard=effective_ext_guard,
             theme_ctx=theme_ctx,
             rr_missing_reason=rr_missing_reason,
+            signal_track=dual_track_single["assigned_track"],
+            regime_state=reg_state_single,
+            now_dt=now_dt,
         )
         val_tag, val_score = build_valuation_tag_and_score(market, diag, setup_val, category, ext_quote=ext_quote)
         # Reconcile action BEFORE computing position guide so WAIT_PULLBACK / AVOID_EXIT overrides apply to sizing
@@ -3170,6 +3251,14 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
             macro_budget_pct=macro_budget_pct,
         )
         # Final pass with resolved pos_pct (ensures pos_pct==0 never leaves action=BUY_NOW)
+        # Inherit portfolio campaign_max_pct from today's official snapshot when available (List/Detail SSOT parity!)
+        snap_ssot = _read_snapshot_pick_ssot(market, sym, as_of_date=signal_as_of_date)
+        if snap_ssot is not None and snap_ssot.get("campaign_max_pct") is not None:
+            pos_pct = float(snap_ssot["campaign_max_pct"])
+            if snap_ssot.get("position_label"):
+                pos_label = str(snap_ssot["position_label"])
+            if snap_ssot.get("position_tone"):
+                pos_tone = str(snap_ssot["position_tone"])
         diag["action"] = reconcile_action_with_conviction(
             diag["action"],
             conv_tier=conv_tier,
@@ -3189,6 +3278,9 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
             pos_pct=pos_pct,
         )
         diag["action_label"] = ACTION_LABELS.get(diag["action"], diag["action"])
+        # Harmonize conviction_label against final action (never co-render WAIT_PULLBACK + 真金白银击球!)
+        act_for_lbl = "BREAKOUT_ACTION" if diag["action"] == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if diag["action"] == "BUY_NOW" else diag["action"])
+        conv_label = resolve_action_consistent_conviction_label(conv_tier, act_for_lbl)
         # Reconcile extended_guard against finalized action/category/tier so AVOID_EXIT/NO_BUY/D-tier never display EXT_IN_BUY_ZONE
         if market == "US" and ext_quote and ext_quote.get("available"):
             ext_guard = evaluate_extended_guard(
@@ -3224,6 +3316,7 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
             top_news_title=top_headline,
             theme_ctx=theme_ctx,
             rr_missing_reason=rr_missing_reason,
+            now_dt=now_dt,
         )
 
         diag["market_session"] = sess_live
@@ -3274,20 +3367,27 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
             diag["position_label"] = pos_label
             diag["position_tone"] = pos_tone
 
-        sizing = _compute_sizing_reference(
-            market=market,
-            price=eff_sizing_px,
-            stop_loss=float(diag["trade_plan"]["stop_loss"]),
+        from backend.conviction_engine import compute_aligned_account_sizing
+
+        sizing = compute_aligned_account_sizing(
+            market,
+            px,
+            float(diag["trade_plan"]["stop_loss"]),
+            _load_runtime_equity(market),
+            0.5,
+            position_pct=float(pos_pct or 0.0),
+            position_label=pos_label,
             atr_ratio=diag["indicators"].get("atr_ratio"),
             regime_mult=float(diag.get("regime_sizing_mult", 1.0)),
             leveraged=bool(meta.get("leveraged", False)),
-            position_pct=pos_pct,
-            position_label=pos_label,
-            position_tone=pos_tone,
-            equity=_load_runtime_equity(market),
             symbol=sym,
             asset_class=str(meta.get("asset_class") or "equity"),
+            entry_price=eff_sizing_px,
+            entry_basis=plan_entry_kind,
+            plan_violations=list(plan_violations),
         )
+        sizing["position_tone"] = pos_tone
+        sizing["base_risk_pct"] = 0.5
         sizing["planned_entry"] = round(eff_sizing_px, 3)
         sizing["entry_kind"] = plan_entry_kind
         sizing["order_plan_valid"] = bool(plan_ok)
@@ -3295,8 +3395,66 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
         if not plan_ok:
             sizing["shares"] = 0
             sizing["suggested_shares"] = 0
+            sizing["exec_shares"] = 0
             sizing["notional"] = 0.0
             sizing["actual_risk"] = 0.0
+        # Build canonical Backend SSOT DecisionPlan (100% shared schema with /api/picks list cards!)
+        tp_ssot = diag["trade_plan"]
+        dp_obj = build_decision_plan(
+            symbol=sym,
+            market=market,
+            current_price=px,
+            buy_zone_low=float(tp_ssot["ideal_buy_low"]),
+            buy_zone_high=float(tp_ssot["ideal_buy_high"]),
+            buy_zone_anchor_label=str(tp_ssot.get("buy_zone_anchor_label") or tp_ssot.get("support_1_label") or "日线结构买区"),
+            breakout_pivot=float(tp_ssot.get("breakout_trigger") or px),
+            chase_redline=float(tp_ssot.get("chase_redline") or tp_ssot.get("chase_limit") or px * 1.08),
+            stop_loss_price=float(tp_ssot["stop_loss"]),
+            stop_loss_anchor_label=str(tp_ssot.get("stop_loss_anchor_label") or "日线结构止损"),
+            target_1=float(tp_ssot["target_1"]),
+            target_1_label=str(tp_ssot.get("target_1_label") or "T1"),
+            target_2=float(tp_ssot["target_2"]),
+            target_2_label=str(tp_ssot.get("target_2_label") or "T2"),
+            conviction_score=int(conv_score),
+            conviction_tier=str(conv_tier),
+            signal_track=str(dual_track_single["assigned_track"]),
+            signal_track_label=str(dual_track_single["assigned_track_label"]),
+            overhang_90d_pct=ov_pct_d,
+            campaign_max_pct=float(pos_pct or 0.0),
+            equity=_load_runtime_equity(market),
+            base_risk_pct=0.5,
+            regime_mult=float(diag.get("regime_sizing_mult", 1.0)),
+            atr_ratio=diag["indicators"].get("atr_ratio"),
+            asset_class=str(meta.get("asset_class") or "equity"),
+            leveraged=bool(meta.get("leveraged", False)),
+            hard_veto=bool((diag.get("veto") or {}).get("blacklist_veto") or (diag.get("veto") or {}).get("ice_veto") or category == "avoid"),
+            gated_wait=bool(overheat_flag or supply_fade_flag or sharp_drop_flag or single_day_chase_flag or multi_day_chase_flag or cn_ev_severe_flag or cn_tail_spike_flag or imminent_2d),
+            breakout_vol_ok=bool(diag["action"] == "BUY_BREAKOUT"),
+            is_intraday=is_intraday_live_bar,
+            extra_resistance_notes=list(diag.get("core_resistance_notes") or []),
+            pillars=pillars,
+            now_dt=now_dt,
+            sizing_override=sizing,
+        )
+        dp_dict = dp_obj.to_dict()
+        diag["decision_plan"] = dp_dict
+        diag["action_state"] = dp_dict["action_state"]
+        diag["action_state_label"] = dp_dict["action_state_label"]
+        diag["conviction_label"] = dp_dict["conviction_label"]
+        diag["raw_total_score"] = int(dp_dict.get("raw_total_score", conv_score))
+        diag["min_lot_risk_pct"] = float(dp_dict.get("min_lot_risk_pct", sizing.get("min_lot_risk_pct", 0.0)))
+        diag["net_rr_market"] = dp_dict["net_rr_market"]
+        diag["net_rr_market_t1"] = dp_dict["net_rr_market_t1"]
+        diag["net_rr_pullback"] = dp_dict["net_rr_pullback"]
+        diag["effective_rr"] = dp_dict["effective_rr"]
+        diag["campaign_max_pct"] = float(sizing.get("campaign_max_pct", pos_pct or 0.0))
+        diag["tranche_exec_pct"] = float(sizing.get("tranche_exec_pct", sizing.get("account_notional_pct", 0.0)))
+        diag["exec_shares"] = int(sizing.get("exec_shares", sizing.get("shares", 0)))
+        diag["invalidation_rule"] = dp_dict["invalidation_rule"]
+        diag["core_resistance_notes"] = dp_dict["core_resistance_notes"]
+        tp_ssot["net_rr_market"] = dp_dict["net_rr_market"]
+        tp_ssot["net_rr_pullback"] = dp_dict["net_rr_pullback"]
+        tp_ssot["effective_rr"] = dp_dict["effective_rr"]
         # M09: Recompute exact round-trip friction & net R:R using planned entry, executable shares & ETF/stock distinction
         if int(sizing.get("shares") or 0) > 0:
             rr_exact = compute_net_reward_risk_detail(
@@ -3327,6 +3485,7 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False) -> dict[str, Any
             ext_quote=ext_quote,
             ext_guard=ext_guard,
             news_signal=news_signal,
+            now_dt=now_dt,
         )
 
         # Capital flow unified bundle

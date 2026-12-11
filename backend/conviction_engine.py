@@ -27,6 +27,17 @@ import numpy as np
 import pandas as pd
 import requests
 
+from backend.decision_plan import (
+    ACTION_STATE_LABELS_CN,
+    apply_five_pillar_hard_caps,
+    compute_resistance_aware_rr,
+    is_tail_session_window,
+    resolve_action_consistent_conviction_label,
+    resolve_sizing_aware_action_labels,
+    round_ashare_shares,
+    round_market_shares,
+    sanitize_intraday_tail_copy,
+)
 from backend.hrp_allocator import compute_hrp_portfolio_weights
 from backend.session_rotation import (
     CN_ROTATION_THEMES,
@@ -822,8 +833,21 @@ def build_setup_valuation(
         ni_yoy = _sf(f_metrics.get("ni_yoy_pct"))
         rev_accel = _sf(f_metrics.get("rev_accel_pct"))
         ni_accel = _sf(f_metrics.get("ni_accel_pct"))
+        deducted_np = _sf(f_metrics.get("deducted_net_profit"))
+        if deducted_np is None:
+            deducted_np = _sf(f_metrics.get("net_profit_non_gaap"))
+        net_margin_pct = _sf(f_metrics.get("net_margin_pct"))
     else:
-        roe_pct = fcf_pct = cfo_to_ni_pct = rev_yoy = ni_yoy = rev_accel = ni_accel = None
+        roe_pct = fcf_pct = cfo_to_ni_pct = rev_yoy = ni_yoy = rev_accel = ni_accel = deducted_np = net_margin_pct = None
+
+    # Hard Cap (Phase 4.4): ROE<=0 or negative recurring/deducted profit MUST cap quality_grade <= B
+    if asset_class != "etf" and q_grade == "A":
+        if (
+            (roe_pct is not None and roe_pct <= 0.0)
+            or (deducted_np is not None and deducted_np < 0.0)
+            or (net_margin_pct is not None and net_margin_pct < 0.0)
+        ):
+            q_grade = "B"
 
     forward_pe: float | None = None
     trailing_pe: float | None = None
@@ -895,6 +919,7 @@ def build_setup_valuation(
         "reference_pe": ref_pe,
         "pe_discount_pct": disc_pct,
         "pe_vs_ref_pct": pe_vs_ref_pct,
+        "peer_premium_pct": round(abs(disc_pct), 1) if (disc_pct is not None and disc_pct < 0) else 0.0,
         "pe_relation": pe_relation,
         "pe_relation_cn": pe_relation_cn,
         "pe_abs_diff_pct": pe_abs_diff_pct,
@@ -904,6 +929,8 @@ def build_setup_valuation(
         "drawdown_52w_pct": drawdown_52w,
         "quality_grade": q_grade,
         "roe_pct": roe_pct,
+        "deducted_net_profit": deducted_np,
+        "net_margin_pct": net_margin_pct,
         "fcf_to_assets_pct": fcf_pct,
         "cfo_to_ni_pct": cfo_to_ni_pct,
         "rev_yoy_pct": rev_yoy,
@@ -1621,6 +1648,9 @@ def reconcile_action_with_conviction(
         if act in {"BUY_NOW", "BUY_BREAKOUT"}:
             return "NO_BUY"
         return act
+    # Geometric SSOT guard: BUY_NOW is forbidden when current_price > ideal_buy_high * 1.01
+    if act == "BUY_NOW" and ideal_buy_high > 0 and price > ideal_buy_high * 1.01:
+        return "WAIT_PULLBACK"
     if (
         act == "NO_BUY"
         and conv_tier in ("A", "B")
@@ -1628,7 +1658,7 @@ def reconcile_action_with_conviction(
         and (pos_pct is None or pos_pct > 0)
         and (net_rr is not None and net_rr >= 1.05)
     ):
-        return "BUY_NOW" if price <= ideal_buy_high * 1.015 else "WAIT_PULLBACK"
+        return "BUY_NOW" if price <= ideal_buy_high * 1.01 else "WAIT_PULLBACK"
     return act
 
 
@@ -1641,6 +1671,8 @@ def enforce_hard_risk_gates(
     ext_guard: dict[str, Any] | None = None,
     rr_missing_reason: str = "",
     market: str | None = None,
+    chase_exemption_active: bool = False,
+    now_dt: datetime | None = None,
 ) -> tuple[int, ConvictionTier, str, list[str]]:
     """Enforce non-overridable real-money risk gates (applied before AND after LLM/flow boosts & before sizing)."""
     sym_u = str(item.get("symbol") or "").upper()
@@ -1649,13 +1681,22 @@ def enforce_hard_risk_gates(
     ev_risk = item.get("event_risk") or {}
     eg = ext_guard if ext_guard is not None else (item.get("extended_guard") or {})
 
+    # Track A right-side leader in RISK_ON below chase_redline (EMA10 + 2.5*ATR) exempts conventional extension brake
+    dt_ctx = item.get("dual_track") if isinstance(item.get("dual_track"), dict) else {}
+    eff_chase_exempt = bool(chase_exemption_active or dt_ctx.get("chase_exemption_active", False))
+    tp_chk = item.get("trade_plan") or {}
+    px_chk = _sf(tp_chk.get("price"))
+    redline_chk = _sf(dt_ctx.get("chase_redline")) or _sf(tp_chk.get("chase_redline"))
+    if eff_chase_exempt and px_chk is not None and redline_chk is not None and px_chk > redline_chk:
+        eff_chase_exempt = False
+
     days_ed = _get_days_to_earnings(ev_risk)
     imminent_2d = days_ed is not None and 0 <= days_ed <= 2
-    overheat = is_overheat_gated(item, eg)
+    overheat = False if eff_chase_exempt else is_overheat_gated(item, eg)
     supply_fade = is_supply_fade_gated(item)
     sharp_drop = is_sharp_drop_gated(item)
-    single_day_chase = is_single_day_chase_gated(item, eff_mkt)
-    multi_day_chase = is_multi_day_chase_gated(item, eff_mkt)
+    single_day_chase = False if eff_chase_exempt else is_single_day_chase_gated(item, eff_mkt)
+    multi_day_chase = False if eff_chase_exempt else is_multi_day_chase_gated(item, eff_mkt)
     cn_ev_severe, cn_ev_reason = is_cn_event_severe_gated(item)
     cn_tail_spike = is_cn_tail_spike_gated(item)
     gate_reasons: list[str] = []
@@ -1695,7 +1736,10 @@ def enforce_hard_risk_gates(
     elif cn_tail_spike:
         final_score = max(8, min(60, int(score)))
         tier = "D" if final_score < 42 else "C"
-        gate_reasons.append("尾盘14:30后偏离VWAP急拉偷袭门控(封顶C级观察，严禁尾盘追高)")
+        if now_dt is not None and not is_tail_session_window("CN", now_dt):
+            gate_reasons.append("盘中偏离日内均价(VWAP)急拉门控(封顶C级观察，严禁盘中追高)")
+        else:
+            gate_reasons.append("尾盘14:30后偏离VWAP急拉偷袭门控(封顶C级观察，严禁尾盘追高)")
     elif single_day_chase:
         r1_u = _sf((item.get("indicators") or {}).get("ret_1d_pct"))
         r1_txt = f"当日已涨{r1_u:+.1f}%" if (r1_u is not None and r1_u >= 4.0) else "现价已超追高线"
@@ -1742,7 +1786,20 @@ def enforce_hard_risk_gates(
         else:
             tier = "D"
 
-    return final_score, tier, CONVICTION_TIER_LABELS[tier], gate_reasons
+    # Prevent contradictory '真金白银击球' badge when stock is WAIT_PULLBACK or price > buy_zone_high * 1.01
+    buy_hi_chk = _sf(tp_chk.get("ideal_buy_high"))
+    is_wait_pb = (
+        action_u == "WAIT_PULLBACK"
+        or (px_chk is not None and buy_hi_chk is not None and buy_hi_chk > 0 and px_chk > buy_hi_chk * 1.01 and action_u != "BUY_BREAKOUT")
+    )
+    if is_wait_pb:
+        tier_label = resolve_action_consistent_conviction_label(tier, "WAIT_PULLBACK")
+    elif action_u == "BUY_BREAKOUT":
+        tier_label = resolve_action_consistent_conviction_label(tier, "BREAKOUT_ACTION")
+    else:
+        tier_label = CONVICTION_TIER_LABELS[tier]
+
+    return final_score, tier, tier_label, gate_reasons
 
 
 def compute_five_pillar_conviction(
@@ -1757,18 +1814,28 @@ def compute_five_pillar_conviction(
     ext_guard: dict[str, Any] | None = None,
     theme_ctx: dict[str, Any] | None = None,
     rr_missing_reason: str = "",
-) -> tuple[int, ConvictionTier, str, dict[str, int]]:
-    """Compute transparent 0-100 Trading-Desk Five-Pillar Conviction Score + A/B/C/D hard gates."""
+    signal_track: str | None = None,
+    regime_state: str | None = None,
+    now_dt: datetime | None = None,
+) -> tuple[int, ConvictionTier, str, dict[str, Any]]:
+    """Compute transparent 0-100 Trading-Desk Five-Pillar Conviction Score + A/B/C/D hard gates & hard caps."""
     asset_class = item.get("asset_class", "equity")
     ind = item.get("indicators") or {}
     veto = item.get("veto") or {}
     vp = item.get("volume_profile") or {}
     av = item.get("avwaps") or {}
     qs = item.get("quant_signals") or {}
+    tp = item.get("trade_plan") or {}
     rrg_q = (item.get("rrg") or {}).get("quadrant", "NEUTRAL")
     smc_struct = str((item.get("smc") or {}).get("structure") or "")
+    stage_code = str((item.get("stage") or {}).get("code") or "")
     ext_g = ext_guard or {}
     t_ctx = theme_ctx or {}
+    dt_ctx = item.get("dual_track") if isinstance(item.get("dual_track"), dict) else {}
+    eff_track = str(signal_track or item.get("signal_track") or dt_ctx.get("assigned_track") or "").upper()
+    is_track_a = eff_track == "RIGHT_SIDE_LEADER"
+    eff_regime_state = str(regime_state or ("RISK_ON" if macro_budget_pct >= 80 else ("RISK_OFF" if macro_budget_pct <= 45 else "NEUTRAL"))).upper()
+    chase_exempt = bool(dt_ctx.get("chase_exemption_active", False) or (is_track_a and eff_regime_state == "RISK_ON"))
 
     # Pillar 1: Macro, Mainline & Live Session Theme Tailwind (0..15)
     is_cn = str(market).upper() == "CN"
@@ -1793,7 +1860,6 @@ def compute_five_pillar_conviction(
     p1_macro = max(0, min(15, macro_pts + ml_pts + rrg_pts + theme_adj + crowd_adj))
 
     # Pillar 2: Trend & Empirical Alpha Structure (0..25)
-    # US keeps Residual IR60 + Clenow R2; CN replaces negative-IC US momentum with low-position BBI+MACD structure
     t_pts = 0
     missing_fields: list[str] = []
     if ind.get("above_bbi") is True:
@@ -1819,20 +1885,29 @@ def compute_five_pillar_conviction(
 
     if is_cn:
         pos60_v = _sf(ind.get("pos60_pct"))
-        if pos60_v is not None:
-            if pos60_v <= 60.0:
+        if is_track_a:
+            # Track A right-side leaders: reward near-high strength instead of penalizing pos60>=88!
+            if pos60_v is not None and pos60_v >= 70.0:
                 t_pts += 5
-            elif pos60_v <= 78.0:
+            elif pos60_v is not None and pos60_v >= 50.0:
                 t_pts += 3
-            elif pos60_v >= 88.0:
-                t_pts -= 1
+            elif pos60_v is None:
+                missing_fields.append("pos60_pct")
         else:
-            missing_fields.append("pos60_pct")
+            if pos60_v is not None:
+                if pos60_v <= 60.0:
+                    t_pts += 5
+                elif pos60_v <= 78.0:
+                    t_pts += 3
+                elif pos60_v >= 88.0:
+                    t_pts -= 1
+            else:
+                missing_fields.append("pos60_pct")
         if smc_struct.startswith("BULL_"):
             t_pts += 3
         elif smc_struct == "RANGE_CONSOLIDATION":
             t_pts += 2
-        if item.get("bottom_vol_ignition"):
+        if item.get("bottom_vol_ignition") or (is_track_a and ind.get("rs_new_high_60")):
             t_pts += 2
     else:
         ir = _sf(ind.get("resid_ir60"))
@@ -1864,13 +1939,22 @@ def compute_five_pillar_conviction(
     p2_trend = max(0, min(25, t_pts))
 
     # Pillar 3: Volume-Price Gate & Institutional Pivot Patterns (0..20)
-    # For CN, replaces negative-IC ud_vol50 with empirically #1 CN factor: low 20d/120d volume heat (-vol_heat)
     v_pts = 0
     if not veto.get("ice_veto"):
         if is_cn:
             v_pts += 6
             vh = _sf(ind.get("vol_heat_20_120"))
-            if vh is not None:
+            if is_track_a and chase_exempt:
+                # Track A breakout leaders in RISK_ON: healthy high liquidity/volume expansion is POSITIVE, not a penalty!
+                if vh is None:
+                    v_pts += 4
+                elif 0.85 <= vh <= 2.20:
+                    v_pts += 6
+                elif vh > 2.60:
+                    v_pts -= 2
+                else:
+                    v_pts += 3
+            elif vh is not None:
                 if vh <= 0.95:
                     v_pts += 6
                 elif vh <= 1.25:
@@ -1887,7 +1971,7 @@ def compute_five_pillar_conviction(
                 v_pts += 5
             if ind.get("vcp_squeeze"):
                 v_pts += 3
-            if veto.get("overheat_brake") or ind.get("fly_overheat") or ind.get("fly_cmf_div"):
+            if not chase_exempt and (veto.get("overheat_brake") or ind.get("fly_overheat") or ind.get("fly_cmf_div")):
                 v_pts -= 5
             if category != "hedge" and qs.get("high_ivol_top_decile") and not qs.get("pead_sue_car_pass"):
                 v_pts -= 2
@@ -1906,24 +1990,42 @@ def compute_five_pillar_conviction(
                     v_pts += 3
                 elif ud50 >= 1.05:
                     v_pts += 1
-            if veto.get("overheat_brake") or ind.get("fly_overheat") or ind.get("fly_cmf_div"):
+            if not chase_exempt and (veto.get("overheat_brake") or ind.get("fly_overheat") or ind.get("fly_cmf_div")):
                 v_pts -= 5
             if category != "hedge" and qs.get("high_ivol_top_decile") and not qs.get("pead_sue_car_pass"):
                 v_pts -= 2
     p3_vol = max(0, min(20, v_pts))
 
-    # Pillar 4: Valuation Safety Cushion & Fundamental Quality (0..20)
+    # Pillar 4: Split Valuation Safety vs Growth Catalyst (0..20) + Hard Caps
+    val_safety_pts = 0
+    growth_cat_pts = 0
+    pe = _sf(valuation.get("forward_pe")) or _sf(valuation.get("trailing_pe"))
+    disc = _sf(valuation.get("pe_discount_pct"))
+    peer_prem = _sf(valuation.get("peer_premium_pct"))
+    if peer_prem is None and disc is not None and disc < 0:
+        peer_prem = abs(disc)
+    roe_v = _sf(valuation.get("roe_pct"))
+    ded_np_v = _sf(valuation.get("deducted_net_profit"))
+    net_m_v = _sf(valuation.get("net_margin_pct"))
+    f_metrics = (item.get("fundamentals") or {}).get("metrics") or {}
+    if roe_v is None:
+        roe_v = _sf(f_metrics.get("roe_pct"))
+    if ded_np_v is None:
+        ded_np_v = _sf(f_metrics.get("deducted_net_profit"))
+    if net_m_v is None:
+        net_m_v = _sf(f_metrics.get("net_margin_pct"))
+
     if asset_class == "etf":
         p4_val = 16 if (is_cn and category == "hedge" and macro_budget_pct <= 45) else (15 if (category == "hedge" and macro_budget_pct <= 60) else 13)
+        val_safety_pts = p4_val
     elif is_cn:
-        # CN Empirical Fundamental Pillar: CFO/NI + Quarterly Rev/NI Acceleration + TTM ROE Quality + Valuation Cushion
         val_pts = 4
-        pe = valuation.get("forward_pe") or valuation.get("trailing_pe")
-        disc = valuation.get("pe_discount_pct")
-        rev = valuation.get("rev_yoy_pct")
-        ni = valuation.get("ni_yoy_pct")
+        rev = _sf(valuation.get("rev_yoy_pct"))
+        ni = _sf(valuation.get("ni_yoy_pct"))
         growth = max(rev or -999.0, ni or -999.0)
-        if disc is not None and pe is not None and 4.0 <= pe <= 45.0:
+        if pe is not None and (pe > 150.0 or (peer_prem is not None and peer_prem > 200.0)):
+            val_pts = 0
+        elif disc is not None and pe is not None and 4.0 <= pe <= 45.0:
             if disc >= 20.0:
                 val_pts = 7
             elif disc >= 5.0:
@@ -1960,19 +2062,23 @@ def compute_five_pillar_conviction(
             acc_pts = -1
 
         q_grade = valuation.get("quality_grade")
+        if q_grade == "A" and ((roe_v is not None and roe_v <= 0.0) or (ded_np_v is not None and ded_np_v < 0.0)):
+            q_grade = "B"
         qual_pts = {"A": 4, "B": 2, "C": 0, "D": -3}.get(q_grade or "", 1)
         cn_ev = item.get("cn_event_risk") if isinstance(item.get("cn_event_risk"), dict) else {}
         fc_bonus = 2 if (isinstance(cn_ev.get("earnings_forecast"), dict) and cn_ev["earnings_forecast"].get("positive")) else 0
         gpa_adj = 1 if qs.get("gpa_tier") == "HIGH" else (-2 if qs.get("gpa_tier") == "LOW" else 0)
+        val_safety_pts = max(0, val_pts + cfo_pts + qual_pts + gpa_adj)
+        growth_cat_pts = max(0, acc_pts + fc_bonus)
         p4_val = max(0, min(20, val_pts + cfo_pts + acc_pts + qual_pts + fc_bonus + gpa_adj))
     else:
         val_pts = 4
-        pe = valuation.get("forward_pe") or valuation.get("trailing_pe")
-        disc = valuation.get("pe_discount_pct")
-        rev = valuation.get("rev_yoy_pct")
-        ni = valuation.get("ni_yoy_pct")
+        rev = _sf(valuation.get("rev_yoy_pct"))
+        ni = _sf(valuation.get("ni_yoy_pct"))
         growth = max(rev or -999.0, ni or -999.0)
-        if disc is not None and pe is not None and 4.0 <= pe <= 48.0:
+        if pe is not None and (pe > 150.0 or (peer_prem is not None and peer_prem > 200.0)):
+            val_pts = 0
+        elif disc is not None and pe is not None and 4.0 <= pe <= 48.0:
             if disc >= 24.0:
                 val_pts = 10
             elif disc >= 12.0:
@@ -1991,77 +2097,127 @@ def compute_five_pillar_conviction(
             val_pts = 2
 
         q_grade = valuation.get("quality_grade")
+        if q_grade == "A" and ((roe_v is not None and roe_v <= 0.0) or (ded_np_v is not None and ded_np_v < 0.0)):
+            q_grade = "B"
         qual_pts = {"A": 10, "B": 7, "C": 3, "D": 0}.get(q_grade or "", 5)
         gpa_adj = 1 if qs.get("gpa_tier") == "HIGH" else (-2 if qs.get("gpa_tier") == "LOW" else 0)
         pead_adj = 2 if qs.get("pead_sue_car_pass") else 0
+        val_safety_pts = max(0, val_pts + qual_pts + gpa_adj)
+        growth_cat_pts = max(0, pead_adj)
         p4_val = max(0, min(20, val_pts + qual_pts + gpa_adj + pead_adj))
 
-    # Pillar 5: Cost-Adjusted Net Reward/Risk & Volume-Profile Supply (0..20)
-    rr_pts = 0 if net_rr is None else 1
-    if net_rr is not None:
-        if net_rr >= 2.2:
+    # Pillar 5: Resistance-Aware Cost-Adjusted Net Reward/Risk & Volume-Profile Supply (0..20)
+    ov_raw = _sf(vp.get("overhead_supply_pct"))
+    if ov_raw is None:
+        ov_raw = _sf(item.get("overhead_supply_pct"))
+    ov_pct = (ov_raw * 100.0 if (ov_raw is not None and ov_raw <= 1.0) else ov_raw) if ov_raw is not None else 35.0
+
+    px = _sf(tp.get("price"))
+    st_px = _sf(tp.get("stop_loss"))
+    t1_px = _sf(tp.get("target_1"))
+    is_etf_f = str(asset_class or "equity").lower() == "etf"
+    net_rr_t1: float | None = None
+    if px is not None and st_px is not None and t1_px is not None and px > st_px > 0 and t1_px > px:
+        net_rr_t1 = compute_net_reward_risk_detail(market, px, st_px, t1_px, is_etf=is_etf_f).get("net_rr")
+    elif px is not None and st_px is not None and t1_px is not None and t1_px <= px and px > st_px > 0:
+        net_rr_t1 = 0.0
+
+    # Resistance-aware effective_rr: heavy overhang (>=50%) MUST weight T1 heavily (70% T1 + 30% T2)
+    eff_rr_score = net_rr
+    if net_rr is not None and ov_pct >= 50.0 and net_rr_t1 is not None:
+        eff_rr_score = round(0.7 * max(0.0, float(net_rr_t1)) + 0.3 * max(0.0, float(net_rr)), 2)
+
+    rr_pts = 0 if eff_rr_score is None else 1
+    if eff_rr_score is not None:
+        if eff_rr_score >= 2.2:
             rr_pts = 12
-        elif net_rr >= 1.6:
+        elif eff_rr_score >= 1.6:
             rr_pts = 10
-        elif net_rr >= 1.25:
+        elif eff_rr_score >= 1.25:
             rr_pts = 8
-        elif net_rr >= 1.0:
+        elif eff_rr_score >= 1.0:
             rr_pts = 5
-        elif net_rr >= 0.7:
+        elif eff_rr_score >= 0.7:
             rr_pts = 3
 
-    ov_raw = _sf(vp.get("overhead_supply_pct"))
-    ov_pct = (ov_raw * 100.0 if (ov_raw is not None and ov_raw <= 1.0) else ov_raw) if ov_raw is not None else 35.0
-    if is_cn:
-        # Empirical CN finding: normal 30-75% overhead on low-position stocks is positive-IC; only penalize >=80% dead-cat trap
-        if ov_pct <= 25.0:
-            sup_pts = 5
-        elif ov_pct <= 80.0:
-            sup_pts = 4
-        else:
-            sup_pts = 0
+    if ov_pct <= 20.0:
+        sup_pts = 5
+    elif ov_pct < 50.0:
+        sup_pts = 4 if (is_cn or ov_pct <= 45.0) else 2
+    elif ov_pct < 60.0:
+        sup_pts = 2
+    elif ov_pct < 75.0:
+        sup_pts = 1
     else:
-        if ov_pct <= 20.0:
-            sup_pts = 5
-        elif ov_pct <= 45.0:
-            sup_pts = 4
-        elif ov_pct <= 70.0:
-            sup_pts = 2
-        else:
-            sup_pts = 0
+        sup_pts = 0
 
-    px = _sf((item.get("trade_plan") or {}).get("price"))
     av60 = _sf(av.get("avwap_low60"))
     av_ev = _sf(av.get("avwap_event"))
     avwap_pts = 3 if (px and ((av60 and px >= av60) or (av_ev and px >= av_ev))) else 0
     if qs.get("avwap_sweet_spot") and not veto.get("ice_veto"):
         avwap_pts = min(4, avwap_pts + 1)
-    elif qs.get("avwap_overheat"):
+    elif qs.get("avwap_overheat") and not chase_exempt:
         avwap_pts = max(0, avwap_pts - 2)
     p5_rr = max(0, min(20, rr_pts + sup_pts + avwap_pts))
 
     evo_adj = compute_evolution_adj(item)
     checked_fields = 3
     cov_pct = round(max(0.0, (checked_fields - len(missing_fields)) / float(checked_fields)) * 100.0, 1)
-    pillars = {
+    pillars: dict[str, Any] = {
         "macro_regime": p1_macro,
         "trend_alpha": p2_trend,
         "volume_pattern": p3_vol,
         "valuation_quality": p4_val,
+        "valuation_safety": val_safety_pts,
+        "growth_catalyst": growth_cat_pts,
         "rr_structure": p5_rr,
+        "effective_rr": eff_rr_score,
+        "net_rr_t1": net_rr_t1,
         "evolution_adj": evo_adj,
         "data_coverage_pct": cov_pct,
     }
-    raw_total = p1_macro + p2_trend + p3_vol + p4_val + p5_rr + evo_adj
+
+    # Apply Phase 4.3 & 4.4 non-overridable Hard Caps on Pillars 2, 4, 5!
+    dist_52w_v = _sf(ind.get("dist_high252_pct"))
+    if dist_52w_v is None and valuation.get("drawdown_52w_pct") is not None:
+        dd_v = _sf(valuation.get("drawdown_52w_pct"))
+        if dd_v is not None and dd_v > 0:
+            dist_52w_v = -abs(dd_v)
+    pillars, _ = apply_five_pillar_hard_caps(
+        pillars,
+        roe_pct=roe_v,
+        deducted_net_profit=ded_np_v,
+        net_margin_pct=net_m_v,
+        pe=pe,
+        peer_premium_pct=peer_prem,
+        ret_60d_pct=_sf(ind.get("ret_60d_pct")),
+        dist_52w_high_pct=dist_52w_v,
+        stage_code=stage_code,
+        overhang_90d_pct=ov_pct,
+        net_rr_t1=net_rr_t1,
+        asset_class=asset_class,
+    )
+
+    raw_total = (
+        int(pillars["macro_regime"])
+        + int(pillars["trend_alpha"])
+        + int(pillars["volume_pattern"])
+        + int(pillars["valuation_quality"])
+        + int(pillars["rr_structure"])
+        + int(evo_adj)
+    )
+    pillars["raw_total_score"] = int(raw_total)
 
     final_score, tier, tier_label, _ = enforce_hard_risk_gates(
         item,
         score=raw_total,
         category=category,
-        net_rr=net_rr,
+        net_rr=eff_rr_score if eff_rr_score is not None else net_rr,
         ext_guard=ext_g,
         rr_missing_reason=rr_missing_reason,
         market=market,
+        chase_exemption_active=chase_exempt,
+        now_dt=now_dt,
     )
     return final_score, tier, tier_label, pillars
 
@@ -2104,13 +2260,19 @@ def pairwise_20d_corr(df_a: pd.DataFrame | None, df_b: pd.DataFrame | None) -> f
 
 
 def _resolve_cn_order_lot_rules(market: str, symbol: str = "", asset_class: str = "equity") -> tuple[int, int, str]:
-    """Return (min_order_qty, qty_step, board_code) matching exchange rules (SSE Rule 6.7 for STAR 688/689)."""
+    """Return (min_order_qty, qty_step, board_code) matching real China exchange rules.
+
+    - SSE STAR (688*/689* equities): >=200 shares, increments of 1 share above 200 (`(200, 1, "STAR")`).
+    - BSE (8*/4*/920*/.BJ equities): >=100 shares, increments of 1 share above 100 (`(100, 1, "BSE")`).
+    - Main (60*/00*), ChiNext (300*/301*), CN ETFs: >=100 shares in strict 100-share multiples.
+    - US equities/ETFs: >=1 integer share.
+    """
     mkt = str(market or "").strip().upper()
     if mkt != "CN":
         return 1, 1, "US"
     sym_u = str(symbol or "").strip().upper()
     ac = str(asset_class or "equity").strip().lower()
-    is_etf = ac == "etf" or sym_u.startswith(("51", "15", "56", "58"))
+    is_etf = ac == "etf" or sym_u.startswith(("51", "15", "56", "58", "16"))
     if is_etf:
         return 100, 100, "CN_ETF"
     if sym_u.startswith(("688", "689")):
@@ -2191,10 +2353,14 @@ def compute_aligned_account_sizing(
     account_verified: bool = False,
     quote_as_of: str | None = None,
 ) -> dict[str, Any]:
-    """Dual-rail position sizing: reconciles top-down `position_pct` with stop-loss budget, costs & exchange lot rules."""
+    """Dual-rail Risk-Parity position sizing: equal-risk share formula `(equity * risk_budget_pct) / (entry - stop)`
+    reconciled with campaign `position_pct` cap, bilateral costs & strict exchange lot rules."""
+    from backend.decision_plan import classify_cn_board_regime
+
     mkt = market.upper()
     cur = "$" if mkt == "US" else "¥"
     is_etf_flag = str(asset_class or "equity").lower() == "etf"
+    board_info = classify_cn_board_regime(symbol, mkt, asset_class)
     min_order_qty, qty_step, board_code = _resolve_cn_order_lot_rules(mkt, symbol=symbol, asset_class=asset_class)
     lot = min_order_qty
     eff_risk_pct = (float(base_risk_pct) / 100.0) * max(0.25, min(1.0, float(regime_mult)))
@@ -2220,10 +2386,21 @@ def compute_aligned_account_sizing(
     if position_pct > 0 and plan_valid:
         target_notional = equity * (float(position_pct) / 100.0)
         target_shares = target_notional / px
-        raw_shares = min(target_shares, risk_cap_shares, max_cap_notional / px)
+        max_cap_shares = max_cap_notional / px
+        raw_shares = min(target_shares, risk_cap_shares, max_cap_shares)
+        if risk_cap_shares <= target_shares and risk_cap_shares <= max_cap_shares:
+            binding_constraint = "RISK_PARITY"
+        elif max_cap_shares < target_shares:
+            binding_constraint = "MAX_CAP"
+        else:
+            binding_constraint = "CAMPAIGN_CAP"
     else:
         target_notional = equity * (float(position_pct) / 100.0) if position_pct > 0 else 0.0
+        target_shares = 0.0
         raw_shares = 0.0
+        binding_constraint = "NO_ALLOCATION"
+    stop_width_pct = round(max(0.0, raw_stop_dist / px * 100.0), 2) if (plan_valid and px > 0) else 0.0
+    risk_parity_notional_pct = round((risk_cap_shares * px) / equity * 100.0, 2) if (plan_valid and equity > 0) else 0.0
 
     def _fee_inclusive_stop_risk(qty: int) -> tuple[float, float]:
         if qty <= 0:
@@ -2233,10 +2410,10 @@ def compute_aligned_account_sizing(
         sell_c = _calc_backtest_side_cost(mkt, qty * st_px, is_sell=True, is_etf=is_etf_flag)
         return gross, gross + buy_c + sell_c
 
-    if not plan_valid or raw_shares + 1e-9 < min_order_qty or raw_shares <= 0:
+    if not plan_valid or raw_shares <= 0:
         shares = 0
     else:
-        shares = min_order_qty + int(math.floor((raw_shares + 1e-9 - min_order_qty) / float(qty_step)) * qty_step)
+        shares = round_market_shares(mkt, symbol, raw_shares, asset_class=asset_class)
         # Ensure fee-inclusive stop risk at planned entry never breaches single-trade risk_budget
         while shares > 0:
             _, total_r = _fee_inclusive_stop_risk(shares)
@@ -2252,9 +2429,15 @@ def compute_aligned_account_sizing(
 
     one_lot_cost = min_order_qty * px
     _, one_lot_risk = _fee_inclusive_stop_risk(min_order_qty) if plan_valid else (0.0, min_order_qty * stop_dist)
+    min_lot_risk_pct = round((one_lot_risk / equity) * 100.0, 2) if equity > 0 else 0.0
     zero_share_reason_code: str | None = None
     zero_share_short = ""
-    lot_desc = f"科创板最小申报({min_order_qty}股起、1股递增)" if board_code == "STAR" else f"1手({min_order_qty}股)"
+    if board_code == "STAR":
+        lot_desc = f"科创板最小申报({min_order_qty}股起、超{min_order_qty}股按1股递增)"
+    elif board_code == "BSE":
+        lot_desc = f"北交所最小申报({min_order_qty}股起、超{min_order_qty}股按1股递增)"
+    else:
+        lot_desc = f"1手({min_order_qty}股)"
     t1_note = "（A股T+1制度：开仓当日无法盘中止损卖出，须预留跳空/跌停风险缓冲）" if mkt == "CN" else ""
     sizing_mode = "VERIFIED_ACCOUNT" if account_verified else "RESEARCH_TEMPLATE"
     basis_note = (
@@ -2281,6 +2464,7 @@ def compute_aligned_account_sizing(
             f"参考上限 {shares:,} 股（约 {cur}{notional:,.0f}，账户实占 {acct_notional_pct:.1f}%{cap_note}，含费止损约亏 {cur}{actual_risk:,.0f}）。{t1_note}"
         )
     else:
+        binding_constraint = "MIN_LOT_OVER_BUDGET"
         short_target = target_notional < one_lot_cost
         short_risk = risk_budget < one_lot_risk
         short_max_cap = max_cap_notional < one_lot_cost
@@ -2325,6 +2509,14 @@ def compute_aligned_account_sizing(
         "default_equity": equity,
         "currency": cur,
         "board": board_code,
+        "board_regime": board_info["board_regime"],
+        "sub_board": board_info["sub_board"],
+        "limit_pct": board_info["limit_pct"],
+        "stop_width_pct": stop_width_pct,
+        "risk_budget_pct": round(eff_risk_pct * 100.0, 3),
+        "risk_parity_raw_shares": round(risk_cap_shares, 2),
+        "risk_parity_notional_pct": risk_parity_notional_pct,
+        "sizing_binding_constraint": binding_constraint,
         "lot_size": lot,
         "min_order_qty": min_order_qty,
         "qty_step": qty_step,
@@ -2343,7 +2535,11 @@ def compute_aligned_account_sizing(
         "target_notional": round(target_notional, 2),
         "one_lot_cost": round(one_lot_cost, 2),
         "one_lot_risk": round(one_lot_risk, 2),
+        "min_lot_risk_pct": min_lot_risk_pct,
         "portfolio_position_pct": round(float(position_pct), 1),
+        "campaign_max_pct": round(float(position_pct) if (position_pct > 0 and plan_valid) else 0.0, 1),
+        "tranche_exec_pct": round(acct_notional_pct, 1),
+        "exec_shares": shares,
         "position_label": position_label,
         "shares": shares,
         "suggested_shares": shares,
@@ -3068,11 +3264,120 @@ def allocate_portfolio_positions(
             upd["action_short"] = "不追买" if downgraded_act == "NO_BUY" else "等回踩"
         upd["conviction_score"] = g_score
         upd["conviction_tier"] = g_tier
-        upd["conviction_label"] = g_label
-        upd["conviction_cn"] = g_label
+        final_act_u = str(upd.get("action") or "").strip().upper()
+        harmonized_lbl = (
+            resolve_action_consistent_conviction_label(g_tier, "WAIT_PULLBACK")
+            if final_act_u == "WAIT_PULLBACK"
+            else (
+                resolve_action_consistent_conviction_label(g_tier, "BREAKOUT_ACTION")
+                if final_act_u == "BUY_BREAKOUT"
+                else g_label
+            )
+        )
+        upd["conviction_label"] = harmonized_lbl
+        upd["conviction_cn"] = harmonized_lbl
+        upd["campaign_max_pct"] = float(sizing["campaign_max_pct"])
+        upd["tranche_exec_pct"] = float(sizing["tranche_exec_pct"])
+        upd["exec_shares"] = int(sizing["exec_shares"])
         upd["net_reward_risk"] = final_rr_det["net_rr"]
         upd["est_cost_bps"] = final_rr_det["est_cost_bps"]
         upd["est_roundtrip_cost"] = final_rr_det["roundtrip_cost"]
+        # Sync canonical DecisionPlan & resistance-aware Net R:R to exact finalized shares & allocation (100% SSOT parity with Detail API!)
+        ov_pct_u = _sf(upd.get("overhead_supply_pct"))
+        if ov_pct_u is None:
+            vp_u = upd.get("volume_profile") if isinstance(upd.get("volume_profile"), dict) else {}
+            vp_ov_u = _sf(vp_u.get("overhead_supply_pct"))
+            ov_pct_u = (vp_ov_u * 100.0 if (vp_ov_u is not None and vp_ov_u <= 1.0) else vp_ov_u) if vp_ov_u is not None else 0.0
+        px_u = float(tp.get("price") or 0.0)
+        b_lo_u = float(tp.get("ideal_buy_low") or px_u)
+        b_hi_u = float(tp.get("ideal_buy_high") or px_u)
+        b_mid_u = 0.5 * (b_lo_u + b_hi_u)
+        sl_u = float(tp.get("stop_loss") or 0.0)
+        t1_u = float(tp.get("target_1") or 0.0)
+        t2_u = float(tp.get("target_2") or 0.0)
+        rr_ssot = compute_resistance_aware_rr(
+            market,
+            current_price=px_u,
+            buy_zone_mid=b_mid_u,
+            stop_loss=sl_u,
+            target_1=t1_u,
+            target_2=t2_u,
+            overhang_90d_pct=float(ov_pct_u or 0.0),
+            shares=int(sizing["shares"]) if int(sizing["shares"]) > 0 else None,
+            is_etf=is_etf_flag,
+        )
+        upd["net_rr_market"] = rr_ssot["net_rr_market"]
+        upd["net_rr_market_t1"] = rr_ssot["net_rr_market_t1"]
+        upd["net_rr_pullback"] = rr_ssot["net_rr_pullback"]
+        upd["effective_rr"] = rr_ssot["effective_rr"]
+        if isinstance(upd.get("trade_plan"), dict):
+            upd["trade_plan"] = {
+                **upd["trade_plan"],
+                "net_rr_market": rr_ssot["net_rr_market"],
+                "net_rr_pullback": rr_ssot["net_rr_pullback"],
+                "effective_rr": rr_ssot["effective_rr"],
+            }
+        act_st_u = (
+            "AVOID_EXIT"
+            if (g_tier == "D" or final_act_u == "AVOID_EXIT")
+            else (
+                "BREAKOUT_ACTION"
+                if final_act_u == "BUY_BREAKOUT"
+                else (
+                    "WAIT_PULLBACK"
+                    if final_act_u == "WAIT_PULLBACK"
+                    else ("IN_BUY_ZONE" if final_act_u == "BUY_NOW" else "NO_BUY")
+                )
+            )
+        )
+        act_st_lbl, sz_conv_lbl = resolve_sizing_aware_action_labels(
+            action_state=act_st_u,
+            conviction_tier=g_tier,
+            symbol=str(upd.get("symbol") or ""),
+            market=market,
+            asset_class=str(upd.get("asset_class") or "equity"),
+            exec_shares=int(sizing["exec_shares"]),
+            campaign_max_pct=float(sizing["campaign_max_pct"]),
+            zero_share_reason_code=sizing.get("zero_share_reason_code"),
+            sizing_binding_constraint=str(sizing.get("sizing_binding_constraint") or ""),
+        )
+        upd["action_state"] = act_st_u
+        upd["action_state_label"] = act_st_lbl
+        upd["conviction_label"] = sz_conv_lbl
+        upd["conviction_cn"] = sz_conv_lbl
+        upd["min_lot_risk_pct"] = float(sizing.get("min_lot_risk_pct") or 0.0)
+        pil_u = upd.get("pillars") if isinstance(upd.get("pillars"), dict) else {}
+        raw_tot_u = int(pil_u.get("raw_total_score") if pil_u.get("raw_total_score") is not None else upd.get("raw_total_score", g_score))
+        upd["raw_total_score"] = raw_tot_u
+        if isinstance(upd.get("decision_plan"), dict):
+            dp_sync = dict(upd["decision_plan"])
+            dp_sync["action_state"] = act_st_u
+            dp_sync["action_state_label"] = act_st_lbl
+            dp_sync["legacy_action"] = final_act_u
+            dp_sync["conviction_score"] = g_score
+            dp_sync["conviction_tier"] = g_tier
+            dp_sync["conviction_label"] = sz_conv_lbl
+            dp_sync["raw_total_score"] = raw_tot_u
+            dp_sync["min_lot_risk_pct"] = float(sizing.get("min_lot_risk_pct") or 0.0)
+            dp_sync["net_rr_market"] = rr_ssot["net_rr_market"]
+            dp_sync["net_rr_market_t1"] = rr_ssot["net_rr_market_t1"]
+            dp_sync["net_rr_pullback"] = rr_ssot["net_rr_pullback"]
+            dp_sync["net_rr_pullback_t1"] = rr_ssot["net_rr_pullback_t1"]
+            dp_sync["effective_rr"] = rr_ssot["effective_rr"]
+            dp_sync["est_cost_bps"] = float(rr_ssot["est_cost_bps"])
+            dp_sync["campaign_max_pct"] = float(sizing["campaign_max_pct"])
+            dp_sync["tranche_exec_pct"] = float(sizing["tranche_exec_pct"])
+            dp_sync["exec_shares"] = int(sizing["exec_shares"])
+            dp_sync["exec_notional"] = float(sizing["notional"])
+            dp_sync["exec_risk_amount"] = float(sizing["actual_risk"])
+            dp_sync["board_regime"] = str(sizing.get("board_regime") or dp_sync.get("board_regime") or "MAIN_10")
+            dp_sync["sub_board"] = str(sizing.get("sub_board") or dp_sync.get("sub_board") or "MAIN_10")
+            dp_sync["limit_pct"] = sizing.get("limit_pct")
+            dp_sync["stop_width_pct"] = float(sizing.get("stop_width_pct") or 0.0)
+            dp_sync["risk_budget_pct"] = float(sizing.get("risk_budget_pct") or 0.0)
+            dp_sync["risk_parity_raw_shares"] = float(sizing.get("risk_parity_raw_shares") or 0.0)
+            dp_sync["sizing_binding_constraint"] = str(sizing.get("sizing_binding_constraint") or "")
+            upd["decision_plan"] = dp_sync
         if final_rr_det["missing_reason"]:
             upd["rr_missing_reason"] = final_rr_det["missing_reason"]
         if g_reasons:
@@ -3294,6 +3599,7 @@ def build_buyer_catalyst_and_plan(
     llm_thesis: str = "",
     theme_ctx: dict[str, Any] | None = None,
     rr_missing_reason: str = "",
+    now_dt: datetime | None = None,
 ) -> tuple[str, str, str]:
     """Generate Trading-Desk style (catalyst_note, entry_zone, action_plan) with strict factual verification."""
     cur = "$" if market.upper() == "US" else "¥"
@@ -3346,8 +3652,12 @@ def build_buyer_catalyst_and_plan(
             entry_zone = "事件/解禁排雷 · 暂观察 (0%)"
             action_plan = f"触发A股事件排雷（{cn_ev_reason}），事件靴子未落地前维持 0% 观察，严禁盲目赌消息。"
         elif cn_tail_spike:
-            entry_zone = f"尾盘急拉警惕 · 等回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])}"
-            action_plan = f"14:30 后偏离日内均价 VWAP 急拉偷袭，防次日低开兑现（维持 0% 观察）；等次日承接回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])} 再评估。"
+            if now_dt is not None and not is_tail_session_window("CN", now_dt):
+                entry_zone = f"盘中偏离日内均价(VWAP)警惕 · 等回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])}"
+                action_plan = f"盘中偏离日内均价(VWAP)急拉，谨防短线回吐（维持 0% 观察）；等回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])} 再评估。"
+            else:
+                entry_zone = f"尾盘急拉警惕 · 等回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])}"
+                action_plan = f"14:30 后偏离日内均价 VWAP 急拉偷袭，防次日低开兑现（维持 0% 观察）；等次日承接回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])} 再评估。"
         elif single_day_chase or multi_day_chase or overheat:
             entry_zone = f"急涨/过热忌追 · 等回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])}"
             action_plan = f"触发防追高硬门控（严禁追高站岗，暂维持 0% 观察）；耐心等待回踩 {fmt_p(tp['ideal_buy_low'])}–{fmt_p(tp['ideal_buy_high'])} 降温企稳再评估。"
@@ -3480,7 +3790,12 @@ def build_buyer_catalyst_and_plan(
         cat_note = f"{cat_note} {hv_warn}"
     if ma_arb_warn and "并购" not in cat_note:
         cat_note = f"{cat_note}{ma_arb_warn}"
-    return _clean_copy(cat_note), entry_zone, action_plan
+    clean_cat = _clean_copy(cat_note)
+    if now_dt is not None:
+        clean_cat = sanitize_intraday_tail_copy(clean_cat, market, now_dt=now_dt)
+        entry_zone = sanitize_intraday_tail_copy(entry_zone, market, now_dt=now_dt)
+        action_plan = sanitize_intraday_tail_copy(action_plan, market, now_dt=now_dt)
+    return clean_cat, entry_zone, action_plan
 
 
 def _resolve_portfolio_llm_models() -> tuple[str, list[str], list[str]]:

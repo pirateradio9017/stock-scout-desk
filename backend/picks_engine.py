@@ -113,6 +113,23 @@ from backend.cn_market_intel import (  # noqa: E402
     fetch_cn_event_risk_batch,
     fetch_cn_market_weather,
 )
+from backend.decision_plan import (  # noqa: E402
+    build_decision_plan,
+    compute_resistance_aware_rr,
+    is_tail_session_window,
+    resolve_action_consistent_conviction_label,
+    resolve_sizing_aware_action_labels,
+    sanitize_intraday_tail_copy,
+)
+from backend.regime_router import (  # noqa: E402
+    MarketRegimeDetector,
+    compute_pool_ema20_breadth_and_highs,
+    evaluate_dual_track_profile,
+)
+from backend.universe_pool import (  # noqa: E402
+    compute_liquidity_visibility_metrics,
+    load_or_refresh_active_universe_cache,
+)
 from backend.cn_realtime_engine import (  # noqa: E402
     CN_PULSE_INTERVAL_SEC,
     CN_RADAR_INTERVAL_SEC,
@@ -876,6 +893,7 @@ def _enrich_pick_item(
     cn_flow_map: dict[str, dict[str, Any]] | None = None,
     cn_event_map: dict[str, dict[str, Any]] | None = None,
     cn_event_audit_required: bool = False,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any]:
     cur = "$" if market == "US" else "¥"
     tp = item["trade_plan"]
@@ -954,16 +972,33 @@ def _enrich_pick_item(
         ext_guard=ext_g,
     )
     is_etf_flag = str(item.get("asset_class") or "equity").lower() == "etf"
-    rr_det = compute_net_reward_risk_detail(
+    px_now = float(tp.get("price") or 0.0)
+    buy_mid_now = 0.5 * (float(tp.get("ideal_buy_low") or px_now) + float(tp.get("ideal_buy_high") or px_now))
+    ov_pct_val = round((vp.get("overhead_supply_pct") or 0.0) * 100.0, 1)
+    rr_pack = compute_resistance_aware_rr(
         market,
-        tp.get("price"),
-        tp.get("stop_loss"),
-        tp.get("target_2"),
+        current_price=px_now,
+        buy_zone_mid=buy_mid_now,
+        stop_loss=float(tp.get("stop_loss") or 0.0),
+        target_1=float(tp.get("target_1") or 0.0),
+        target_2=float(tp.get("target_2") or 0.0),
+        overhang_90d_pct=ov_pct_val,
         is_etf=is_etf_flag,
     )
-    net_rr = rr_det["net_rr"]
-    cost_bps = float(rr_det["est_cost_bps"])
-    rr_missing_reason = rr_det["missing_reason"]
+    net_rr = rr_pack["effective_rr"] if rr_pack["effective_rr"] is not None else rr_pack["net_rr_market"]
+    cost_bps = float(rr_pack["est_cost_bps"])
+    rr_missing_reason = rr_pack["missing_reason"]
+    reg_router = (regime.get("regime_router") if isinstance(regime.get("regime_router"), dict) else None) or {}
+    reg_state = str(
+        reg_router.get("regime_state")
+        or ("RISK_ON" if str(regime.get("regime") or "").upper() == "RISK_ON" else ("RISK_OFF" if str(regime.get("regime") or "").upper() == "DEFENSIVE" else "NEUTRAL"))
+    ).upper()
+    dual_track = evaluate_dual_track_profile(
+        {**item, "valuation": valuation, "category": category, "mainline_score": ml_score},
+        market=market,
+        regime_state=reg_state,  # type: ignore[arg-type]
+    )
+    item = {**item, "dual_track": dual_track, "signal_track": dual_track["assigned_track"], "signal_track_label": dual_track["assigned_track_label"]}
     conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(
         market,
         item,
@@ -975,6 +1010,9 @@ def _enrich_pick_item(
         ext_guard=ext_g,
         theme_ctx=theme_ctx,
         rr_missing_reason=rr_missing_reason,
+        signal_track=dual_track["assigned_track"],
+        regime_state=reg_state,
+        now_dt=now_dt,
     )
 
     hint = (llm_hints or {}).get(sym_u) or {}
@@ -1017,6 +1055,8 @@ def _enrich_pick_item(
         ext_guard=ext_g,
         rr_missing_reason=rr_missing_reason,
         market=market,
+        chase_exemption_active=bool(dual_track.get("chase_exemption_active", False)),
+        now_dt=now_dt,
     )
 
     val_tag, val_score = build_valuation_tag_and_score(
@@ -1034,20 +1074,22 @@ def _enrich_pick_item(
         price=float(tp["price"]),
         ideal_buy_high=float(tp["ideal_buy_high"]),
         veto=veto_obj,
-        overheat=overheat_flag,
+        overheat=False if dual_track.get("chase_exemption_active") else overheat_flag,
         supply_fade=supply_fade_flag,
         imminent_2d=imminent_2d,
         sharp_drop=sharp_drop_flag,
-        single_day_chase=single_day_chase_flag,
-        multi_day_chase=multi_day_chase_flag,
+        single_day_chase=False if dual_track.get("chase_exemption_active") else single_day_chase_flag,
+        multi_day_chase=False if dual_track.get("chase_exemption_active") else multi_day_chase_flag,
         tail_spike=cn_tail_spike_flag,
         cn_ev_severe=cn_ev_severe_flag,
         net_rr=net_rr,
     )
+    act_for_lbl = "BREAKOUT_ACTION" if act == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if act == "BUY_NOW" else act)
+    conv_label = resolve_action_consistent_conviction_label(conv_tier, act_for_lbl)
 
     catalyst_note, entry_zone, action_plan = build_buyer_catalyst_and_plan(
         market,
-        item,
+        {**item, "action": act},
         category=category,
         tier=conv_tier,
         mainline_info=ml_info,
@@ -1059,6 +1101,7 @@ def _enrich_pick_item(
         llm_thesis=hint_thesis,
         theme_ctx=theme_ctx,
         rr_missing_reason=rr_missing_reason,
+        now_dt=now_dt,
     )
 
     fund_grade_cn = format_fund_grade_cn(fund)
@@ -1082,7 +1125,11 @@ def _enrich_pick_item(
         init_lbl = "冲高回落警戒 · 等确认 (0%)"
         init_tone = "ochre"
     elif cn_tail_spike_flag:
-        init_lbl = "尾盘急拉警惕 · 等确认 (0%)"
+        init_lbl = (
+            "盘中偏离日内均价(VWAP)警惕 · 等确认 (0%)"
+            if (now_dt is not None and not is_tail_session_window("CN", now_dt))
+            else "尾盘急拉警惕 · 等确认 (0%)"
+        )
         init_tone = "ochre"
     elif single_day_chase_flag or multi_day_chase_flag or overheat_flag:
         init_lbl = "急涨忌追 · 等回踩 (0%)" if (single_day_chase_flag or multi_day_chase_flag) else "过热忌追 · 等回踩 (0%)"
@@ -1113,20 +1160,31 @@ def _enrich_pick_item(
     )
 
     ov_pct = round((vp.get("overhead_supply_pct") or 0.0) * 100.0)
-    base_weakest = _clean_text(item.get("weakest_link") or f"跌破 {cur}{tp['stop_loss']} 则结构失效，须无条件止损")
-    if rr_missing_reason and rr_missing_reason not in base_weakest:
-        base_weakest = f"{rr_missing_reason}；{base_weakest}"
-    if is_spec_hv and "冲高回落" not in base_weakest:
-        base_weakest = f"高波事件题材（统一评分封顶84/仓位<=6%），严防开盘冲高回落；{base_weakest}"
+    # Phase 4.6 Risk-Field Separation:
+    # - `invalidation_rule` / `risk_guard` MUST ONLY output the sole quantitative stop-loss exit condition.
+    # - Overhead supply ("上方近90日套牢筹码偏重") and risk notices belong in `core_resistance_notes`.
+    stop_anchor_lbl = str(tp.get("stop_loss_anchor_label") or tp.get("support_1_label") or "日线结构止损")
+    invalidation_rule = str(
+        item.get("invalidation_rule")
+        or f"日线收盘有效跌破止损位 {cur}{tp['stop_loss']} ({stop_anchor_lbl}) 则无条件止损离场"
+    )
+    core_resistance_notes: list[str] = []
+    if ov_pct >= 45:
+        core_resistance_notes.append(f"上方近90日套牢筹码偏重({ov_pct}%)")
+    if rr_missing_reason:
+        core_resistance_notes.append(rr_missing_reason)
+    if is_spec_hv:
+        core_resistance_notes.append("高波事件题材（统一评分封顶84/仓位<=6%），严防开盘冲高回落")
     if em_flow_warn:
-        base_weakest = f"{em_flow_warn}；{base_weakest}"
+        core_resistance_notes.append(em_flow_warn)
     if isinstance(cn_ev_risk, dict):
-        ev_warns = list(cn_ev_risk.get("severe_reasons") or []) + list(cn_ev_risk.get("warn_reasons") or [])
-        if ev_warns:
-            base_weakest = f"{ev_warns[0]}；{base_weakest}"
+        for w_ev in (list(cn_ev_risk.get("severe_reasons") or []) + list(cn_ev_risk.get("warn_reasons") or []))[:2]:
+            core_resistance_notes.append(str(w_ev))
     crowd_pct_v = item.get("sector_crowding_pct")
     if market == "CN" and crowd_pct_v is not None and float(crowd_pct_v) >= 85.0:
-        base_weakest = f"所属板块成交拥挤度达 {float(crowd_pct_v):.0f}% 分位(警惕轮动见顶)；{base_weakest}"
+        core_resistance_notes.append(f"所属板块成交拥挤度达 {float(crowd_pct_v):.0f}% 分位(警惕轮动见顶)")
+
+    base_weakest = invalidation_rule
     weakest = f"{ext_g['warnings'][0]}；{base_weakest}" if (ext_g and ext_g.get("warnings")) else base_weakest
 
     theme_session_badge = ""
@@ -1137,18 +1195,68 @@ def _enrich_pick_item(
 
     execution = (
         f"{action_plan} 买区 {cur}{tp['ideal_buy_low']}~{tp['ideal_buy_high']}，突破位 {cur}{tp['breakout_trigger']}，"
-        f"硬止损 {cur}{tp['stop_loss']} (-{tp['stop_pct_from_now']}%)，T1={cur}{tp['target_1']} / T2={cur}{tp['target_2']}。"
+        f"硬止损 {cur}{tp['stop_loss']} ({stop_anchor_lbl}, -{tp['stop_pct_from_now']}%)，T1={cur}{tp['target_1']} / T2={cur}{tp['target_2']}。"
     )
     short_pbs = [PLAYBOOK_SHORT_CN.get(pid, pid) for pid in item.get("triggered_playbooks", [])]
     quant_signals, quant_badges = _build_quant_signals_and_badges(item, market=market, category=category)
-    if quant_signals.get("high_ivol_top_decile") and category != "hedge" and "高IVOL" not in base_weakest:
-        base_weakest = f"残差波动率处于全市场前10%高波区（易大幅震荡）；{base_weakest}"
-        weakest = f"{ext_g['warnings'][0]}；{base_weakest}" if (ext_g and ext_g.get("warnings")) else base_weakest
+    if quant_signals.get("high_ivol_top_decile") and category != "hedge":
+        core_resistance_notes.append("残差波动率处于全市场前10%高波区（易大幅震荡）")
+
+    # Build canonical SSOT DecisionPlan shared 100% with /api/stock/<sym> detail modal
+    dp_obj = build_decision_plan(
+        symbol=item["symbol"],
+        market=market,
+        current_price=float(tp["price"]),
+        buy_zone_low=float(tp["ideal_buy_low"]),
+        buy_zone_high=float(tp["ideal_buy_high"]),
+        buy_zone_anchor_label=str(tp.get("buy_zone_anchor_label") or tp.get("support_1_label") or "日线结构买区"),
+        breakout_pivot=float(tp.get("breakout_trigger") or tp["price"]),
+        chase_redline=float(tp.get("chase_redline") or tp.get("chase_limit") or float(tp["price"]) * 1.08),
+        stop_loss_price=float(tp["stop_loss"]),
+        stop_loss_anchor_label=stop_anchor_lbl,
+        target_1=float(tp["target_1"]),
+        target_1_label=str(tp.get("target_1_label") or "T1"),
+        target_2=float(tp["target_2"]),
+        target_2_label=str(tp.get("target_2_label") or "T2"),
+        conviction_score=int(conv_score),
+        conviction_tier=str(conv_tier),
+        signal_track=str(dual_track["assigned_track"]),
+        signal_track_label=str(dual_track["assigned_track_label"]),
+        overhang_90d_pct=float(ov_pct),
+        campaign_max_pct=float(init_pct),
+        equity=equity,
+        base_risk_pct=float(cfg["risk_pct"]),
+        regime_mult=float(item.get("regime_sizing_mult", 1.0)),
+        atr_ratio=ind.get("atr_ratio"),
+        asset_class=str(item.get("asset_class") or "equity"),
+        leveraged=bool(item.get("leveraged", False)),
+        hard_veto=bool(veto_obj.get("blacklist_veto") or veto_obj.get("ice_veto") or category == "avoid"),
+        gated_wait=bool((not dual_track.get("chase_exemption_active") and (overheat_flag or single_day_chase_flag or multi_day_chase_flag)) or supply_fade_flag or sharp_drop_flag or cn_ev_severe_flag or cn_tail_spike_flag or imminent_2d),
+        breakout_vol_ok=bool(act == "BUY_BREAKOUT"),
+        is_intraday=bool(tp.get("is_intraday_anchored", False)),
+        extra_resistance_notes=core_resistance_notes,
+        pillars=pillars,
+        now_dt=now_dt,
+    )
+    dp_dict = dp_obj.to_dict()
+    tp = {
+        **tp,
+        "stop_loss_anchor_label": stop_anchor_lbl,
+        "net_rr_market": dp_dict["net_rr_market"],
+        "net_rr_pullback": dp_dict["net_rr_pullback"],
+        "effective_rr": dp_dict["effective_rr"],
+    }
     why_now = (
         f"主线：{ml_full_title}（景气 {ml_score} 分）· {CATEGORY_LABELS[category]}。"
         f"估值与质地：{val_tag}（{fund_notes}）。"
         f"买方逻辑：{catalyst_note}"
     )
+    if now_dt is not None:
+        why_now = sanitize_intraday_tail_copy(why_now, market, now_dt=now_dt)
+        execution = sanitize_intraday_tail_copy(execution, market, now_dt=now_dt)
+        weakest = sanitize_intraday_tail_copy(weakest, market, now_dt=now_dt)
+        base_weakest = sanitize_intraday_tail_copy(base_weakest, market, now_dt=now_dt)
+        conv_label = sanitize_intraday_tail_copy(conv_label, market, now_dt=now_dt)
 
     return {
         "symbol": item["symbol"],
@@ -1167,7 +1275,21 @@ def _enrich_pick_item(
         "sector_crowding_pct": item.get("sector_crowding_pct"),
         "sector_turnover_share_pct": item.get("sector_turnover_share_pct"),
         "cn_track": "DEFENSE" if category == "hedge" else "OFFENSE",
-        "cn_track_label": "防守底仓轨" if category == "hedge" else "主线进攻轨",
+        "cn_track_label": "防守底仓轨" if category == "hedge" else dual_track["assigned_track_label"],
+        "signal_track": dual_track["assigned_track"],
+        "signal_track_label": dual_track["assigned_track_label"],
+        "dual_track": dual_track,
+        "visibility": item.get("visibility"),
+        "visibility_tier": item.get("visibility_tier"),
+        "visibility_boost": item.get("visibility_boost"),
+        "avg_amount_20d_yi": item.get("avg_amount_20d_yi"),
+        "avg_dollar_vol_20d_m": item.get("avg_dollar_vol_20d_m"),
+        "liquidity_pct_rank": item.get("liquidity_pct_rank"),
+        "decision_plan": dp_dict,
+        "action_state": dp_dict["action_state"],
+        "action_state_label": dp_dict["action_state_label"],
+        "invalidation_rule": dp_dict["invalidation_rule"],
+        "core_resistance_notes": dp_dict["core_resistance_notes"],
         "high_vol_speculative": is_spec_hv,
         "category": category,
         "category_label": CATEGORY_LABELS[category],
@@ -1181,10 +1303,12 @@ def _enrich_pick_item(
         "fusion_score": item["fusion_score"],
         "rank_score": item.get("rank_score", item["fusion_score"]),
         "conviction": item.get("conviction", "LOW"),
-        "conviction_cn": conv_label,
+        "conviction_cn": dp_dict["conviction_label"],
         "conviction_score": conv_score,
+        "raw_total_score": int(dp_dict.get("raw_total_score", pillars.get("raw_total_score", conv_score))),
         "conviction_tier": conv_tier,
-        "conviction_label": conv_label,
+        "conviction_label": dp_dict["conviction_label"],
+        "min_lot_risk_pct": float(dp_dict.get("min_lot_risk_pct") or 0.0),
         "pillars": pillars,
         "valuation": valuation,
         "valuation_tag": val_tag,
@@ -1192,6 +1316,10 @@ def _enrich_pick_item(
         "drawdown_52w_pct": valuation.get("drawdown_52w_pct"),
         "high_52w": ind.get("high_52w"),
         "net_reward_risk": net_rr,
+        "net_rr_market": dp_dict["net_rr_market"],
+        "net_rr_market_t1": dp_dict["net_rr_market_t1"],
+        "net_rr_pullback": dp_dict["net_rr_pullback"],
+        "effective_rr": dp_dict["effective_rr"],
         "est_cost_bps": cost_bps,
         "rr_missing_reason": rr_missing_reason,
         "hard_gate_reasons": gate_reasons,
@@ -1202,6 +1330,9 @@ def _enrich_pick_item(
         "catalyst_note": catalyst_note,
         "position_pct": init_pct,
         "target_position_pct": init_pct,
+        "campaign_max_pct": init_pct,
+        "tranche_exec_pct": 0.0,
+        "exec_shares": 0,
         "executable_position_pct": 0.0,
         "position_label": init_lbl,
         "position_tone": init_tone,
@@ -1223,6 +1354,8 @@ def _enrich_pick_item(
             "ret_1d_pct": ind.get("ret_1d_pct"),
             "ret_5d_pct": ind.get("ret_5d_pct"),
             "ret_20d_pct": ind.get("ret_20d_pct"),
+            "ret_60d_pct": ind.get("ret_60d_pct"),
+            "dist_high252_pct": ind.get("dist_high252_pct"),
             "resid_ir60": ind.get("resid_ir60"),
             "clenow_r2": ind.get("clenow_r2"),
             "cmf20": ind.get("cmf20"),
@@ -1233,6 +1366,10 @@ def _enrich_pick_item(
             "atr_ratio": ind.get("atr_ratio"),
             "beta60": ind.get("beta60"),
             "bbi": ind.get("bbi"),
+            "ema5": ind.get("ema5"),
+            "ema10": ind.get("ema10"),
+            "ema20": ind.get("ema20"),
+            "ema50": ind.get("ema50"),
             "above_bbi": ind.get("above_bbi"),
             "pocket_pivot": ind.get("pocket_pivot"),
             "vcp_squeeze": ind.get("vcp_squeeze"),
@@ -1255,17 +1392,36 @@ def _enrich_pick_item(
             "why_now": why_now,
             "risk_guard": weakest,
             "base_risk_guard": base_weakest,
+            "invalidation_rule": dp_dict["invalidation_rule"],
+            "core_resistance_notes": dp_dict["core_resistance_notes"],
             "execution": execution,
         },
     }
 
 
-def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, float, float, str]:
+def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, int, float, float, float, float, str]:
     tier_ord = {"A": 4, "B": 3, "C": 2, "D": 1}.get(str(x.get("conviction_tier") or "C"), 2)
+    dp = x.get("decision_plan") if isinstance(x.get("decision_plan"), dict) else {}
+    sz = x.get("sizing") if isinstance(x.get("sizing"), dict) else {}
+    has_sizing = (
+        (dp.get("exec_shares") is not None and float(dp.get("campaign_max_pct") or 0.0) > 0.0)
+        or (sz.get("exec_shares") is not None and float(sz.get("campaign_max_pct") or sz.get("portfolio_position_pct") or 0.0) > 0.0)
+        or (x.get("exec_shares") is not None and float(x.get("campaign_max_pct") or x.get("position_pct") or 0.0) > 0.0)
+    )
+    exec_sh = int(
+        dp.get("exec_shares")
+        if dp.get("exec_shares") is not None
+        else (sz.get("exec_shares", sz.get("shares", 0)) if sz else (x.get("exec_shares") or 0))
+    )
+    unexec_pen = 1 if (has_sizing and exec_sh <= 0) else 0
     c_score = int(x.get("conviction_score") or 0)
+    pil = x.get("pillars") if isinstance(x.get("pillars"), dict) else {}
+    raw_total = float(x.get("raw_total_score") or pil.get("raw_total_score") or dp.get("raw_total_score") or c_score)
+    dt = x.get("dual_track") if isinstance(x.get("dual_track"), dict) else {}
+    rs_rank = float(dt.get("rs_pct_rank") or x.get("rs_pct_rank") or 0.0)
     net_rr = float(x.get("net_reward_risk") or 0.0)
     r_score = float(x.get("rank_score") or x.get("fusion_score") or 0.0)
-    return (-tier_ord, -c_score, -net_rr, -r_score, x["symbol"])
+    return (-tier_ord, unexec_pen, -c_score, -raw_total, -rs_rank, -net_rr, -r_score, x["symbol"])
 
 
 def _select_multi_archetype_portfolio(
@@ -1435,7 +1591,16 @@ def _select_cn_dual_track_portfolio(
     def _is_clean_track_a(c: dict[str, Any]) -> bool:
         if _is_track_b(c) or c.get("conviction_tier") not in ("A", "B"):
             return False
-        if is_single_day_chase_gated(c, "CN") or is_multi_day_chase_gated(c, "CN") or is_overheat_gated(c):
+        dt_c = c.get("dual_track") if isinstance(c.get("dual_track"), dict) else {}
+        # Phase 2/3 Guards: turnaround/heavy-overhang or cold illiquid stocks MUST NEVER occupy Track A seats!
+        if dt_c.get("turnaround_watch_only"):
+            return False
+        if str(c.get("visibility_tier") or dt_c.get("visibility_tier") or "") in {"COLD_ILLIQUID", "ST_EXCLUDED"}:
+            return False
+        chase_exempt = bool(dt_c.get("chase_exemption_active") and track_mode == "OFFENSE_MAINLINE")
+        if not chase_exempt and (is_single_day_chase_gated(c, "CN") or is_multi_day_chase_gated(c, "CN") or is_overheat_gated(c)):
+            return False
+        if dt_c.get("exceeds_chase_redline"):
             return False
         if is_sharp_drop_gated(c) or is_supply_fade_gated(c) or is_cn_tail_spike_gated(c):
             return False
@@ -1446,7 +1611,7 @@ def _select_cn_dual_track_portfolio(
         if crowd is not None and float(crowd) >= 88.0 and c.get("conviction_tier") != "A":
             return False
         vh = (c.get("indicators") or {}).get("vol_heat_20_120")
-        if vh is not None and float(vh) >= 1.95:
+        if not chase_exempt and vh is not None and float(vh) >= 1.95:
             return False
         net_rr = c.get("net_reward_risk")
         return net_rr is not None and float(net_rr) >= 1.15
@@ -2497,7 +2662,7 @@ def _build_intraday_prior_picks(
         if retained:
             st_code = "RETAINED"
             st_cn = "本批续选保留"
-            note = f"尾盘/本批继续入选核心推票（实时 {cur_tier}级 {cur_score or '--'}分），原止损参考 {cur_sym}{prior_stop:.2f}"
+            note = f"本批继续入选核心推票（实时 {cur_tier}级 {cur_score or '--'}分），原止损参考 {cur_sym}{prior_stop:.2f}"
         elif isinstance(cand, dict):
             veto_c = cand.get("veto") or {}
             gate_rs = list(cand.get("hard_gate_reasons") or [])
@@ -2535,8 +2700,8 @@ def _build_intraday_prior_picks(
                 note = f"因{_clean_text(str(r0))}未续选新开仓（结构未破，实时 {cur_tier}级 {cur_score or '--'}分）；已买者守原止损 {cur_sym}{prior_stop:.2f}"
             elif fade_or_tail:
                 st_code = "HOLD_WATCH"
-                st_cn = "冲高回落/尾盘警戒"
-                r0 = (veto_c.get("supply_fade_reasons") or gate_rs or ["冲高回落或尾盘急拉警戒"])[0]
+                st_cn = "冲高回落/尾盘警戒" if is_tail_session_window(mkt) else "盘中冲高回落/VWAP警戒"
+                r0 = (veto_c.get("supply_fade_reasons") or gate_rs or [st_cn])[0]
                 note = f"{_clean_text(str(r0))}，未续选新开仓；已买者守原止损 {cur_sym}{prior_stop:.2f} 观察承接"
             elif cur_tier in ("A", "B"):
                 st_code = "HOLD_HEALTHY"
@@ -3322,6 +3487,44 @@ def _run_daily_picks_locked(
                     str(_m_info.get("cluster") or ""),
                     name=str(_m_info.get("name") or ""),
                 )
+
+        # Phase 2 & 3: Attach Two-Tier High-Visibility Liquidity Metrics + Three-State MarketRegimeDetector
+        try:
+            vis_map_all = compute_liquidity_visibility_metrics(
+                mkt,
+                all_evaluated,
+                frames=frames,
+            )
+            for _ev in all_evaluated:
+                _s_u = str(_ev.get("symbol") or "").upper()
+                _vm = vis_map_all.get(_s_u)
+                if _vm:
+                    _ev["visibility"] = _vm
+                    _ev["visibility_tier"] = _vm.get("visibility_tier")
+                    _ev["visibility_boost"] = _vm.get("visibility_boost")
+                    _ev["liquidity_pct_rank"] = _vm.get("liquidity_pct_rank")
+                    _ev["track_a_liquidity_ok"] = _vm.get("track_a_liquidity_ok")
+                    _ev["avg_amount_20d_yi"] = _vm.get("avg_amount_20d_yi")
+                    _ev["avg_dollar_vol_20d_m"] = _vm.get("avg_dollar_vol_20d_m")
+                    _ev["rank_score"] = compute_pick_rank_score(_ev)
+            pool_breadth = compute_pool_ema20_breadth_and_highs(frames, exclude_syms={"510300.SH", "SPY"})
+            reg_det_now = (raw.get("regime") or {}).get("details") or {}
+            sent_now = reg_det_now.get("cn_sentiment") if isinstance(reg_det_now.get("cn_sentiment"), dict) else {}
+            router_res = MarketRegimeDetector.detect(
+                mkt,
+                index_frames=frames,
+                pct_above_ema20=pool_breadth.get("pct_above_ema20"),
+                zt_count=sent_now.get("zt_count") if sent_now.get("available") else None,
+                dt_count=sent_now.get("dt_count") if sent_now.get("available") else None,
+                new_high_ratio=pool_breadth.get("new_high_ratio"),
+                cn_amt_ratio=reg_det_now.get("cn_amt_ratio"),
+                vix=reg_det_now.get("vix"),
+            )
+            if isinstance(raw.get("regime"), dict):
+                raw["regime"]["regime_router"] = router_res
+                raw["regime"]["regime_state"] = router_res["regime_state"]
+        except Exception:
+            pass
 
         session_rotation: dict[str, Any] | None = None
         rotation_breakouts: list[dict[str, Any]] = []
@@ -4829,6 +5032,44 @@ def _run_intraday_radar_scan_locked(
                     name=str(_m_info.get("name") or ""),
                 )
 
+        # Phase 2 & 3: Attach Two-Tier High-Visibility Liquidity Metrics + Three-State MarketRegimeDetector
+        try:
+            vis_map_all = compute_liquidity_visibility_metrics(
+                mkt,
+                all_evaluated,
+                frames=frames,
+            )
+            for _ev in all_evaluated:
+                _s_u = str(_ev.get("symbol") or "").upper()
+                _vm = vis_map_all.get(_s_u)
+                if _vm:
+                    _ev["visibility"] = _vm
+                    _ev["visibility_tier"] = _vm.get("visibility_tier")
+                    _ev["visibility_boost"] = _vm.get("visibility_boost")
+                    _ev["liquidity_pct_rank"] = _vm.get("liquidity_pct_rank")
+                    _ev["track_a_liquidity_ok"] = _vm.get("track_a_liquidity_ok")
+                    _ev["avg_amount_20d_yi"] = _vm.get("avg_amount_20d_yi")
+                    _ev["avg_dollar_vol_20d_m"] = _vm.get("avg_dollar_vol_20d_m")
+                    _ev["rank_score"] = compute_pick_rank_score(_ev)
+            pool_breadth = compute_pool_ema20_breadth_and_highs(frames, exclude_syms={"510300.SH", "SPY"})
+            reg_det_now = (raw.get("regime") or {}).get("details") or {}
+            sent_now = reg_det_now.get("cn_sentiment") if isinstance(reg_det_now.get("cn_sentiment"), dict) else {}
+            router_res = MarketRegimeDetector.detect(
+                mkt,
+                index_frames=frames,
+                pct_above_ema20=pool_breadth.get("pct_above_ema20"),
+                zt_count=sent_now.get("zt_count") if sent_now.get("available") else None,
+                dt_count=sent_now.get("dt_count") if sent_now.get("available") else None,
+                new_high_ratio=pool_breadth.get("new_high_ratio"),
+                cn_amt_ratio=reg_det_now.get("cn_amt_ratio"),
+                vix=reg_det_now.get("vix"),
+            )
+            if isinstance(raw.get("regime"), dict):
+                raw["regime"]["regime_router"] = router_res
+                raw["regime"]["regime_state"] = router_res["regime_state"]
+        except Exception:
+            pass
+
         session_rotation: dict[str, Any] | None = None
         rotation_breakouts: list[dict[str, Any]] = []
         if mkt == "US":
@@ -5768,6 +6009,7 @@ def refresh_snapshot_live_integrity(
                 eff_bench_li = cn_style_bench_cache_li[sb_k]
 
         try:
+            regime_for_li = {**regime_info, "is_intraday_bar": bool(sess_info.get("is_intraday"))}
             diag = evaluate_stock_fusion(
                 market=mkt,
                 symbol=sym,
@@ -5778,7 +6020,7 @@ def refresh_snapshot_live_integrity(
                 bench_df=eff_bench_li,
                 rrg=rrg_obj,
                 fund=fund_snap,
-                regime_info=regime_info,
+                regime_info=regime_for_li,
                 df_1h=None,
                 calibration=calibration,
                 leveraged=bool(proto.get("leveraged", False)),
@@ -5834,9 +6076,28 @@ def refresh_snapshot_live_integrity(
         category, _ = classify_setup_category(diag, valuation)
         tp = diag["trade_plan"]
         is_etf_flag = asset_class.lower() == "etf"
-        rr_det = compute_net_reward_risk_detail(mkt, tp.get("price"), tp.get("stop_loss"), tp.get("target_2"), is_etf=is_etf_flag)
-        net_rr = rr_det["net_rr"]
-        rr_missing = rr_det["missing_reason"]
+        ov_pct_li = round(float((diag.get("volume_profile") or {}).get("overhead_supply_pct") or 0.0) * 100.0, 1)
+        px_li = float(tp.get("price") or 0.0)
+        b_mid_li = 0.5 * (float(tp.get("ideal_buy_low") or px_li) + float(tp.get("ideal_buy_high") or px_li))
+        rr_pack_li = compute_resistance_aware_rr(
+            mkt,
+            current_price=px_li,
+            buy_zone_mid=b_mid_li,
+            stop_loss=float(tp.get("stop_loss") or 0.0),
+            target_1=float(tp.get("target_1") or 0.0),
+            target_2=float(tp.get("target_2") or 0.0),
+            overhang_90d_pct=ov_pct_li,
+            is_etf=is_etf_flag,
+        )
+        net_rr = rr_pack_li["effective_rr"] if rr_pack_li["effective_rr"] is not None else rr_pack_li["net_rr_market"]
+        rr_missing = rr_pack_li["missing_reason"]
+        now_li_dt = datetime.now(TZ_CN)
+        reg_state_li = (
+            "RISK_ON"
+            if str(regime_info.get("regime") or "").upper() == "RISK_ON"
+            else ("RISK_OFF" if str(regime_info.get("regime") or "").upper() == "DEFENSIVE" else "NEUTRAL")
+        )
+        sig_track_li = str(proto.get("signal_track") or "PULLBACK_DIP")
 
         conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(
             mkt,
@@ -5848,6 +6109,9 @@ def refresh_snapshot_live_integrity(
             mainline_score=ml_score,
             theme_ctx=theme_ctx,
             rr_missing_reason=rr_missing,
+            signal_track=sig_track_li,
+            regime_state=reg_state_li,
+            now_dt=now_li_dt,
         )
         veto_obj = copy.deepcopy(diag.get("veto") or {})
         stop_breached = False
@@ -5868,6 +6132,7 @@ def refresh_snapshot_live_integrity(
             net_rr=net_rr,
             rr_missing_reason=rr_missing,
             market=mkt,
+            now_dt=now_li_dt,
         )
         val_tag, val_score = build_valuation_tag_and_score(mkt, diag, valuation, category)
         overheat_flag = is_overheat_gated(diag)
@@ -5896,6 +6161,10 @@ def refresh_snapshot_live_integrity(
             net_rr=net_rr,
         )
         diag["action"] = act
+        act_lbl_li = "BREAKOUT_ACTION" if act == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if act == "BUY_NOW" else act)
+        conv_label = sanitize_intraday_tail_copy(
+            resolve_action_consistent_conviction_label(conv_tier, act_lbl_li), mkt, now_dt=now_li_dt
+        )
         cat_note, entry_zone, action_plan = build_buyer_catalyst_and_plan(
             mkt,
             diag,
@@ -5907,6 +6176,7 @@ def refresh_snapshot_live_integrity(
             net_rr=net_rr,
             theme_ctx=theme_ctx,
             rr_missing_reason=rr_missing,
+            now_dt=now_li_dt,
         )
         live_eval_map[sym] = {
             "diag": diag,
@@ -5920,7 +6190,8 @@ def refresh_snapshot_live_integrity(
             "conv_label": conv_label,
             "pillars": pillars,
             "net_rr": net_rr,
-            "cost_bps": float(rr_det["est_cost_bps"]),
+            "rr_pack": rr_pack_li,
+            "cost_bps": float(rr_pack_li["est_cost_bps"]),
             "rr_missing": rr_missing,
             "gate_reasons": gate_reasons,
             "veto": veto_obj,
@@ -5934,10 +6205,11 @@ def refresh_snapshot_live_integrity(
             "imminent_2d": imminent_2d,
             "stop_breached": stop_breached,
             "action": act,
-            "cat_note": cat_note,
-            "entry_zone": entry_zone,
-            "action_plan": action_plan,
+            "cat_note": sanitize_intraday_tail_copy(cat_note, mkt, now_dt=now_li_dt),
+            "entry_zone": sanitize_intraday_tail_copy(entry_zone, mkt, now_dt=now_li_dt),
+            "action_plan": sanitize_intraday_tail_copy(action_plan, mkt, now_dt=now_li_dt),
             "as_of_date": as_of_d,
+            "now_dt": now_li_dt,
         }
 
     equity = float(cfg["us_equity"] if mkt == "US" else cfg["cn_equity"])
@@ -5979,8 +6251,20 @@ def refresh_snapshot_live_integrity(
         it["valuation_score"] = ev["val_score"]
         it["drawdown_52w_pct"] = ev["valuation"].get("drawdown_52w_pct")
         it["net_reward_risk"] = ev["net_rr"]
+        rr_p_ev = ev.get("rr_pack") or {}
+        if rr_p_ev:
+            it["net_rr_market"] = rr_p_ev.get("net_rr_market")
+            it["net_rr_market_t1"] = rr_p_ev.get("net_rr_market_t1")
+            it["net_rr_pullback"] = rr_p_ev.get("net_rr_pullback")
+            it["effective_rr"] = rr_p_ev.get("effective_rr")
         it["est_cost_bps"] = ev["cost_bps"]
         it["rr_missing_reason"] = ev["rr_missing"]
+        stop_anchor_li = str(tp.get("stop_loss_anchor_label") or tp.get("support_1_label") or "日线结构止损")
+        it["invalidation_rule"] = f"日线收盘有效跌破止损位 {cur}{tp['stop_loss']} ({stop_anchor_li}) 则无条件止损离场"
+        ov_pct_card = round((vp.get("overhead_supply_pct") or 0.0) * 100.0)
+        it["core_resistance_notes"] = (
+            [f"上方近90日套牢筹码偏重({ov_pct_card}%)"] if ov_pct_card >= 45 else []
+        )
         it["hard_gate_reasons"] = ev["gate_reasons"]
         it["stage"] = diag.get("stage") or it.get("stage")
         it["score_breakdown"] = diag.get("score_breakdown", {})
@@ -6262,18 +6546,72 @@ def refresh_snapshot_live_integrity(
         )
         is_etf_flag = str(it.get("asset_class") or "equity").lower() == "etf"
         if sz["shares"] > 0:
-            rr_ex = compute_net_reward_risk_detail(
-                mkt, tp.get("price"), tp.get("stop_loss"), tp.get("target_2"), shares=sz["shares"], is_etf=is_etf_flag
+            rr_ex = compute_resistance_aware_rr(
+                mkt,
+                current_price=float(tp.get("price") or 0.0),
+                buy_zone_mid=0.5 * (float(tp.get("ideal_buy_low") or tp.get("price") or 0.0) + float(tp.get("ideal_buy_high") or tp.get("price") or 0.0)),
+                stop_loss=float(tp.get("stop_loss") or 0.0),
+                target_1=float(tp.get("target_1") or 0.0),
+                target_2=float(tp.get("target_2") or 0.0),
+                overhang_90d_pct=float(it.get("overhead_supply_pct") or 0.0),
+                shares=sz["shares"],
+                is_etf=is_etf_flag,
             )
-            it["net_reward_risk"] = rr_ex["net_rr"]
+            it["net_reward_risk"] = rr_ex["effective_rr"] if rr_ex["effective_rr"] is not None else rr_ex["net_rr_market"]
+            it["net_rr_market"] = rr_ex["net_rr_market"]
+            it["net_rr_market_t1"] = rr_ex["net_rr_market_t1"]
+            it["net_rr_pullback"] = rr_ex["net_rr_pullback"]
+            it["effective_rr"] = rr_ex["effective_rr"]
             it["est_cost_bps"] = rr_ex["est_cost_bps"]
             it["est_roundtrip_cost"] = rr_ex["roundtrip_cost"]
             sz["est_cost_bps"] = rr_ex["est_cost_bps"]
             sz["est_roundtrip_cost"] = rr_ex["roundtrip_cost"]
         it["position_pct"] = cur_pct
         it["target_position_pct"] = cur_pct
+        it["campaign_max_pct"] = float(sz.get("campaign_max_pct", cur_pct))
+        it["tranche_exec_pct"] = float(sz.get("tranche_exec_pct", sz["account_notional_pct"]))
+        it["exec_shares"] = int(sz.get("exec_shares", sz["shares"]))
         it["executable_position_pct"] = float(sz["account_notional_pct"])
+        it["min_lot_risk_pct"] = float(sz.get("min_lot_risk_pct") or 0.0)
         it["sizing"] = sz
+        if isinstance(it.get("decision_plan"), dict):
+            dp_li = dict(it["decision_plan"])
+            li_act_state = str(it.get("action_state") or dp_li.get("action_state") or "NO_BUY")
+            li_act_lbl, li_conv_lbl = resolve_sizing_aware_action_labels(
+                action_state=li_act_state,
+                conviction_tier=str(ev["conv_tier"]),
+                symbol=str(it.get("symbol") or ""),
+                market=mkt,
+                asset_class=str(it.get("asset_class") or "equity"),
+                exec_shares=it["exec_shares"],
+                campaign_max_pct=it["campaign_max_pct"],
+                zero_share_reason_code=sz.get("zero_share_reason_code"),
+                sizing_binding_constraint=str(sz.get("sizing_binding_constraint") or ""),
+            )
+            li_conv_lbl = sanitize_intraday_tail_copy(li_conv_lbl, mkt, now_dt=now_li_dt)
+            it["action_state_label"] = li_act_lbl
+            it["conviction_label"] = li_conv_lbl
+            it["conviction_cn"] = li_conv_lbl
+            dp_li["current_price"] = float(tp.get("price") or dp_li.get("current_price") or 0.0)
+            dp_li["buy_zone_low"] = float(tp.get("ideal_buy_low") or dp_li.get("buy_zone_low") or 0.0)
+            dp_li["buy_zone_high"] = float(tp.get("ideal_buy_high") or dp_li.get("buy_zone_high") or 0.0)
+            dp_li["stop_loss_price"] = float(tp.get("stop_loss") or dp_li.get("stop_loss_price") or 0.0)
+            dp_li["stop_loss_anchor_label"] = str(tp.get("stop_loss_anchor_label") or dp_li.get("stop_loss_anchor_label") or "")
+            dp_li["action_state_label"] = li_act_lbl
+            dp_li["conviction_score"] = ev["conv_score"]
+            dp_li["conviction_tier"] = ev["conv_tier"]
+            dp_li["conviction_label"] = li_conv_lbl
+            dp_li["net_rr_market"] = it.get("net_rr_market")
+            dp_li["net_rr_market_t1"] = it.get("net_rr_market_t1")
+            dp_li["net_rr_pullback"] = it.get("net_rr_pullback")
+            dp_li["effective_rr"] = it.get("effective_rr")
+            dp_li["campaign_max_pct"] = it["campaign_max_pct"]
+            dp_li["tranche_exec_pct"] = it["tranche_exec_pct"]
+            dp_li["exec_shares"] = it["exec_shares"]
+            dp_li["min_lot_risk_pct"] = it["min_lot_risk_pct"]
+            dp_li["invalidation_rule"] = it["invalidation_rule"]
+            dp_li["core_resistance_notes"] = it["core_resistance_notes"]
+            it["decision_plan"] = dp_li
         it["live_status"] = "VERIFIED"
         it["live_status_reason"] = ""
         rg = dict(it.get("reasoning") or {})
@@ -6468,8 +6806,8 @@ def refresh_snapshot_live_integrity(
                     r_ip["note"] = f"因{_clean_text(str(reason_s))}未续选新开仓（结构未破，实时 {cur_tier}级 {cur_score}分）；已买者守原止损 {cur_sym_ip}{prior_stop:.2f}"
                 elif fade_or_tail:
                     r_ip["status"] = "HOLD_WATCH"
-                    r_ip["status_cn"] = "冲高回落/尾盘警戒"
-                    reason_s = (veto_ev.get("supply_fade_reasons") or ev.get("gate_reasons") or ["冲高回落或尾盘急拉警戒"])[0]
+                    r_ip["status_cn"] = "冲高回落/尾盘警戒" if is_tail_session_window(mkt, now_cn) else "盘中冲高回落/VWAP警戒"
+                    reason_s = (veto_ev.get("supply_fade_reasons") or ev.get("gate_reasons") or [r_ip["status_cn"]])[0]
                     r_ip["note"] = f"{_clean_text(str(reason_s))}，未续选新开仓；已买者守原止损 {cur_sym_ip}{prior_stop:.2f}"
                 elif cur_tier in ("A", "B"):
                     r_ip["status"] = "HOLD_HEALTHY"

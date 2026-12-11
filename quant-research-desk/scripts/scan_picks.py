@@ -203,10 +203,12 @@ def compute_pick_rank_score(item: dict[str, Any]) -> float:
     elif rrg_q == "LAGGING":
         score -= 2.5
 
-    # CN-specific empirically validated alpha adjustments (IS & OOS positive-IC factors)
+    # CN-specific empirically validated alpha adjustments (exempt Track A right-side leaders from low-heat bias!)
+    dt_ctx = item.get("dual_track") if isinstance(item.get("dual_track"), dict) else {}
+    is_track_a_leader = str(item.get("signal_track") or dt_ctx.get("assigned_track") or "").upper() == "RIGHT_SIDE_LEADER"
     if str(item.get("market") or "").upper() == "CN" and item.get("asset_class") == "equity":
         vh = ind.get("vol_heat_20_120")
-        if vh is not None:
+        if vh is not None and not is_track_a_leader:
             vh_f = float(vh)
             if vh_f <= 0.95:
                 score += 3.5
@@ -216,6 +218,12 @@ def compute_pick_rank_score(item: dict[str, Any]) -> float:
                 score -= 6.5
             elif vh_f >= 1.65:
                 score -= 3.5
+        elif vh is not None and is_track_a_leader:
+            vh_f = float(vh)
+            if 0.90 <= vh_f <= 2.30:
+                score += 2.5
+            elif vh_f >= 2.80:
+                score -= 3.0
         cfo_v = f_metrics.get("cfo_to_ni_pct")
         if cfo_v is not None:
             if float(cfo_v) >= 1.0:
@@ -298,6 +306,16 @@ def compute_pick_rank_score(item: dict[str, Any]) -> float:
             score -= 4.0
         elif qs.get("tsmom_bull"):
             score += 1.5
+
+    # Phase 2 Liquidity & Visibility Boost (blocks obscure cold small-caps from top ranks)
+    vis_boost = item.get("visibility_boost")
+    if vis_boost is None and isinstance(item.get("visibility"), dict):
+        vis_boost = item["visibility"].get("visibility_boost")
+    if vis_boost is not None:
+        try:
+            score += max(-10.0, min(6.0, float(vis_boost)))
+        except (TypeError, ValueError):
+            pass
 
     return round(score, 2)
 

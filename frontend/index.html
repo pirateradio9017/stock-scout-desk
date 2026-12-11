@@ -4260,23 +4260,32 @@
           : "";
 
         const sz = payload.sizing || {};
-        const szShares = Number(sz.suggested_shares ?? sz.shares ?? 0);
-        const szPosPct = Number(sz.portfolio_position_pct ?? 0);
+        const szShares = Number(sz.exec_shares ?? sz.suggested_shares ?? sz.shares ?? 0);
+        const szPosPct = Number(sz.campaign_max_pct ?? sz.portfolio_position_pct ?? 0);
+        const szTranchePct = Number(sz.tranche_exec_pct ?? sz.account_notional_pct ?? 0);
+        const szMinLotRisk = Number(sz.min_lot_risk_pct ?? d.min_lot_risk_pct ?? 0);
         const szZeroTip = sz.zero_share_short || sz.summary || "受最小交易单位或止损预算限制";
+        const szZeroLabel = szMinLotRisk > 0 ? ` · 可执行 0股(一手风险${szMinLotRisk.toFixed(2)}%)` : ` · 可执行 0股`;
         const sizeChip = sz.position_label
-          ? `<span class="q-chip ${szPosPct >= 10 && szShares > 0 ? "ok" : (szPosPct > 0 ? "mid" : "")}" title="${esc(sz.summary || "")}">${esc(sz.position_label)}${szPosPct > 0 ? (szShares > 0 ? ` · 上限${szShares.toLocaleString()}股` : ` · 可执行 0股`) : ""}</span>`
-          : (szShares > 0 ? `<span class="q-chip ok">参考 ${szShares.toLocaleString()}股 (${sz.notional_pct}%)</span>` : (szPosPct > 0 ? `<span class="q-chip mid" title="${esc(szZeroTip)}">可执行 0股</span>` : ""));
+          ? `<span class="q-chip ${szPosPct >= 10 && szShares > 0 ? "ok" : (szPosPct > 0 ? "mid" : "")}" title="${esc(sz.summary || "")}">${esc(sz.position_label)}${szPosPct > 0 ? (szShares > 0 ? ` · 首笔${szTranchePct.toFixed(1)}% (${szShares.toLocaleString()}股)` : szZeroLabel) : ""}</span>`
+          : (szShares > 0 ? `<span class="q-chip ok">首笔 ${szShares.toLocaleString()}股 (${szTranchePct.toFixed(1)}%)</span>` : (szPosPct > 0 ? `<span class="q-chip mid" title="${esc(szZeroTip)}">${szMinLotRisk > 0 ? `一手超预算(${szMinLotRisk.toFixed(2)}%)` : "可执行 0股"}</span>` : ""));
+        const trackChip = d.signal_track_label ? `<span class="q-chip ${d.signal_track === "RIGHT_SIDE_LEADER" ? "ok" : "mid"}">${esc(d.signal_track_label)}</span>` : "";
+        const invRule = r.invalidation_rule || d.invalidation_rule || (redLine ? redLine.text : "");
+        const coreResNotes = Array.isArray(r.core_resistance_notes) && r.core_resistance_notes.length
+          ? r.core_resistance_notes
+          : (Array.isArray(d.core_resistance_notes) ? d.core_resistance_notes : []);
 
         $("opStrip").innerHTML = `
           <div class="op-head">
-            <div class="op-chips">${g1}${g2}${g3}${intraChip}${stageChip}${hitChip}${convChip}${sizeChip}${rsChip}${earnChip}${ignChip}</div>
+            <div class="op-chips">${g1}${g2}${g3}${intraChip}${trackChip}${stageChip}${hitChip}${convChip}${sizeChip}${rsChip}${earnChip}${ignChip}</div>
             ${chipLine ? `<span class="mono muted" style="font-size:11px;">${esc(humanizeText(chipLine.text))}</span>` : ""}
           </div>
           ${valLineHtml}
           ${pillarBlock}
           ${d.catalyst_note ? `<div class="op-line"><strong>买方逻辑：</strong>${esc(humanizeText(d.catalyst_note))}</div>` : (coreDriver ? `<div class="op-line"><strong>核心驱动：</strong>${esc(humanizeText(coreDriver.text))}</div>` : "")}
           ${r.key_conflict ? `<div class="op-line conflict"><strong>核心矛盾：</strong>${esc(humanizeText(r.key_conflict))}</div>` : ""}
-          ${redLine ? `<div class="op-line risk"><strong>失效底线：</strong>${esc(humanizeText(redLine.text))}</div>` : ""}
+          ${coreResNotes.length ? `<div class="op-line conflict"><strong>核心阻力 / 风险提示：</strong>${esc(humanizeText(coreResNotes.slice(0, 2).join("；")))}</div>` : ""}
+          ${invRule ? `<div class="op-line risk"><strong>失效底线：</strong>${esc(humanizeText(invRule))}</div>` : ""}
         `;
 
         const alignList = r.alignment || [];
@@ -4309,16 +4318,19 @@
       function renderExecutionAndLadder(d, cur) {
         const tp = d.trade_plan;
 
+        const netRrMkt = Number.isFinite(Number(d.net_rr_market ?? tp.net_rr_market)) ? Number(d.net_rr_market ?? tp.net_rr_market).toFixed(2) : tp.rr_now;
+        const netRrPb = Number.isFinite(Number(d.net_rr_pullback ?? tp.net_rr_pullback)) ? Number(d.net_rr_pullback ?? tp.net_rr_pullback).toFixed(2) : tp.rr_ideal;
+        const stopAnchorLbl = tp.stop_loss_anchor_label || tp.support_1_label || "日线结构止损";
         $("actionTiles").innerHTML = `
           <div class="kpi-box">
-            <span class="kpi-lbl">理想回踩买区</span>
+            <span class="kpi-lbl">静态结构买区${tp.buy_zone_anchor_label ? ` (${esc(tp.buy_zone_anchor_label)})` : ""}</span>
             <span class="kpi-val sage">${fmtPx(tp.ideal_buy_low, cur)} ~ ${fmtPx(tp.ideal_buy_high, cur)}</span>
-            <span class="kpi-note">右侧突破 ${fmtPx(tp.breakout_trigger, cur)} · 追高红线 ${fmtPx(tp.chase_limit, cur)}</span>
+            <span class="kpi-note">右侧突破 ${fmtPx(tp.breakout_trigger, cur)} · 追高红线 ${fmtPx(tp.chase_redline ?? tp.chase_limit, cur)}</span>
           </div>
           <div class="kpi-box">
-            <span class="kpi-lbl">硬止损 / 止盈目标</span>
-            <span class="kpi-val"><span style="color:var(--terra);">${fmtPx(tp.stop_loss, cur)}</span> <span class="muted" style="font-size:12px;">(-${tp.stop_pct_from_now}%)</span> · T1 ${fmtPx(tp.target_1, cur)} / T2 ${fmtPx(tp.target_2, cur)}</span>
-            <span class="kpi-note">盈亏比 现价 ${tp.rr_now}:1 / 回踩 ${tp.rr_ideal}:1 · ATR ${tp.atr_pct}%</span>
+            <span class="kpi-lbl">静态硬止损 / 止盈目标</span>
+            <span class="kpi-val"><span style="color:var(--terra);">${fmtPx(tp.stop_loss, cur)}</span> <span class="muted" style="font-size:12px;">(${esc(stopAnchorLbl)} · -${tp.stop_pct_from_now}%)</span> · T1 ${fmtPx(tp.target_1, cur)} / T2 ${fmtPx(tp.target_2, cur)}</span>
+            <span class="kpi-note">扣费净赔率 现价 ${netRrMkt}:1 / 买区中枢 ${netRrPb}:1 · ATR ${tp.atr_pct}%</span>
           </div>
         `;
 
@@ -4332,7 +4344,7 @@
         const zW = Math.max(2, pct(tp.ideal_buy_high) - zL);
 
         $("ladderLabels").innerHTML = `
-          <span style="color:var(--terra);">止损 ${fmtPx(tp.stop_loss, cur)} (${esc(tp.support_1_label)})</span>
+          <span style="color:var(--terra);">止损 ${fmtPx(tp.stop_loss, cur)} (${esc(stopAnchorLbl)})</span>
           <span style="color:var(--sage);">买区 ${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</span>
           <span>T1 ${fmtPx(tp.target_1, cur)} · T2 ${fmtPx(tp.target_2, cur)}</span>
         `;
@@ -7896,7 +7908,7 @@
           const chg = x.indicators && x.indicators.ret_1d_pct !== null && x.indicators.ret_1d_pct !== undefined
             ? `<span class="${x.indicators.ret_1d_pct >= 0 ? "up-txt" : "down-txt"} mono" style="font-size:11.5px;">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
             : "";
-          const actCn = x.action_short || ACTION_CN[x.action] || x.action;
+          const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
           const activeUsSess = (snap.market === "US" && isLatestView && STATE.usSession) ? STATE.usSession : (snap.us_session || null);
           const isUsNonRegular = x.market === "US" && Boolean(activeUsSess && activeUsSess.session && activeUsSess.session !== "REGULAR");
           const eqPick = x.extended_quote;
@@ -7966,7 +7978,13 @@
             : "";
 
           const dd = Number.isFinite(x.drawdown_52w_pct) ? `-${Math.abs(x.drawdown_52w_pct).toFixed(1)}%` : "--";
-          const netRr = Number.isFinite(x.net_reward_risk) ? x.net_reward_risk : tp.rr_now;
+          const netRr = Number.isFinite(Number(x.net_rr_market ?? x.net_reward_risk)) ? Number(x.net_rr_market ?? x.net_reward_risk) : tp.rr_now;
+          const netRrPbCard = Number.isFinite(Number(x.net_rr_pullback ?? tp.net_rr_pullback)) ? Number(x.net_rr_pullback ?? tp.net_rr_pullback).toFixed(2) : tp.rr_ideal;
+          const cardStopAnchor = tp.stop_loss_anchor_label || tp.support_1_label || "日线结构";
+          const cardInvRule = x.invalidation_rule || r.invalidation_rule || r.risk_guard || x.action_plan || "";
+          const cardResNotes = Array.isArray(x.core_resistance_notes) && x.core_resistance_notes.length
+            ? x.core_resistance_notes
+            : (Array.isArray(r.core_resistance_notes) ? r.core_resistance_notes : []);
           const rrColor = bkt === "avoid" ? "var(--terra)" : (netRr >= 1.35 ? "var(--sage)" : "var(--ink)");
 
           const catalystTxt = humanizeText(x.catalyst_note || r.short_why || r.why_now || "");
@@ -7977,17 +7995,20 @@
             ? `<span class="q-chip ${x.stage.tone === "good" ? "ok" : x.stage.tone === "bad" ? "warn" : ""}">${esc(x.stage.short_cn)}</span>`
             : "";
           const sz = x.sizing || {};
-          const szShares = Number(sz.shares ?? sz.suggested_shares ?? 0);
+          const szShares = Number(sz.exec_shares ?? sz.shares ?? sz.suggested_shares ?? 0);
+          const szTranche = Number(sz.tranche_exec_pct ?? sz.account_notional_pct ?? 0);
+          const szCampaign = Number(sz.campaign_max_pct ?? x.campaign_max_pct ?? posPct ?? 0);
           const isChaseLocked = x.live_status === "OUT_OF_BUY_ZONE";
           const origStopLock = Number.isFinite(Number(x.snapshot_prev_stop)) && Number(x.snapshot_prev_stop) > 0
             ? Number(x.snapshot_prev_stop)
             : Number(tp.stop_loss || 0);
+          const szMinLotRisk = Number(sz.min_lot_risk_pct ?? x.min_lot_risk_pct ?? 0);
           const shareHint = isChaseLocked
             ? `已脱离买区 · 勿新追${origStopLock > 0 ? ` · 已买守原止损 ${fmtPx(origStopLock, cur)}` : ""}`
-            : (posPct > 0
+            : (szCampaign > 0
                 ? (szShares > 0
-                    ? `账户可执行 ${szShares.toLocaleString()}股 (${Number(sz.account_notional_pct ?? 0).toFixed(1)}%)`
-                    : `可执行 0股${sz.zero_share_short ? " · " + sz.zero_share_short : ""}`)
+                    ? `总计划上限 ${szCampaign.toFixed(0)}% · 首笔可执行 ${szShares.toLocaleString()}股 (${szTranche.toFixed(1)}%)`
+                    : `总计划上限 ${szCampaign.toFixed(0)}% · 首笔可执行 0股${szMinLotRisk > 0 ? ` (一手风险${szMinLotRisk.toFixed(2)}%)` : ""}${sz.zero_share_short ? " · " + sz.zero_share_short : ""}`)
                 : `主目标 T2 ${fmtPx(tp.target_2, cur)}`);
 
           return `
@@ -8029,7 +8050,7 @@
               ${!isRiskContrast && tier !== "D" ? `
                 <div>
                   <div class="ladder-labels setup-ladder-labels" style="margin-bottom:5px;">
-                    <span class="ll-item ll-stop"><span class="ll-top"><small>止损</small><em>(-${tp.stop_pct_from_now}%)</em></span><b>${fmtPx(tp.stop_loss, cur)}</b></span>
+                    <span class="ll-item ll-stop" title="静态日线止损基准：${esc(cardStopAnchor)}"><span class="ll-top"><small>止损(${esc(cardStopAnchor)})</small><em>(-${tp.stop_pct_from_now}%)</em></span><b>${fmtPx(tp.stop_loss, cur)}</b></span>
                     <span class="ll-item ll-buy"><small>理想买区</small><b>${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</b></span>
                     <span class="ll-item ll-tgt"><small>目标</small><b>${fmtPx(tp.target_2, cur)}</b></span>
                   </div>
@@ -8043,7 +8064,8 @@
 
               <div class="action-plan-box ${bkt === "wait" ? "wait" : bkt === "avoid" ? "avoid" : ""}">
                 <div>${esc(catalystTxt)}</div>
-                <div class="plan-risk">风控底线：${esc(humanizeText(r.risk_guard || x.action_plan || ""))}</div>
+                ${cardResNotes.length ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">核心阻力/风险：${esc(humanizeText(cardResNotes[0]))}</div>` : ""}
+                <div class="plan-risk">风控底线：${esc(humanizeText(cardInvRule))}</div>
               </div>
 
               ${x.pillars ? `
@@ -8058,7 +8080,7 @@
                 </details>` : ""}
 
               <div class="setup-foot">
-                <span>${esc(shareHint)} · 回踩 R:R ${tp.rr_ideal}:1</span>
+                <span>${esc(shareHint)} · 买区净赔率 ${netRrPbCard}:1</span>
                 <button type="button" class="jump-link" data-jump="${esc(x.symbol)}">查看 K 线诊断 ›</button>
               </div>
             </article>`;
@@ -8096,7 +8118,7 @@
               const chg = x.indicators && x.indicators.ret_1d_pct !== null && x.indicators.ret_1d_pct !== undefined
                 ? ` <span class="${x.indicators.ret_1d_pct >= 0 ? "up-txt" : "down-txt"}">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
                 : "";
-              const actCn = x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               const tags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · ");
               return `<tr>
@@ -8118,7 +8140,7 @@
               const chg = x.indicators && x.indicators.ret_1d_pct !== null && x.indicators.ret_1d_pct !== undefined
                 ? ` <span class="${x.indicators.ret_1d_pct >= 0 ? "up-txt" : "down-txt"}">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
                 : "";
-              const actCn = x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               const tags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · ");
               return `
@@ -8147,7 +8169,7 @@
           ? wlList.map((x) => {
               const tp = x.trade_plan;
               const bkt = x.conviction_tier === "D" ? "avoid" : actionBucket(x.action);
-              const actCn = x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               return `<tr>
                 <td class="tbl-sym-cell"><button type="button" class="sym-jump" style="font-size:13.5px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button><span class="tbl-sub">${esc(x.name)}</span></td>
@@ -8165,7 +8187,7 @@
           ? wlList.map((x) => {
               const tp = x.trade_plan;
               const bkt = x.conviction_tier === "D" ? "avoid" : actionBucket(x.action);
-              const actCn = x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               const rrgStr = x.category_label || x.rrg_short || RRG_CN[x.rrg_quadrant] || x.rrg_quadrant;
               const riskTxt = humanizeText((x.reasoning && x.reasoning.risk_guard) || "-");
@@ -8205,7 +8227,7 @@
           ? ignList.map((x) => {
               const tp = x.trade_plan;
               const bkt = actionBucket(x.action);
-              const actCn = x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               return `<tr>
                 <td class="tbl-sym-cell"><button type="button" class="sym-jump" style="font-size:13.5px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button><span class="tbl-sub">${esc(x.name)}</span></td>
                 <td><span class="pill ${bkt === "buy" ? "tone-sage" : bkt === "wait" ? "tone-ochre" : "tone-slate"}">${esc(actCn)} · ${x.fusion_score}</span></td>
@@ -8221,7 +8243,7 @@
           ? ignList.map((x) => {
               const tp = x.trade_plan;
               const bkt = actionBucket(x.action);
-              const actCn = x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               return `<div class="mob-row-card">
                 <div class="mob-row-top">
                   <div class="mob-row-id"><button type="button" class="sym-jump" style="font-size:14px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button><span class="mob-row-name">${esc(x.name)}</span></div>

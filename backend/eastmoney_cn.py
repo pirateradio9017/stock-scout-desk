@@ -779,3 +779,102 @@ def fetch_cn_em_capital_flow(
             with _EM_LOCK:
                 _EM_CACHE[f"flow:{sym}"] = (time.monotonic(), dict(rec))
     return out
+
+
+def fetch_cn_em_liquidity_snapshot(
+    *,
+    top_n: int = 600,
+    min_cap_yi: float = 150.0,
+    min_turnover_yi: float = 4.0,
+    force: bool = False,
+    allow_network: bool = True,
+) -> list[dict[str, Any]]:
+    """Lightweight paginated Eastmoney A-share liquidity snapshot sorted by daily turnover (f6).
+
+    Designed for 1.6 GiB VPS RAM ceilings: fetches top-turnover A-shares in <= 6 compact JSON pages
+    (~200 KB total) with zero per-stock concurrent polling, filtering out ST / junk / small-cap names.
+    """
+    if not allow_network:
+        return []
+    cache_key = f"liq_snap:{top_n}:{int(min_cap_yi)}:{min_turnover_yi:.1f}"
+    now_mono = time.monotonic()
+    with _EM_LOCK:
+        hit = _EM_CACHE.get(cache_key)
+        if hit and not force and (now_mono - hit[0]) < 1800.0:
+            return [dict(x) for x in hit[1]]
+
+    page_size = 100
+    max_pages = max(1, min(8, (int(top_n) + page_size - 1) // page_size))
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    # Shanghai & Shenzhen A-share equities (excluding B-shares & bonds)
+    fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+    for pn in range(1, max_pages + 1):
+        payload = _em_get_json(
+            EM_CLIST_URL,
+            {
+                "pn": pn,
+                "pz": page_size,
+                "po": 1,
+                "np": 1,
+                "fltt": 2,
+                "invt": 2,
+                "fid": "f6",
+                "fs": fs,
+                "fields": "f12,f13,f14,f2,f3,f5,f6,f8,f9,f20,f21,f23",
+            },
+            force=force,
+        )
+        diff = ((payload or {}).get("data") or {}).get("diff") or []
+        if not diff:
+            break
+        reached_floor = False
+        for row in diff:
+            name = str(row.get("f14") or "").strip()
+            if not name or is_st_or_junk_name(name):
+                continue
+            sym = normalize_em_symbol(str(row.get("f12") or ""), row.get("f13"))
+            if not sym or sym in seen:
+                continue
+            price = _safe_float(row.get("f2"))
+            turnover_cny = _safe_float(row.get("f6"))
+            total_cap_cny = _safe_float(row.get("f20"))
+            float_cap_cny = _safe_float(row.get("f21"))
+            if price is None or price <= 0 or turnover_cny is None or turnover_cny <= 0:
+                continue
+            turnover_yi = turnover_cny / 1e8
+            total_cap_yi = (total_cap_cny / 1e8) if (total_cap_cny and total_cap_cny > 0) else None
+            float_cap_yi = (float_cap_cny / 1e8) if (float_cap_cny and float_cap_cny > 0) else None
+            if turnover_yi < float(min_turnover_yi):
+                reached_floor = True
+                continue
+            if total_cap_yi is not None and total_cap_yi < float(min_cap_yi):
+                continue
+            seen.add(sym)
+            out.append(
+                {
+                    "symbol": sym,
+                    "name": name,
+                    "price": round(price, 3),
+                    "chg_pct": _safe_float(row.get("f3")),
+                    "volume": _safe_float(row.get("f5")),
+                    "turnover_cny": round(turnover_cny, 2),
+                    "turnover_yi": round(turnover_yi, 3),
+                    "turnover_rate_pct": _safe_float(row.get("f8")),
+                    "pe_dyn": _safe_float(row.get("f9")),
+                    "pb": _safe_float(row.get("f23")),
+                    "total_cap_yi": round(total_cap_yi, 2) if total_cap_yi is not None else None,
+                    "float_cap_yi": round(float_cap_yi, 2) if float_cap_yi is not None else None,
+                    "source": "EASTMONEY_SNAPSHOT",
+                }
+            )
+            if len(out) >= int(top_n):
+                break
+        if len(out) >= int(top_n) or reached_floor:
+            break
+
+    if out:
+        with _EM_LOCK:
+            _EM_CACHE[cache_key] = (time.monotonic(), [dict(x) for x in out])
+    return out
+

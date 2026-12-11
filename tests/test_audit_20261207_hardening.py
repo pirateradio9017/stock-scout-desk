@@ -231,11 +231,12 @@ def test_compute_sizing_reference_enforces_star_200_share_lot() -> None:
     assert sz_main["shares"] == 100
     assert sz_star["shares"] == 0
 
-    # With larger equity allowing 237 shares, STAR increments by 1 share (237), NOT rounded down to 200!
+    # With larger equity allowing 237.5 shares, STAR follows real SSE rule (>=200, +1 share increment -> 237 shares!)
     sz_star_ok = eng._compute_sizing_reference(
         "CN", 100.0, 95.0, position_pct=10.0, equity=237_500.0, symbol="688981.SH", asset_class="equity"
     )
     assert sz_star_ok["shares"] == 237
+    assert sz_star_ok["qty_step"] == 1
 
 
 # ---------------------------------------------------------------------------
