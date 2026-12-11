@@ -3470,6 +3470,7 @@
           .replace(/\bSELECTIVE\b/g, "震荡精选")
           .replace(/\bDEFENSIVE\b/g, "逆风防守")
           .replace(/\bSTOP_BREACH_PENDING\b/g, "刺破止损·待确认")
+          .replace(/\bOPENING_BUFFER\b/g, "开盘防抖观察")
           .replace(/\bBUY_NOW\b/g, "可分批买")
           .replace(/\bBUY_BREAKOUT\b/g, "等突破买")
           .replace(/\bWAIT_PULLBACK\b/g, "好票等回踩")
@@ -8125,18 +8126,21 @@
           const szShares = Number(sz.exec_shares ?? sz.shares ?? sz.suggested_shares ?? 0);
           const szTranche = Number(sz.tranche_exec_pct ?? sz.account_notional_pct ?? 0);
           const szCampaign = Number(sz.campaign_max_pct ?? x.campaign_max_pct ?? posPct ?? 0);
-          const isChaseLocked = x.live_status === "OUT_OF_BUY_ZONE";
+          const isOpeningBuffer = x.live_status === "OPENING_BUFFER";
+          const isChaseLocked = x.live_status === "OUT_OF_BUY_ZONE" || isOpeningBuffer;
           const origStopLock = Number.isFinite(Number(x.snapshot_prev_stop)) && Number(x.snapshot_prev_stop) > 0
             ? Number(x.snapshot_prev_stop)
             : Number(tp.stop_loss || 0);
           const szMinLotRisk = Number(sz.min_lot_risk_pct ?? x.min_lot_risk_pct ?? 0);
-          const shareHint = isChaseLocked
-            ? `已脱离买区 · 勿新追${origStopLock > 0 ? ` · 已买守原止损 ${fmtPx(origStopLock, cur)}` : ""}`
-            : (szCampaign > 0
+          const shareHint = isOpeningBuffer
+            ? `开盘防抖观察 · 暂锁0%待确认${origStopLock > 0 ? ` · 已买守原止损 ${fmtPx(origStopLock, cur)}` : ""}`
+            : (isChaseLocked
+                ? `已脱离买区 · 勿新追${origStopLock > 0 ? ` · 已买守原止损 ${fmtPx(origStopLock, cur)}` : ""}`
+                : (szCampaign > 0
                 ? (szShares > 0
                     ? `总计划上限 ${szCampaign.toFixed(0)}% · 首笔可执行 ${szShares.toLocaleString()}股 (${szTranche.toFixed(1)}%)`
                     : `总计划上限 ${szCampaign.toFixed(0)}% · 首笔可执行 0股${szMinLotRisk > 0 ? ` (一手风险${szMinLotRisk.toFixed(2)}%)` : ""}${sz.zero_share_short ? " · " + sz.zero_share_short : ""}`)
-                : `主目标 T2 ${fmtPx(tp.target_2, cur)}`);
+                    : `主目标 T2 ${fmtPx(tp.target_2, cur)}`));
 
           return `
             <article class="setup-card ${isChaseLocked ? "is-chase-locked" : (tier === "A" ? "tier-a" : tier === "D" || isRiskContrast ? "tier-d" : "")}">

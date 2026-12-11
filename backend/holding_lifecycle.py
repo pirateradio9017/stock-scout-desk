@@ -1,23 +1,27 @@
-"""Stateful Position Lifecycle & Anti-Whipsaw Exit State Machine (SSOT for CN & US Holding Tracking).
+"""Stateful Position Lifecycle & Anti-Whipsaw Exit State Machine (SSOT for US T+0 & CN T+1).
 
-Eliminates intraday stop-loss flip-flopping ("刚开盘喊止损走人，过一会又改口继续拿") caused by:
-1. Four divergent `if/else` status trees across snapshot build, live integrity refresh, backfill, and same-screen sync.
-2. Evaluating EOD-only candle vetoes (`ice_veto` / `veto_broken_bounce` on unprojected early-morning volume,
-   `cur_tier == 'D'`, `net_rr < 1.0`, `sharp_drop`) as hard intraday stop-out triggers on unbroken stops.
-3. Stateless tick-by-tick threshold checks with zero opening-noise buffer, zero hysteresis deadband, and zero exit latch.
-
-Core Deterministic Guarantees:
-- Strict Entry-vs-Exit Decoupling: When `current_price > stop_loss`, new-entry filters (`tier == 'D'`, `net_rr < 1.0`,
-  intraday unclosed `ice_veto` / `sharp_drop` / `imminent_2d`) NEVER emit `EXIT_STOP_OR_VETO`; only actual confirmed
-  stop-loss breaches or hard compliance/black-swan vetoes (`blacklist_veto`, `ext_gap_below_stop`, `cn_event_severe`) exit.
-- Two-Tier Stop + Opening Whip-Saw Filter (US 09:30–09:50 ET / CN 09:30–09:45 CST):
-    * Catastrophic Hard Stop (`stop_loss * (1 - max(1.0%, 0.45 * ATR%))`, 0.6% for ETFs): 0-delay immediate exit + latch.
-    * Marginal Stop Probe (`catastrophic_stop < price <= stop_loss`): inside the opening window (or `<0.15%` single-tick
-      intraday micro-pierce), first sample emits amber `STOP_BREACH_PENDING` (`刺破止损·待确认`); second consecutive
-      pulse (>=20s apart) confirms `EXIT_STOP_OR_VETO` and latches for the session.
-- Intraday One-Way Exit Latch: Once `CONFIRMED_EXIT` triggers on `trade_date`, the exit state is locked for the rest of
-  that trading day (never gaslighting back to "hold" on a later bounce; explicitly notes bounce vs locked exit price).
-- Schmitt-Trigger Score Hysteresis: 8-point deadband (`<56` downgrade vs `>=64` upgrade) between `HOLD_HEALTHY` and `HOLD_WATCH`.
+Eliminates intraday stop-loss & main-board flip-flopping across both US (T+0) and A-Shares (T+1):
+1. Entry-vs-Exit Hard Decoupling:
+   When `current_price > stop_loss`, new-entry filters (`tier == 'D'`, B-tier `net_rr < 1.0`, unclosed intraday
+   `ice_veto` / `sharp_drop` / `imminent_2d`) NEVER trigger red stop-out alerts on held positions.
+2. Two-Tier Stop + Opening Whip-Saw Filter (US 09:30–09:50 ET / CN 09:30–09:45 CST):
+   - Catastrophic Hard Stop (`stop_loss * (1 - max(1.0%, 0.45 * ATR%))`, 0.6% for ETFs): 0-delay immediate exit + latch.
+   - Marginal Stop Probe (`catastrophic_stop < price <= stop_loss`): first sample inside opening window (or `<0.15%`
+     mid-day micro-pierce) emits amber `STOP_BREACH_PENDING` (`刺破止损·待确认`); 2nd consecutive pulse (>=20s apart)
+     confirms exit and latches for the day.
+3. A-Share T+1 Physical Settlement & Limit-Down Lock Awareness:
+   - Same-day CN picks (`INTRADAY_PRIOR`, e.g. 10:15 morning picks, or `lot_buy_date == trade_date`) cannot be sold
+     until T+1 under SSE/SZSE rules: breaking stop emits `T+1锁仓破位·禁补仓` (forbidding averaging-down / fake T+0
+     and queuing next-morning call-auction exit) instead of impossible same-day sell orders.
+   - Detects A-share 10%/20% limit-down board lock (`跌停封死·挂单排撤` for T+1 unlocked holdings vs
+     `T+1锁仓跌停·禁补仓` for same-day T+1 locked lots).
+4. Main-Board Intraday Circuit-Breaker Latch & Bounded Intraday Volume Projection:
+   - Projects unclosed intraday cumulative volume via market elapsed-time volume curves (capped at `1.15x MA20`) so
+     early-morning low cumulative volume NEVER triggers fake `veto_broken_bounce` (`vol_ratio20 < 0.85`), without
+     artificially inflating normal volume into fake `veto_stagnation` (`>= 1.65x`).
+   - Latches confirmed main-board `top_picks` invalidations per official batch (`generated_at`) so an evicted card
+     NEVER flickers back onto the buy board 90s later to trap T+1 buyers.
+5. Intraday One-Way Exit Latch & 8-Point Schmitt-Trigger Hysteresis (`<56` downgrade vs `>=64` upgrade).
 """
 
 from __future__ import annotations
@@ -58,6 +62,17 @@ class HoldingLifecycleDecision:
     latched_exit: bool
     probe_count: int
     in_opening_grace: bool
+    t1_locked: bool = False
+    limit_down_locked: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class MainBoardBreakerDecision:
+    action: str  # "INVALIDATE" | "OPENING_BUFFER_HOLD"
+    latched: bool
+    probe_count: int
+    in_opening_grace: bool
+    reason_override: str = ""
 
 
 def _sf(val: Any, default: float = 0.0) -> float:
@@ -83,6 +98,11 @@ def _bucket_id(market: str, state_dir: Path | None = None) -> str:
 def _entry_key(trade_date: str, scope: str, symbol: str, stop_loss: float) -> str:
     stop_tok = f"{round(max(0.0, stop_loss), 3):.3f}"
     return f"{trade_date[:10]}|{scope.upper()}|{symbol.upper()}|{stop_tok}"
+
+
+def _board_breaker_key(trade_date: str, batch_id: str, symbol: str) -> str:
+    clean_batch = str(batch_id or trade_date)[:28].replace("|", "_")
+    return f"{trade_date[:10]}|MAIN_BOARD|{clean_batch}|{symbol.upper()}"
 
 
 def reset_holding_lifecycle_memory() -> None:
@@ -122,7 +142,6 @@ def _persist_bucket(market: str, trade_date: str, state_dir: Path | None = None)
     fp = _state_file_path(mkt, state_dir)
     with _LIFECYCLE_LOCK:
         raw_bucket = dict(_LIFECYCLE_MEM.get(bid) or {})
-        # Prune entries older than recent 5 dates so state file stays < 16 KB
         all_dates = sorted({k.split("|", 1)[0] for k in raw_bucket.keys() if "|" in k})
         keep_dates = set(all_dates[-5:])
         if trade_date:
@@ -165,6 +184,126 @@ def is_in_opening_grace_window(market: str, now_utc: datetime | None) -> bool:
     return (9 * 60 + 30) <= mins_cn < (9 * 60 + 30 + CN_OPENING_GRACE_MINUTES)
 
 
+def estimate_intraday_expected_volume_share(market: str, now_utc: datetime | None) -> float:
+    """Empirical U-shaped cumulative intraday volume share (0.08..1.0) for CN (240m) and US (390m) regular sessions."""
+    if now_utc is None:
+        return 1.0
+    dt_utc = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+    mkt = str(market or "CN").upper()
+    if mkt == "CN":
+        loc = dt_utc.astimezone(TZ_CN)
+        if loc.weekday() >= 5:
+            return 1.0
+        m = loc.hour * 60 + loc.minute + loc.second / 60.0
+        if m < 9 * 60 + 30:
+            return 1.0
+        if m <= 11 * 60 + 30:
+            el = m - (9 * 60 + 30)
+        elif m < 13 * 60:
+            el = 120.0
+        elif m <= 15 * 60:
+            el = 120.0 + (m - 13 * 60)
+        else:
+            return 1.0
+        # Piecewise empirical A-share cumulative turnover curve (240 trading minutes)
+        knots_t = (0.0, 15.0, 30.0, 60.0, 120.0, 180.0, 210.0, 240.0)
+        knots_s = (0.06, 0.14, 0.24, 0.38, 0.56, 0.74, 0.85, 1.00)
+        for i in range(len(knots_t) - 1):
+            if el <= knots_t[i + 1]:
+                w = (el - knots_t[i]) / max(1e-6, knots_t[i + 1] - knots_t[i])
+                return round(max(0.08, min(1.0, knots_s[i] + w * (knots_s[i + 1] - knots_s[i]))), 4)
+        return 1.0
+
+    loc_us = dt_utc.astimezone(TZ_ET)
+    if loc_us.weekday() >= 5:
+        return 1.0
+    m_us = loc_us.hour * 60 + loc_us.minute + loc_us.second / 60.0
+    if m_us < 9 * 60 + 30 or m_us >= 16 * 60:
+        return 1.0
+    el_us = m_us - (9 * 60 + 30)
+    # Piecewise empirical US regular-session U-shaped cumulative volume curve (390 trading minutes)
+    us_t = (0.0, 15.0, 30.0, 60.0, 120.0, 240.0, 330.0, 360.0, 390.0)
+    us_s = (0.06, 0.13, 0.20, 0.31, 0.46, 0.67, 0.81, 0.88, 1.00)
+    for i in range(len(us_t) - 1):
+        if el_us <= us_t[i + 1]:
+            w = (el_us - us_t[i]) / max(1e-6, us_t[i + 1] - us_t[i])
+            return round(max(0.08, min(1.0, us_s[i] + w * (us_s[i + 1] - us_s[i]))), 4)
+    return 1.0
+
+
+def normalize_intraday_bar_volume_for_eval(
+    df: Any,
+    *,
+    market: str,
+    now_utc: datetime | None,
+    is_intraday: bool,
+) -> Any:
+    """Project unclosed intraday last-bar volume up to at most `1.15x MA20` to eliminate fake low-volume `veto_broken_bounce`
+    without ever inflating normal volume into fake heavy-volume `veto_stagnation` (`>= 1.65x`)."""
+    if not is_intraday or now_utc is None or df is None or len(df) < 22 or "volume" not in df.columns:
+        return df
+    share = estimate_intraday_expected_volume_share(market, now_utc)
+    if share >= 0.96 or share <= 0.0:
+        return df
+    try:
+        vols = df["volume"].to_numpy(dtype=float, copy=False)
+        raw_last = float(vols[-1])
+        prior_slice = vols[-21:-1]
+        valid_prior = prior_slice[prior_slice > 0]
+        if raw_last <= 0 or len(valid_prior) < 10:
+            return df
+        v_ma20 = float(valid_prior.mean())
+        if v_ma20 <= 0 or raw_last >= v_ma20 * 1.15:
+            return df
+        eff_vol = max(raw_last, min(raw_last / share, v_ma20 * 1.15))
+        if eff_vol <= raw_last * 1.01:
+            return df
+        out = df.copy()
+        idx_last = out.index[-1]
+        scale_v = eff_vol / raw_last
+        out.loc[idx_last, "volume"] = round(eff_vol, 1)
+        if "amount" in out.columns:
+            raw_amt = _sf(out.loc[idx_last, "amount"], 0.0)
+            if raw_amt > 0:
+                out.loc[idx_last, "amount"] = round(raw_amt * scale_v, 2)
+        return out
+    except Exception:
+        return df
+
+
+def is_cn_spot_limit_down_locked(
+    symbol: str,
+    current_price: float,
+    *,
+    prev_close: float = 0.0,
+    high_price: float = 0.0,
+    asset_class: str = "equity",
+    bid1_volume: float | None = None,
+) -> bool:
+    """Detect whether an A-share equity/ETF is pinned at its rounded 10%/20% limit-down board."""
+    if current_price <= 0 or prev_close <= 0:
+        return False
+    sym_u = str(symbol or "").strip().upper()
+    is_etf = str(asset_class or "equity").lower() == "etf" or sym_u.startswith(("51", "15", "56", "58"))
+    if is_etf:
+        mult = 0.20 if sym_u.startswith(("588", "589", "159915", "159949")) else 0.10
+        tick_factor = 1000.0
+        tol = 0.0015
+    else:
+        mult = 0.20 if sym_u.startswith(("300", "301", "302", "688", "689")) else 0.10
+        tick_factor = 100.0
+        tol = 0.012
+    lim_dn = math.floor(prev_close * (1.0 - mult) * tick_factor + 0.5000001) / tick_factor
+    if current_price > lim_dn + tol:
+        return False
+    if bid1_volume is not None and bid1_volume > 0:
+        return False
+    # One-price limit-down board or pinned at limit-down
+    if high_price > 0 and high_price <= lim_dn + tol:
+        return True
+    return current_price <= lim_dn + tol
+
+
 def _format_local_hhmm(market: str, now_utc: datetime | None) -> str:
     dt_utc = (
         (now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc))
@@ -205,6 +344,8 @@ def evaluate_holding_lifecycle_state(
     current_price: float,
     stop_loss: float,
     new_stop_loss: float | None = None,
+    prev_close: float = 0.0,
+    high_price: float = 0.0,
     asset_class: str = "equity",
     atr_pct: float | None = None,
     conviction_tier: str | None = None,
@@ -225,13 +366,14 @@ def evaluate_holding_lifecycle_state(
     rr_or_plan_reason: str = "",
     reason_hint: str = "",
     prior_status: str | None = None,
+    lot_buy_date: str = "",
     trade_date: str = "",
     now_utc: datetime | None = None,
     is_intraday_live: bool = False,
     persist_state: bool = True,
     state_dir: Path | None = None,
 ) -> HoldingLifecycleDecision:
-    """Single Source of Truth (SSOT) state machine for prior-day & earlier-session holding tracking."""
+    """Single Source of Truth (SSOT) state machine for prior-day & earlier-session holding tracking (US T+0 & CN T+1)."""
     mkt = str(market or "US").strip().upper()
     sym = str(symbol or "").strip().upper()
     sc = str(scope or "INCUMBENT").strip().upper()
@@ -250,7 +392,31 @@ def evaluate_holding_lifecycle_state(
     )
     hhmm_lbl = _format_local_hhmm(mkt, now_utc)
     stop_lbl_noun = "早盘止损" if sc == "INTRADAY_PRIOR" else "原止损位"
-    exit_cn = "触发止损/风控退出" if sc == "INTRADAY_PRIOR" else "触发风控/止损离场"
+
+    # A-Share T+1 physical lock: same-day purchases (e.g. CN 10:15 morning picks tracked in INTRADAY_PRIOR,
+    # or any CN equity lot with lot_buy_date == trade_date) cannot be sold until T+1 call auction!
+    is_cn_equity_t1 = (
+        mkt == "CN"
+        and not sym.startswith(("511", "513", "518", "159934", "159937"))  # Bond/Gold/Cross-border T+0 ETFs excluded
+        and (sc == "INTRADAY_PRIOR" or (bool(lot_buy_date and trade_date) and lot_buy_date[:10] == trade_date[:10]))
+    )
+    is_lim_dn_locked = (
+        mkt == "CN"
+        and is_cn_spot_limit_down_locked(
+            sym,
+            px,
+            prev_close=_sf(prev_close, 0.0),
+            high_price=_sf(high_price, 0.0),
+            asset_class=asset_class,
+        )
+    )
+
+    if is_lim_dn_locked:
+        exit_cn = "T+1锁仓跌停·禁补仓" if is_cn_equity_t1 else "跌停封死·挂单排撤"
+    elif is_cn_equity_t1:
+        exit_cn = "T+1锁仓破位·禁补仓"
+    else:
+        exit_cn = "触发止损/风控退出" if sc == "INTRADAY_PRIOR" else "触发风控/止损离场"
 
     use_store = bool(persist_state and trade_date and sym)
     ekey = _entry_key(trade_date, sc, sym, sl) if use_store else ""
@@ -266,13 +432,33 @@ def evaluate_holding_lifecycle_state(
         trig_px = _sf(mem_entry.get("trigger_price"), px)
         lat_kind = str(mem_entry.get("latch_kind") or "STOP")
         lat_rsn = str(mem_entry.get("latch_reason") or "")
-        if lat_kind == "STOP" and sl > 0 and px > sl:
+        saved_cn = str(mem_entry.get("last_status_cn") or exit_cn)
+        eff_lat_cn = exit_cn if is_lim_dn_locked else saved_cn
+        if is_lim_dn_locked:
             note_lat = (
-                f"已于 {lat_hhmm} 确认跌破{stop_lbl_noun} {cur_sym}{sl:.2f}（触发价 {cur_sym}{trig_px:.2f}）锁定离场；"
-                f"现反抽至 {cur_sym}{px:.2f} 按纪律当日不反悔追回"
+                f"现价 {cur_sym}{px:.2f} 封死跌停且当日新仓受 T+1 锁定不可卖，严禁补仓接刀，列入次日集合竞价优先纠错"
+                if is_cn_equity_t1
+                else f"现价 {cur_sym}{px:.2f} 触及跌停板封死（流动性受限），已持老仓挂单排队/开板即走，严禁抄底补仓"
             )
+        elif lat_kind == "STOP" and sl > 0 and px > sl:
+            if is_cn_equity_t1:
+                note_lat = (
+                    f"已于 {lat_hhmm} 跌破{stop_lbl_noun} {cur_sym}{sl:.2f}（触发价 {cur_sym}{trig_px:.2f}）；"
+                    f"A股当日新仓 T+1 锁仓期内严禁加仓做假T+0，反抽至 {cur_sym}{px:.2f} 仍待次日开盘复核去留"
+                )
+            else:
+                note_lat = (
+                    f"已于 {lat_hhmm} 确认跌破{stop_lbl_noun} {cur_sym}{sl:.2f}（触发价 {cur_sym}{trig_px:.2f}）锁定离场；"
+                    f"现反抽至 {cur_sym}{px:.2f} 按纪律当日不反悔追回"
+                )
         elif lat_kind == "STOP" and sl > 0 and px > 0:
-            note_lat = f"现价 {cur_sym}{px:.2f} 跌破{stop_lbl_noun} {cur_sym}{sl:.2f}（已于 {lat_hhmm} 确认锁定），按纪律止损离场"
+            if is_cn_equity_t1:
+                note_lat = (
+                    f"现价 {cur_sym}{px:.2f} 跌破{stop_lbl_noun} {cur_sym}{sl:.2f}（{lat_hhmm} 已锁定）；"
+                    f"A股当日新仓受 T+1 锁定今日不可卖，严禁逆势补仓摊平，列入次日竞价/开盘优先纠错（仅原有老底仓可先减）"
+                )
+            else:
+                note_lat = f"现价 {cur_sym}{px:.2f} 跌破{stop_lbl_noun} {cur_sym}{sl:.2f}（已于 {lat_hhmm} 确认锁定），按纪律止损离场"
         else:
             note_lat = lat_rsn or "触发硬风控排雷，当日已锁定离场"
         if use_store and px > 0:
@@ -281,19 +467,24 @@ def evaluate_holding_lifecycle_state(
                 if ekey in b_lat:
                     b_lat[ekey] = {
                         **b_lat[ekey],
+                        "last_status_cn": eff_lat_cn,
                         "last_price": round(px, 4),
                         "last_note": note_lat,
+                        "t1_locked": is_cn_equity_t1,
+                        "limit_down_locked": is_lim_dn_locked,
                         "updated_epoch": round(eval_epoch, 3),
                     }
             _persist_bucket(mkt, trade_date, state_dir)
         return HoldingLifecycleDecision(
             status="EXIT_STOP_OR_VETO",
-            status_cn=exit_cn,
+            status_cn=eff_lat_cn,
             note=note_lat,
             catastrophic_stop=cat_stop,
             latched_exit=True,
             probe_count=int(mem_entry.get("probe_count") or 2),
             in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
+            limit_down_locked=is_lim_dn_locked,
         )
 
     def _save_state(
@@ -325,6 +516,8 @@ def evaluate_holding_lifecycle_state(
             "trigger_price": round(px, 4) if (latch and px > 0) else mem_entry.get("trigger_price"),
             "probe_count": int(probes),
             "last_probe_epoch": round(probe_epoch, 3) if probe_epoch > 0 else 0.0,
+            "t1_locked": is_cn_equity_t1,
+            "limit_down_locked": is_lim_dn_locked,
             "updated_epoch": round(eval_epoch, 3),
         }
         with _LIFECYCLE_LOCK:
@@ -332,14 +525,39 @@ def evaluate_holding_lifecycle_state(
             b_ref[ekey] = upd
         _persist_bucket(mkt, trade_date, state_dir)
 
-    # 2. Genuine Non-Price Hard Risk Vetoes (compliance blacklist / overnight stop gap / severe exchange filing)
+    # 2. A-Share Limit-Down Board Lock (immediate high-priority liquidity lock alert)
+    if is_lim_dn_locked:
+        ld_note = (
+            f"现价 {cur_sym}{px:.2f} 封死跌停且当日新仓受 T+1 锁定不可卖，严禁补仓接刀，列入次日集合竞价优先纠错"
+            if is_cn_equity_t1
+            else f"现价 {cur_sym}{px:.2f} 触及跌停板封死（流动性受限），已持老仓挂单排队/盯防撬板即走，严禁抄底补仓"
+        )
+        _save_state("EXIT_STOP_OR_VETO", exit_cn, ld_note, latch=True, latch_kind="LIMIT_DOWN", latch_reason=ld_note, probes=2)
+        return HoldingLifecycleDecision(
+            status="EXIT_STOP_OR_VETO",
+            status_cn=exit_cn,
+            note=ld_note,
+            catastrophic_stop=cat_stop,
+            latched_exit=True,
+            probe_count=2,
+            in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
+            limit_down_locked=True,
+        )
+
+    # 3. Genuine Non-Price Hard Risk Vetoes (compliance blacklist / overnight stop gap / severe exchange filing)
     hard_event_reason = ""
     if ext_gap_below_stop:
         hard_event_reason = "扩展盘/夜盘跳空跌破原止损位，按纪律离场"
     elif blacklist_veto:
         hard_event_reason = reason_hint or "触发合规黑名单/退市风控否决，按纪律离场"
     elif mkt == "CN" and cn_event_severe:
-        hard_event_reason = f"A股重度事件排雷({cn_event_reason or reason_hint or '公告高危风险'})，按纪律离场"
+        ev_core = cn_event_reason or reason_hint or "公告高危风险"
+        hard_event_reason = (
+            f"A股重度事件排雷({ev_core})；当日新仓受 T+1 锁定严禁补仓，次日竞价优先纠错离场"
+            if is_cn_equity_t1
+            else f"A股重度事件排雷({ev_core})，按纪律离场"
+        )
 
     if hard_event_reason:
         _save_state("EXIT_STOP_OR_VETO", exit_cn, hard_event_reason, latch=True, latch_kind="EVENT", latch_reason=hard_event_reason, probes=2)
@@ -351,9 +569,11 @@ def evaluate_holding_lifecycle_state(
             latched_exit=True,
             probe_count=2,
             in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
+            limit_down_locked=False,
         )
 
-    # 3. Two-Tier Stop-Loss Evaluation (Catastrophic Instant Exit vs Opening Whip-Saw Confirmation Buffer)
+    # 4. Two-Tier Stop-Loss Evaluation (Catastrophic Instant Exit vs Opening Whip-Saw Confirmation Buffer)
     if sl > 0 and px > 0 and px <= sl:
         breach_pct = (sl - px) / sl
         is_catastrophic = bool(cat_stop is not None and px <= cat_stop)
@@ -375,8 +595,13 @@ def evaluate_holding_lifecycle_state(
             )
         )
         if needs_second_confirm:
-            pending_cn = "刺破止损·待确认"
-            if in_open_grace and cat_stop is not None:
+            pending_cn = "T+1刺破止损·禁补仓" if is_cn_equity_t1 else "刺破止损·待确认"
+            if is_cn_equity_t1:
+                pending_note = (
+                    f"盘中现价 {cur_sym}{px:.2f} 微刺{stop_lbl_noun} {cur_sym}{sl:.2f}；"
+                    f"当日新仓受 T+1 锁定不可卖，严禁盘中补仓摊平，待下次采样确认"
+                )
+            elif in_open_grace and cat_stop is not None:
                 win_m = US_OPENING_GRACE_MINUTES if mkt == "US" else CN_OPENING_GRACE_MINUTES
                 pending_note = (
                     f"开盘{win_m}分防扫损窗内现价 {cur_sym}{px:.2f} 轻微刺破{stop_lbl_noun} {cur_sym}{sl:.2f}"
@@ -403,9 +628,17 @@ def evaluate_holding_lifecycle_state(
                 latched_exit=False,
                 probe_count=cur_probes,
                 in_opening_grace=in_open_grace,
+                t1_locked=is_cn_equity_t1,
+                limit_down_locked=False,
             )
 
-        stop_note = f"现价 {cur_sym}{px:.2f} 跌破{stop_lbl_noun} {cur_sym}{sl:.2f}，按纪律止损离场"
+        if is_cn_equity_t1:
+            stop_note = (
+                f"现价 {cur_sym}{px:.2f} 跌破{stop_lbl_noun} {cur_sym}{sl:.2f}；"
+                f"A股当日新仓受 T+1 锁定今日不可卖，严禁逆势补仓摊平，列入次日竞价/开盘优先纠错（仅原有老底仓可先减）"
+            )
+        else:
+            stop_note = f"现价 {cur_sym}{px:.2f} 跌破{stop_lbl_noun} {cur_sym}{sl:.2f}，按纪律止损离场"
         _save_state(
             "EXIT_STOP_OR_VETO",
             exit_cn,
@@ -424,9 +657,11 @@ def evaluate_holding_lifecycle_state(
             latched_exit=True,
             probe_count=max(2, cur_probes),
             in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
+            limit_down_locked=False,
         )
 
-    # 4. Price is ABOVE stop_loss (any prior unconfirmed opening pierce recovered cleanly -> reset probe_count=0)
+    # 5. Price is ABOVE stop_loss (any prior unconfirmed opening pierce recovered cleanly -> reset probe_count=0)
     if sc == "INTRADAY_PRIOR" and retained_in_current:
         ret_cn = "本批续选保留"
         ret_note = f"本批继续入选核心推票（实时 {tier_badge}），原止损参考 {cur_sym}{sl:.2f}"
@@ -439,6 +674,7 @@ def evaluate_holding_lifecycle_state(
             latched_exit=False,
             probe_count=0,
             in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
         )
 
     if chase_hot:
@@ -460,6 +696,7 @@ def evaluate_holding_lifecycle_state(
             latched_exit=False,
             probe_count=0,
             in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
         )
 
     if fade_or_tail:
@@ -485,9 +722,10 @@ def evaluate_holding_lifecycle_state(
             latched_exit=False,
             probe_count=0,
             in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
         )
 
-    # 5. Schmitt-Trigger Hysteresis (`56` downgrade vs `64` upgrade) between HOLD_HEALTHY and HOLD_WATCH
+    # 6. Schmitt-Trigger Hysteresis (`56` downgrade vs `64` upgrade) between HOLD_HEALTHY and HOLD_WATCH
     has_soft_caution = bool(ice_veto or sharp_drop or imminent_earnings_2d)
     prev_st = str(mem_entry.get("last_status") or prior_status or "").upper()
     if conviction_score is not None:
@@ -526,9 +764,10 @@ def evaluate_holding_lifecycle_state(
             latched_exit=False,
             probe_count=0,
             in_opening_grace=in_open_grace,
+            t1_locked=is_cn_equity_t1,
         )
 
-    # 6. Stable HOLD_WATCH (NEVER false-stops an unbroken stop_loss on entry-only filters or unclosed candle noise)
+    # 7. Stable HOLD_WATCH
     if sc == "INTRADAY_PRIOR":
         if rr_or_plan_only_cap:
             w_cn = "新买赔率偏紧·守原止损"
@@ -562,6 +801,153 @@ def evaluate_holding_lifecycle_state(
         latched_exit=False,
         probe_count=0,
         in_opening_grace=in_open_grace,
+        t1_locked=is_cn_equity_t1,
+    )
+
+
+def evaluate_main_board_intraday_breaker(
+    *,
+    market: str,
+    symbol: str,
+    trade_date: str,
+    batch_id: str,
+    is_hard_bad_now: bool,
+    current_price: float,
+    orig_stop: float,
+    asset_class: str = "equity",
+    atr_pct: float | None = None,
+    blacklist_veto: bool = False,
+    cn_event_severe: bool = False,
+    limit_down_locked: bool = False,
+    raw_reason: str = "",
+    now_utc: datetime | None = None,
+    is_intraday_live: bool = True,
+    persist_state: bool = True,
+    state_dir: Path | None = None,
+) -> MainBoardBreakerDecision:
+    """One-way batch circuit-breaker latch + opening grace buffer for actionable main-board `top_picks` cards.
+
+    Prevents a main-board recommendation card from flickering into `0% 盘中风控熔断` and hopping back onto
+    `top_picks` 90 seconds later (critical for A-share T+1 where a false re-entry traps buyers until tomorrow).
+    """
+    mkt = str(market or "CN").strip().upper()
+    sym = str(symbol or "").strip().upper()
+    px = _sf(current_price, 0.0)
+    sl = _sf(orig_stop, 0.0)
+    in_open_grace = is_in_opening_grace_window(mkt, now_utc) if (is_intraday_live and now_utc is not None) else False
+    eval_epoch = (
+        (now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)).timestamp()
+        if now_utc is not None
+        else time.time()
+    )
+    hhmm_lbl = _format_local_hhmm(mkt, now_utc)
+
+    use_store = bool(persist_state and trade_date and batch_id and sym)
+    bkey = _board_breaker_key(trade_date, batch_id, sym) if use_store else ""
+    mem_b: dict[str, Any] = {}
+    if use_store:
+        with _LIFECYCLE_LOCK:
+            bucket = _ensure_bucket_loaded(mkt, state_dir)
+            mem_b = dict(bucket.get(bkey) or {})
+
+    # 1. Already latched as invalidated on this official batch -> NEVER re-admit onto actionable buy board!
+    if mem_b.get("latched_invalidated"):
+        lat_t = str(mem_b.get("latched_hhmm") or hhmm_lbl)
+        saved_r = str(mem_b.get("latch_reason") or raw_reason or "盘中已触发风控熔断锁定")
+        if is_hard_bad_now and raw_reason:
+            rsn_out = raw_reason
+        else:
+            rsn_out = (
+                saved_r
+                if ("已锁定" in saved_r or lat_t in saved_r)
+                else f"{saved_r}（{lat_t} 熔断已锁定，反抽本批不恢复跟买）"
+            )
+        return MainBoardBreakerDecision(
+            action="INVALIDATE",
+            latched=True,
+            probe_count=int(mem_b.get("probe_count") or 2),
+            in_opening_grace=in_open_grace,
+            reason_override=rsn_out,
+        )
+
+    if not is_hard_bad_now:
+        if use_store and mem_b.get("probe_count"):
+            with _LIFECYCLE_LOCK:
+                b_ref = _ensure_bucket_loaded(mkt, state_dir)
+                b_ref[bkey] = {**mem_b, "probe_count": 0, "last_probe_epoch": 0.0, "updated_epoch": round(eval_epoch, 3)}
+            _persist_bucket(mkt, trade_date, state_dir)
+        return MainBoardBreakerDecision(
+            action="KEEP_HEALTHY",
+            latched=False,
+            probe_count=0,
+            in_opening_grace=in_open_grace,
+        )
+
+    # 2. `is_hard_bad_now` is True: check whether immediate eviction or opening-grace 1st-probe buffer applies
+    cat_stop = compute_catastrophic_stop_price(sl, asset_class=asset_class, atr_pct=atr_pct) if sl > 0 else 0.0
+    is_severe_instant = bool(
+        blacklist_veto
+        or cn_event_severe
+        or limit_down_locked
+        or (cat_stop > 0 and px > 0 and px <= cat_stop)
+    )
+    prev_p = int(mem_b.get("probe_count") or 0)
+    prev_ep = _sf(mem_b.get("last_probe_epoch"), 0.0)
+    if prev_p <= 0 or (eval_epoch - prev_ep) >= MIN_PROBE_CONFIRM_INTERVAL_SEC:
+        cur_p = prev_p + 1
+        eff_ep = eval_epoch
+    else:
+        cur_p = prev_p
+        eff_ep = prev_ep
+
+    if in_open_grace and not is_severe_instant and cur_p < 2:
+        win_m = US_OPENING_GRACE_MINUTES if mkt == "US" else CN_OPENING_GRACE_MINUTES
+        buf_rsn = f"开盘{win_m}分防抖观察（{raw_reason or '早盘波动'}，暂锁0%待二次确认，勿抢开盘冲动单）"
+        if use_store:
+            with _LIFECYCLE_LOCK:
+                b_ref = _ensure_bucket_loaded(mkt, state_dir)
+                b_ref[bkey] = {
+                    "symbol": sym,
+                    "trade_date": trade_date[:10],
+                    "batch_id": batch_id,
+                    "latched_invalidated": False,
+                    "probe_count": cur_p,
+                    "last_probe_epoch": round(eff_ep, 3),
+                    "updated_epoch": round(eval_epoch, 3),
+                }
+            _persist_bucket(mkt, trade_date, state_dir)
+        return MainBoardBreakerDecision(
+            action="OPENING_BUFFER_HOLD",
+            latched=False,
+            probe_count=cur_p,
+            in_opening_grace=True,
+            reason_override=buf_rsn,
+        )
+
+    # Confirm invalidation and latch for this official batch
+    if use_store:
+        with _LIFECYCLE_LOCK:
+            b_ref = _ensure_bucket_loaded(mkt, state_dir)
+            b_ref[bkey] = {
+                "symbol": sym,
+                "trade_date": trade_date[:10],
+                "batch_id": batch_id,
+                "latched_invalidated": True,
+                "latched_hhmm": hhmm_lbl,
+                "latch_reason": raw_reason or "触发盘中风控熔断",
+                "trigger_price": round(px, 4) if px > 0 else None,
+                "probe_count": max(2, cur_p),
+                "last_probe_epoch": round(eff_ep, 3),
+                "updated_epoch": round(eval_epoch, 3),
+            }
+        _persist_bucket(mkt, trade_date, state_dir)
+
+    return MainBoardBreakerDecision(
+        action="INVALIDATE",
+        latched=True,
+        probe_count=max(2, cur_p),
+        in_opening_grace=in_open_grace,
+        reason_override=raw_reason,
     )
 
 
@@ -571,7 +957,7 @@ def overlay_persisted_lifecycle_on_snapshot(
     *,
     state_dir: Path | None = None,
 ) -> None:
-    """Fast (<0.2ms, zero network) read-path sync ensuring cold/disk snapshot reads NEVER revert a latched or live state."""
+    """Fast (<0.2ms, zero network) read-path sync ensuring cold/disk snapshot reads NEVER revert a latched exit or main-board breaker."""
     if not isinstance(snapshot, dict):
         return
     mkt = str(market or snapshot.get("market") or "US").strip().upper()
@@ -585,6 +971,48 @@ def overlay_persisted_lifecycle_on_snapshot(
     if not bucket:
         return
 
+    # 1. Overlay latched main-board invalidations so cold disk reads never flash an already-breaker-evicted card back as BUY
+    batch_id = str(snapshot.get("generated_at") or trade_date)
+    existing_inv = snapshot.get("live_invalidated_picks")
+    inv_list: list[dict[str, Any]] = list(existing_inv) if isinstance(existing_inv, list) else []
+    inv_seen = {str(x.get("symbol") or "").upper() for x in inv_list if isinstance(x, dict) and x.get("symbol")}
+    evicted_any_main = False
+
+    for board_k in ("top_picks", "tech_top_picks", "etf_top_picks"):
+        arr = snapshot.get(board_k)
+        if not isinstance(arr, list) or not arr:
+            continue
+        kept_b: list[dict[str, Any]] = []
+        for it in arr:
+            if not isinstance(it, dict) or not it.get("symbol"):
+                kept_b.append(it)
+                continue
+            sym_b = str(it["symbol"]).upper()
+            bkey = _board_breaker_key(trade_date, batch_id, sym_b)
+            bent = bucket.get(bkey)
+            if isinstance(bent, dict) and bent.get("latched_invalidated"):
+                evicted_any_main = True
+                if sym_b not in inv_seen:
+                    inv_seen.add(sym_b)
+                    cp = dict(it)
+                    lat_t = str(bent.get("latched_hhmm") or "")
+                    rsn_b = str(bent.get("latch_reason") or "触发盘中风控熔断")
+                    cp["position_pct"] = 0.0
+                    cp["target_position_pct"] = 0.0
+                    cp["executable_position_pct"] = 0.0
+                    cp["position_label"] = "0% 盘中风控熔断 · 严禁跟买"
+                    cp["position_tone"] = "terra"
+                    cp["live_status"] = "INVALIDATED"
+                    cp["live_status_reason"] = f"{rsn_b}（{lat_t} 熔断已锁定）" if lat_t else rsn_b
+                    cp["from_top_picks"] = board_k == "top_picks"
+                    inv_list.append(cp)
+                continue
+            kept_b.append(it)
+        snapshot[board_k] = kept_b
+    if evicted_any_main:
+        snapshot["live_invalidated_picks"] = inv_list
+
+    # 2. Overlay holding tracking rows (`incumbent_tracking` & `intraday_prior_picks`)
     for list_key, sc, stop_field, px_ref_field, chg_field in (
         ("incumbent_tracking", "INCUMBENT", "prev_stop", "prev_price", "chg_since_prev_pct"),
         ("intraday_prior_picks", "INTRADAY_PRIOR", "prior_stop", "prior_price", "chg_since_prior_pct"),
@@ -611,18 +1039,31 @@ def overlay_persisted_lifecycle_on_snapshot(
                     row[chg_field] = round((eff_px / ref_p - 1.0) * 100.0, 2)
 
             if ent.get("latched_exit"):
-                exit_cn = "触发止损/风控退出" if sc == "INTRADAY_PRIOR" else "触发风控/止损离场"
+                is_t1 = bool(ent.get("t1_locked"))
+                is_ld = bool(ent.get("limit_down_locked"))
+                default_cn = (
+                    ("T+1锁仓跌停·禁补仓" if is_t1 else "跌停封死·挂单排撤")
+                    if is_ld
+                    else ("T+1锁仓破位·禁补仓" if is_t1 else ("触发止损/风控退出" if sc == "INTRADAY_PRIOR" else "触发风控/止损离场"))
+                )
                 row["status"] = "EXIT_STOP_OR_VETO"
-                row["status_cn"] = exit_cn
+                row["status_cn"] = str(ent.get("last_status_cn") or default_cn)
                 row["latched_exit"] = True
+                row["t1_locked"] = is_t1
                 lat_hhmm = str(ent.get("latched_hhmm") or "")
                 trig_px = _sf(ent.get("trigger_price"), eff_px)
                 if str(ent.get("latch_kind") or "STOP") == "STOP" and sl > 0 and eff_px > sl:
                     noun = "早盘止损" if sc == "INTRADAY_PRIOR" else "原止损位"
-                    row["note"] = (
-                        f"已于 {lat_hhmm} 确认跌破{noun} {cur_sym}{sl:.2f}（触发价 {cur_sym}{trig_px:.2f}）锁定离场；"
-                        f"现反抽至 {cur_sym}{eff_px:.2f} 按纪律当日不反悔追回"
-                    )
+                    if is_t1:
+                        row["note"] = (
+                            f"已于 {lat_hhmm} 跌破{noun} {cur_sym}{sl:.2f}（触发价 {cur_sym}{trig_px:.2f}）；"
+                            f"A股当日新仓 T+1 锁仓期内严禁加仓做假T+0，反抽至 {cur_sym}{eff_px:.2f} 仍待次日开盘复核去留"
+                        )
+                    else:
+                        row["note"] = (
+                            f"已于 {lat_hhmm} 确认跌破{noun} {cur_sym}{sl:.2f}（触发价 {cur_sym}{trig_px:.2f}）锁定离场；"
+                            f"现反抽至 {cur_sym}{eff_px:.2f} 按纪律当日不反悔追回"
+                        )
                 else:
                     row["note"] = str(ent.get("last_note") or row.get("note") or "")
             elif not row.get("live_synced_at") and ent.get("last_status"):

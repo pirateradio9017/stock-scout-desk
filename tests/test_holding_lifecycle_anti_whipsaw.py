@@ -334,3 +334,246 @@ def test_schmitt_trigger_8pt_score_hysteresis_prevents_hold_watch_chatter(tmp_pa
         trade_date="2026-12-11", now_utc=_et_utc(2026, 12, 11, 10, 48, 0), is_intraday_live=True, state_dir=tmp_path,
     )
     assert s5.status == "HOLD_HEALTHY"
+
+
+def _cn_utc(year: int, month: int, day: int, hour: int, minute: int, second: int = 0) -> datetime:
+    return datetime(year, month, day, hour, minute, second, tzinfo=hl.TZ_CN).astimezone(timezone.utc)
+
+
+def test_cn_t1_intraday_prior_pick_forbids_impossible_same_day_sell_and_exempts_t0_etfs(tmp_path: Path) -> None:
+    """A-share same-day morning pick (INTRADAY_PRIOR) breaking stop emits T+1 lock warning (forbidding averaging down),
+    whereas T+0 bond/gold/cross-border ETFs (511*/513*/518*) remain eligible for same-day exit."""
+    hl.reset_holding_lifecycle_memory()
+    # 1. CN A-share 300308.SZ picked at 10:15 morning preview (stop = ¥118.00), breaks to ¥115.20 at 13:45 CST
+    dec_cn_eq = hl.evaluate_holding_lifecycle_state(
+        market="CN",
+        symbol="300308.SZ",
+        scope="INTRADAY_PRIOR",
+        current_price=115.20,
+        stop_loss=118.00,
+        prev_close=122.00,
+        high_price=123.50,
+        conviction_tier="D",
+        conviction_score=41,
+        trade_date="2026-12-11",
+        now_utc=_cn_utc(2026, 12, 11, 13, 45, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert dec_cn_eq.status == "EXIT_STOP_OR_VETO"
+    assert dec_cn_eq.t1_locked is True
+    assert dec_cn_eq.status_cn == "T+1锁仓破位·禁补仓"
+    assert "T+1" in dec_cn_eq.note
+    assert "严禁逆势补仓" in dec_cn_eq.note
+    assert "次日竞价" in dec_cn_eq.note
+
+    # Afternoon dead-cat bounce above ¥118.00 at 14:20 CST keeps T+1 lock warning and forbids fake T+0 averaging
+    dec_cn_bounce = hl.evaluate_holding_lifecycle_state(
+        market="CN",
+        symbol="300308.SZ",
+        scope="INTRADAY_PRIOR",
+        current_price=118.80,
+        stop_loss=118.00,
+        prev_close=122.00,
+        conviction_tier="C",
+        conviction_score=58,
+        trade_date="2026-12-11",
+        now_utc=_cn_utc(2026, 12, 11, 14, 20, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert dec_cn_bounce.status == "EXIT_STOP_OR_VETO"
+    assert dec_cn_bounce.latched_exit is True
+    assert dec_cn_bounce.t1_locked is True
+    assert dec_cn_bounce.status_cn == "T+1锁仓破位·禁补仓"
+    assert "假T+0" in dec_cn_bounce.note
+
+    # 2. T+0 Gold ETF (518880.SH) bought same day CAN be sold intraday -> t1_locked MUST be False!
+    dec_t0_etf = hl.evaluate_holding_lifecycle_state(
+        market="CN",
+        symbol="518880.SH",
+        scope="INTRADAY_PRIOR",
+        current_price=5.78,
+        stop_loss=5.85,
+        asset_class="etf",
+        conviction_tier="D",
+        conviction_score=44,
+        trade_date="2026-12-11",
+        now_utc=_cn_utc(2026, 12, 11, 14, 5, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert dec_t0_etf.status == "EXIT_STOP_OR_VETO"
+    assert dec_t0_etf.t1_locked is False
+    assert dec_t0_etf.status_cn == "触发止损/风控退出"
+
+
+def test_cn_10pct_and_20pct_limit_down_board_lock_detection(tmp_path: Path) -> None:
+    """Distinguishes 10% main-board & 20% ChiNext/STAR limit-down locks across unlocked INCUMBENT vs T+1 INTRADAY_PRIOR."""
+    hl.reset_holding_lifecycle_memory()
+    # 10% main-board stock: prev_close = 25.35 -> 10% limit-down = round(25.35 * 0.9, 2) = 22.82
+    assert hl.is_cn_spot_limit_down_locked("600519.SH", 22.82, prev_close=25.35, high_price=23.50) is True
+    assert hl.is_cn_spot_limit_down_locked("600519.SH", 22.95, prev_close=25.35, high_price=23.50) is False
+    # 20% STAR/ChiNext stock: prev_close = 50.00 -> 20% limit-down = 40.00 (at -10% = 45.00 it is NOT limit-down!)
+    assert hl.is_cn_spot_limit_down_locked("688012.SH", 45.00, prev_close=50.00, high_price=48.00) is False
+    assert hl.is_cn_spot_limit_down_locked("688012.SH", 40.00, prev_close=50.00, high_price=42.00) is True
+
+    # Prior-day INCUMBENT (T+1 unlocked) pinned at 10% limit-down -> queue sell order / exit on board crack
+    d_inc = hl.evaluate_holding_lifecycle_state(
+        market="CN",
+        symbol="601138.SH",
+        scope="INCUMBENT",
+        current_price=22.82,
+        stop_loss=23.60,
+        prev_close=25.35,
+        high_price=23.10,
+        trade_date="2026-12-11",
+        now_utc=_cn_utc(2026, 12, 11, 10, 8, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert d_inc.limit_down_locked is True
+    assert d_inc.t1_locked is False
+    assert d_inc.status_cn == "跌停封死·挂单排撤"
+    assert d_inc.latched_exit is True
+
+    # Same-day T+1 INTRADAY_PRIOR pinned at 20% limit-down -> T+1 locked limit-down, forbid averaging down
+    d_t1 = hl.evaluate_holding_lifecycle_state(
+        market="CN",
+        symbol="300502.SZ",
+        scope="INTRADAY_PRIOR",
+        current_price=80.00,
+        stop_loss=92.00,
+        prev_close=100.00,
+        high_price=96.00,
+        trade_date="2026-12-11",
+        now_utc=_cn_utc(2026, 12, 11, 14, 10, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert d_t1.limit_down_locked is True
+    assert d_t1.t1_locked is True
+    assert d_t1.status_cn == "T+1锁仓跌停·禁补仓"
+
+
+def test_bounded_intraday_volume_projection_eliminates_fake_early_low_vol_veto() -> None:
+    """Projects normal morning cumulative volume up to <=1.15x MA20 while preserving heavy-volume spikes & genuine dead volume."""
+    import pandas as pd
+
+    dates = pd.bdate_range("2026-11-02", periods=30)
+    base_df = pd.DataFrame(
+        {
+            "date_str": [d.strftime("%Y-%m-%d") for d in dates],
+            "open": [20.0] * 30,
+            "high": [20.6] * 30,
+            "low": [19.8] * 30,
+            "close": [20.3] * 30,
+            "volume": [10_000_000.0] * 29 + [1_600_000.0],  # 0.16x raw at 09:40 CST (expected share ~0.107 -> ~1.15x cap)
+            "amount": [2.0e8] * 29 + [3.2e7],
+        }
+    )
+    t_0940 = _cn_utc(2026, 12, 11, 9, 40, 0)
+    proj_normal = hl.normalize_intraday_bar_volume_for_eval(base_df, market="CN", now_utc=t_0940, is_intraday=True)
+    proj_ratio = float(proj_normal["volume"].iloc[-1]) / 10_000_000.0
+    assert 1.0 <= proj_ratio <= 1.151, f"Normal morning pace must clear 0.85x broken-bounce floor and cap <=1.15x, got {proj_ratio}"
+
+    # Genuinely dead morning volume (0.04x raw at 09:45 CST where share=0.14 -> 0.286x < 0.85x) stays low
+    dead_df = base_df.copy()
+    dead_df.loc[dead_df.index[-1], "volume"] = 400_000.0
+    proj_dead = hl.normalize_intraday_bar_volume_for_eval(
+        dead_df, market="CN", now_utc=_cn_utc(2026, 12, 11, 9, 45, 0), is_intraday=True
+    )
+    assert float(proj_dead["volume"].iloc[-1]) / 10_000_000.0 < 0.50
+
+    # Heavy-volume stagnation spike (2.4x raw) is NEVER clipped downward
+    spike_df = base_df.copy()
+    spike_df.loc[spike_df.index[-1], "volume"] = 24_000_000.0
+    proj_spike = hl.normalize_intraday_bar_volume_for_eval(spike_df, market="CN", now_utc=t_0940, is_intraday=True)
+    assert float(proj_spike["volume"].iloc[-1]) == 24_000_000.0
+
+
+def test_main_board_breaker_buffers_opening_noise_and_latches_confirmed_invalidation(tmp_path: Path) -> None:
+    """Proves main-board top_picks cards:
+    1) Hold in-place with OPENING_BUFFER during CN 15m opening grace on non-severe 1st probe (and recover if cleared).
+    2) Once invalidated outside opening grace (or 2nd pulse), stay one-way latched for that official batch (zero T+1 trap re-entry)."""
+    hl.reset_holding_lifecycle_memory()
+
+    # Scenario A: 09:34 CST (inside CN 15m opening grace) non-catastrophic probe -> OPENING_BUFFER_HOLD
+    b1 = hl.evaluate_main_board_intraday_breaker(
+        market="CN",
+        symbol="002371.SZ",
+        trade_date="2026-12-11",
+        batch_id="2026-12-11 09:28:00 UTC+8",
+        is_hard_bad_now=True,
+        current_price=379.50,
+        orig_stop=380.00,  # -0.13% micro-pierce above catastrophic stop (~375.44)
+        raw_reason="盘中微刺原推票止损位",
+        now_utc=_cn_utc(2026, 12, 11, 9, 34, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert b1.action == "OPENING_BUFFER_HOLD"
+    assert b1.latched is False
+
+    # At 09:38 CST, price reclaims 386.00 (`is_hard_bad_now=False`) -> recovers to KEEP_HEALTHY!
+    b2 = hl.evaluate_main_board_intraday_breaker(
+        market="CN",
+        symbol="002371.SZ",
+        trade_date="2026-12-11",
+        batch_id="2026-12-11 09:28:00 UTC+8",
+        is_hard_bad_now=False,
+        current_price=386.00,
+        orig_stop=380.00,
+        now_utc=_cn_utc(2026, 12, 11, 9, 38, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert b2.action == "KEEP_HEALTHY"
+    assert b2.probe_count == 0
+
+    # Scenario B: At 10:35 CST (outside opening grace), confirmed hard break -> INVALIDATE + latched!
+    b3 = hl.evaluate_main_board_intraday_breaker(
+        market="CN",
+        symbol="002371.SZ",
+        trade_date="2026-12-11",
+        batch_id="2026-12-11 10:15:00 UTC+8",
+        is_hard_bad_now=True,
+        current_price=377.20,
+        orig_stop=380.00,
+        raw_reason="盘中跌破原推票止损位(¥380.00)，结构失效",
+        now_utc=_cn_utc(2026, 12, 11, 10, 35, 0),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert b3.action == "INVALIDATE"
+    assert b3.latched is True
+
+    # 90 seconds later at 10:36:30 CST, price ticks back to 380.40 (`is_hard_bad_now=False`):
+    # MUST remain latched INVALIDATE for this batch so T+1 buyers are NEVER lured into a broken card!
+    b4 = hl.evaluate_main_board_intraday_breaker(
+        market="CN",
+        symbol="002371.SZ",
+        trade_date="2026-12-11",
+        batch_id="2026-12-11 10:15:00 UTC+8",
+        is_hard_bad_now=False,
+        current_price=380.40,
+        orig_stop=380.00,
+        now_utc=_cn_utc(2026, 12, 11, 10, 36, 30),
+        is_intraday_live=True,
+        state_dir=tmp_path,
+    )
+    assert b4.action == "INVALIDATE"
+    assert b4.latched is True
+    assert "熔断已锁定" in b4.reason_override
+
+    # Fast cold-disk snapshot read overlay MUST also keep `002371.SZ` out of `top_picks`!
+    hl.reset_holding_lifecycle_memory()
+    cold_cn_snap = {
+        "market": "CN",
+        "date": "2026-12-11",
+        "generated_at": "2026-12-11 10:15:00 UTC+8",
+        "top_picks": [{"symbol": "002371.SZ", "name": "北方华创", "position_pct": 10.0}],
+    }
+    hl.overlay_persisted_lifecycle_on_snapshot(cold_cn_snap, "CN", state_dir=tmp_path)
+    assert cold_cn_snap["top_picks"] == []
+    assert cold_cn_snap["live_invalidated_picks"][0]["symbol"] == "002371.SZ"

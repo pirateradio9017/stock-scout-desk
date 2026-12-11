@@ -78,6 +78,9 @@ from backend.cn_l0_snapshot import (  # noqa: E402
 )
 from backend.holding_lifecycle import (  # noqa: E402
     evaluate_holding_lifecycle_state,
+    evaluate_main_board_intraday_breaker,
+    is_cn_spot_limit_down_locked,
+    normalize_intraday_bar_volume_for_eval,
     overlay_persisted_lifecycle_on_snapshot,
 )
 from backend.strategy_pods import (  # noqa: E402
@@ -1965,6 +1968,8 @@ def _build_cn_incumbent_tracking(
         prev_px = float((p_it.get("trade_plan") or {}).get("price") or 0.0)
         prev_stop = float((p_it.get("trade_plan") or {}).get("stop_loss") or 0.0)
         cand = enriched_map.get(sym)
+        is_t1_cn_inc = False
+        is_ld_cn_inc = False
         if cand is None:
             status = "DATA_MISSING"
             status_cn = "暂离跟踪池"
@@ -1993,6 +1998,8 @@ def _build_cn_incumbent_tracking(
                 current_price=cur_px,
                 stop_loss=prev_stop,
                 new_stop_loss=float(tp_c_inc.get("stop_loss") or prev_stop),
+                prev_close=float(cand.get("prev_close") or 0.0),
+                high_price=float(cand.get("high_price") or 0.0),
                 asset_class=str(cand.get("asset_class") or p_it.get("asset_class") or "equity"),
                 atr_pct=atr_pct_cn,
                 conviction_tier=str(cur_tier or ""),
@@ -2019,6 +2026,8 @@ def _build_cn_incumbent_tracking(
             status = dec_cn.status
             status_cn = dec_cn.status_cn
             note = dec_cn.note
+            is_t1_cn_inc = dec_cn.t1_locked
+            is_ld_cn_inc = dec_cn.limit_down_locked
             if status in {"HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH", "STOP_BREACH_PENDING"}:
                 healthy_syms.append(sym)
             else:
@@ -2048,6 +2057,8 @@ def _build_cn_incumbent_tracking(
                 "status": status,
                 "status_cn": status_cn,
                 "note": note,
+                "t1_locked": is_t1_cn_inc,
+                "limit_down_locked": is_ld_cn_inc,
             }
         )
 
@@ -2740,15 +2751,21 @@ def _reconcile_same_screen_tracking(
             sym_u = str(row["symbol"]).upper()
             sp = spot_cache.get(sym_u)
             sp_px = float((sp or {}).get("price") or (sp or {}).get("close") or 0.0) if isinstance(sp, dict) else 0.0
+            sp_prev_c = float((sp or {}).get("prev_close") or 0.0) if isinstance(sp, dict) else 0.0
+            sp_hi = float((sp or {}).get("high") or 0.0) if isinstance(sp, dict) else 0.0
             if sp_px > 0.0:
                 row["current_price"] = round(sp_px, 3)
                 prev_px = float(row.get("prev_price") or 0.0)
                 if prev_px > 0.0:
                     row["chg_since_prev_pct"] = round((sp_px / prev_px - 1.0) * 100.0, 2)
                 prev_stop = float(row.get("prev_stop") or 0.0)
+                ac_inc = str(row.get("asset_class") or "equity")
+                is_ld_inc = bool(
+                    mkt == "CN"
+                    and is_cn_spot_limit_down_locked(sym_u, sp_px, prev_close=sp_prev_c, high_price=sp_hi, asset_class=ac_inc)
+                )
                 if (
-                    prev_stop > 0.0
-                    and sp_px <= prev_stop
+                    ((prev_stop > 0.0 and sp_px <= prev_stop) or is_ld_inc)
                     and row.get("status") not in {"EXIT_STOP_OR_VETO", "STOP_BREACH_PENDING"}
                     and not row.get("latched_exit")
                 ):
@@ -2759,7 +2776,9 @@ def _reconcile_same_screen_tracking(
                         scope="INCUMBENT",
                         current_price=sp_px,
                         stop_loss=prev_stop,
-                        asset_class=str(row.get("asset_class") or "equity"),
+                        prev_close=sp_prev_c,
+                        high_price=sp_hi,
+                        asset_class=ac_inc,
                         conviction_tier=str(row.get("conviction_tier") or ""),
                         conviction_score=row.get("conviction_score"),
                         prior_status=str(row.get("status") or ""),
@@ -2769,6 +2788,8 @@ def _reconcile_same_screen_tracking(
                     row["status"] = dec_sp_inc.status
                     row["status_cn"] = dec_sp_inc.status_cn
                     row["note"] = dec_sp_inc.note
+                    row["t1_locked"] = dec_sp_inc.t1_locked
+                    row["limit_down_locked"] = dec_sp_inc.limit_down_locked
 
         for row in ip_list:
             if not isinstance(row, dict) or not row.get("symbol") or row.get("live_synced_at"):
@@ -2776,15 +2797,21 @@ def _reconcile_same_screen_tracking(
             sym_u = str(row["symbol"]).upper()
             sp = spot_cache.get(sym_u)
             sp_px = float((sp or {}).get("price") or (sp or {}).get("close") or 0.0) if isinstance(sp, dict) else 0.0
+            sp_prev_c = float((sp or {}).get("prev_close") or 0.0) if isinstance(sp, dict) else 0.0
+            sp_hi = float((sp or {}).get("high") or 0.0) if isinstance(sp, dict) else 0.0
             if sp_px > 0.0:
                 row["current_price"] = round(sp_px, 3)
                 prior_px = float(row.get("prior_price") or 0.0)
                 if prior_px > 0.0:
                     row["chg_since_prior_pct"] = round((sp_px / prior_px - 1.0) * 100.0, 2)
                 prior_stop = float(row.get("prior_stop") or 0.0)
+                ac_ip = str(row.get("asset_class") or "equity")
+                is_ld_ip = bool(
+                    mkt == "CN"
+                    and is_cn_spot_limit_down_locked(sym_u, sp_px, prev_close=sp_prev_c, high_price=sp_hi, asset_class=ac_ip)
+                )
                 if (
-                    prior_stop > 0.0
-                    and sp_px <= prior_stop
+                    ((prior_stop > 0.0 and sp_px <= prior_stop) or is_ld_ip)
                     and row.get("status") not in {"EXIT_STOP_OR_VETO", "STOP_BREACH_PENDING"}
                     and not row.get("latched_exit")
                 ):
@@ -2795,7 +2822,9 @@ def _reconcile_same_screen_tracking(
                         scope="INTRADAY_PRIOR",
                         current_price=sp_px,
                         stop_loss=prior_stop,
-                        asset_class=str(row.get("asset_class") or "equity"),
+                        prev_close=sp_prev_c,
+                        high_price=sp_hi,
+                        asset_class=ac_ip,
                         conviction_tier=str(row.get("conviction_tier") or ""),
                         conviction_score=row.get("conviction_score"),
                         prior_status=str(row.get("status") or ""),
@@ -2805,6 +2834,8 @@ def _reconcile_same_screen_tracking(
                     row["status"] = dec_sp_ip.status
                     row["status_cn"] = dec_sp_ip.status_cn
                     row["note"] = dec_sp_ip.note
+                    row["t1_locked"] = dec_sp_ip.t1_locked
+                    row["limit_down_locked"] = dec_sp_ip.limit_down_locked
 
     # 2. Cross-card reconciliation for symbols visible in BOTH sections simultaneously
     inc_by_sym = {
@@ -2878,8 +2909,14 @@ def _reconcile_same_screen_tracking(
             and "跌破" not in inc_note
             and ip_st in {"HOLD_HEALTHY", "HOLD_WATCH"}
         ):
+            is_t1_rec = bool(mkt == "CN" and not sym_u.startswith(("511", "513", "518", "159934", "159937")))
             r_ip["status"] = "EXIT_STOP_OR_VETO"
-            r_ip["status_cn"] = "触发止损/风控退出"
+            r_ip["status_cn"] = (
+                ("T+1锁仓跌停·禁补仓" if "跌停" in inc_note else "T+1锁仓破位·禁补仓")
+                if is_t1_rec
+                else "触发止损/风控退出"
+            )
+            r_ip["t1_locked"] = is_t1_rec
             r_ip["conviction_tier"] = r_inc.get("conviction_tier") or r_ip.get("conviction_tier")
             r_ip["conviction_score"] = r_inc.get("conviction_score") if r_inc.get("conviction_score") is not None else r_ip.get("conviction_score")
             r_ip["note"] = inc_note or "触发盘中风控否决，按纪律退出"
@@ -2930,6 +2967,8 @@ def _build_intraday_prior_picks(
 
         rr_only_cap = False
         rr_only_reason = ""
+        t1_flag_ip = bool(mkt == "CN" and not sym.startswith(("511", "513", "518", "159934", "159937")))
+        ld_flag_ip = False
         if retained or isinstance(cand, dict):
             veto_c = (cand or {}).get("veto") or {} if isinstance(cand, dict) else {}
             gate_rs = list((cand or {}).get("hard_gate_reasons") or []) if isinstance(cand, dict) else []
@@ -2977,6 +3016,8 @@ def _build_intraday_prior_picks(
                 scope="INTRADAY_PRIOR",
                 current_price=cur_px,
                 stop_loss=prior_stop,
+                prev_close=float((cand or {}).get("prev_close") or 0.0) if isinstance(cand, dict) else 0.0,
+                high_price=float((cand or {}).get("high_price") or 0.0) if isinstance(cand, dict) else 0.0,
                 asset_class=str((cand or p_it).get("asset_class") or "equity"),
                 conviction_tier=cur_tier,
                 conviction_score=cur_score,
@@ -2997,6 +3038,8 @@ def _build_intraday_prior_picks(
             st_code = dec_ip.status
             st_cn = dec_ip.status_cn
             note = dec_ip.note
+            t1_flag_ip = dec_ip.t1_locked
+            ld_flag_ip = dec_ip.limit_down_locked
         else:
             st_code = "HOLD_WATCH"
             st_cn = "未续选·守原止损"
@@ -3028,6 +3071,8 @@ def _build_intraday_prior_picks(
                 "status": st_code,
                 "status_cn": st_cn,
                 "note": note,
+                "t1_locked": t1_flag_ip,
+                "limit_down_locked": ld_flag_ip,
             }
         )
     return rows
@@ -6325,6 +6370,7 @@ def refresh_snapshot_live_integrity(
             except Exception:
                 continue
 
+    is_intraday_li = bool(sess_info.get("is_intraday")) if mkt == "CN" else True
     live_eval_map: dict[str, dict[str, Any]] = {}
     checked_count = 0
     for sym, proto in item_proto.items():
@@ -6359,6 +6405,23 @@ def refresh_snapshot_live_integrity(
         if df_s is None or len(df_s) < 60:
             continue
         df_eval = df_s.tail(420).reset_index(drop=True) if len(df_s) > 420 else df_s
+        sp_meta_li = (spot_map.get(sym) or {}) if mkt == "CN" else {}
+        li_prev_close = float(
+            sp_meta_li.get("prev_close")
+            or (df_eval["close"].iloc[-2] if len(df_eval) >= 2 else 0.0)
+            or 0.0
+        )
+        li_high_px = float(
+            sp_meta_li.get("high")
+            or (df_eval["high"].iloc[-1] if len(df_eval) >= 1 else 0.0)
+            or 0.0
+        )
+        df_eval_fusion = normalize_intraday_bar_volume_for_eval(
+            df_eval,
+            market=mkt,
+            now_utc=cur_utc,
+            is_intraday=is_intraday_li,
+        )
         as_of_d = str(df_eval["date_str"].iloc[-1])[:10] if "date_str" in df_eval.columns else ""
         cluster = str(proto.get("cluster") or meta_map.get(sym, {}).get("cluster") or f"{mkt}_OTHER")
         asset_class = str(proto.get("asset_class") or meta_map.get(sym, {}).get("asset_class") or "equity")
@@ -6372,14 +6435,14 @@ def refresh_snapshot_live_integrity(
                 eff_bench_li = cn_style_bench_cache_li[sb_k]
 
         try:
-            regime_for_li = {**regime_info, "is_intraday_bar": bool(sess_info.get("is_intraday"))}
+            regime_for_li = {**regime_info, "is_intraday_bar": is_intraday_li}
             diag = evaluate_stock_fusion(
                 market=mkt,
                 symbol=sym,
                 name=str(proto.get("name") or sym),
                 asset_class=asset_class,
                 cluster=cluster,
-                df_1d=df_eval,
+                df_1d=df_eval_fusion,
                 bench_df=eff_bench_li,
                 rrg=rrg_obj,
                 fund=fund_snap,
@@ -6571,6 +6634,8 @@ def refresh_snapshot_live_integrity(
             "cat_note": sanitize_intraday_tail_copy(cat_note, mkt, now_dt=now_li_dt),
             "entry_zone": sanitize_intraday_tail_copy(entry_zone, mkt, now_dt=now_li_dt),
             "action_plan": sanitize_intraday_tail_copy(action_plan, mkt, now_dt=now_li_dt),
+            "prev_close": li_prev_close,
+            "high_price": li_high_px,
             "as_of_date": as_of_d,
             "now_dt": now_li_dt,
         }
@@ -6680,14 +6745,114 @@ def refresh_snapshot_live_integrity(
             or ""
         )
 
+        live_px_mb = float(tp.get("price") or 0.0)
+        is_lim_dn_mb = bool(
+            mkt == "CN"
+            and is_cn_spot_limit_down_locked(
+                str(it.get("symbol") or ""),
+                live_px_mb,
+                prev_close=float(ev.get("prev_close") or 0.0),
+                high_price=float(ev.get("high_price") or 0.0),
+                asset_class=str(it.get("asset_class") or "equity"),
+            )
+        )
         is_hard_bad = bool(
-            ev["veto"].get("ice_veto")
+            is_lim_dn_mb
+            or ev["veto"].get("ice_veto")
             or ev["veto"].get("blacklist_veto")
             or ev["conv_tier"] == "D"
             or ev["category"] == "avoid"
             or ev["action"] == "AVOID_EXIT"
             or ev["stop_breached"]
         )
+        raw_hard_reason = (
+            f"盘中触及跌停板封死({cur}{live_px_mb:.2f})，流动性熔断"
+            if is_lim_dn_mb
+            else (
+                it["veto_reasons"][0]
+                if it["veto_reasons"]
+                else (ev["gate_reasons"][0] if ev["gate_reasons"] else "触发盘中风控否决")
+            )
+        )
+        mb_reason_override = ""
+        mb_opening_hold = False
+        if actionable_board:
+            orig_sl_mb = (
+                float(it.get("snapshot_prev_stop") or prev_stop or 0.0)
+                if (it.get("snapshot_prev_stop") or prev_stop)
+                else float(tp.get("stop_loss") or 0.0)
+            )
+            atr_v_mb = float(ind.get("atr14") or 0.0)
+            atr_pct_mb = (atr_v_mb / live_px_mb) if (atr_v_mb > 0 and live_px_mb > 0) else None
+            mb_dec = evaluate_main_board_intraday_breaker(
+                market=mkt,
+                symbol=str(it.get("symbol") or ""),
+                trade_date=snap_date_str,
+                batch_id=str(snapshot.get("generated_at") or snap_date_str),
+                is_hard_bad_now=is_hard_bad,
+                current_price=live_px_mb,
+                orig_stop=orig_sl_mb,
+                asset_class=str(it.get("asset_class") or "equity"),
+                atr_pct=atr_pct_mb,
+                blacklist_veto=bool(ev["veto"].get("blacklist_veto")),
+                cn_event_severe=bool(mkt == "CN" and ev.get("cn_ev_severe")),
+                limit_down_locked=is_lim_dn_mb,
+                raw_reason=raw_hard_reason,
+                now_utc=cur_utc,
+                is_intraday_live=is_intraday_li,
+                persist_state=bool(snap_date_str),
+            )
+            if mb_dec.action == "INVALIDATE":
+                is_hard_bad = True
+                mb_reason_override = mb_dec.reason_override
+            elif mb_dec.action == "OPENING_BUFFER_HOLD":
+                is_hard_bad = False
+                mb_opening_hold = True
+                mb_reason_override = mb_dec.reason_override
+
+        if mb_opening_hold:
+            it.setdefault(
+                "snapshot_orig_target_pct",
+                float(it.get("target_position_pct", it.get("position_pct", 0.0)) or 0.0),
+            )
+            it.setdefault("snapshot_orig_position_label", str(it.get("position_label") or ""))
+            it.setdefault("snapshot_orig_position_tone", str(it.get("position_tone") or "sage"))
+            lbl_ob = "开盘防抖观察 (0%)"
+            rsn_ob = mb_reason_override or raw_hard_reason
+            it["position_pct"] = 0.0
+            it["target_position_pct"] = 0.0
+            it["executable_position_pct"] = 0.0
+            it["position_label"] = lbl_ob
+            it["position_tone"] = "ochre"
+            it["catalyst_note"] = ev["cat_note"]
+            it["live_status"] = "OPENING_BUFFER"
+            it["live_status_reason"] = rsn_ob
+            it["snapshot_prev_tier"] = it.get("snapshot_prev_tier") or prev_tier
+            it["snapshot_prev_score"] = it.get("snapshot_prev_score") if it.get("snapshot_prev_score") is not None else prev_score
+            it["snapshot_prev_price"] = it.get("snapshot_prev_price") if it.get("snapshot_prev_price") is not None else prev_px
+            it["snapshot_prev_stop"] = it.get("snapshot_prev_stop") if it.get("snapshot_prev_stop") is not None else prev_stop
+            it["sizing"] = compute_aligned_account_sizing(
+                mkt,
+                float(tp["price"]),
+                float(tp["stop_loss"]),
+                equity,
+                base_risk,
+                position_pct=0.0,
+                position_label=lbl_ob,
+                atr_ratio=ind.get("atr_ratio"),
+                regime_mult=float(diag.get("regime_sizing_mult", 1.0)),
+                leveraged=bool(it.get("leveraged", False)),
+                symbol=str(it.get("symbol") or ""),
+                asset_class=str(it.get("asset_class") or "equity"),
+            )
+            rg_ob = dict(it.get("reasoning") or {})
+            rg_ob["short_why"] = ev["cat_note"]
+            rg_ob["one_liner"] = "开盘防扫损观察窗内出现波动，暂锁 0% 待二次脉冲确认，切勿抢开盘冲动单。"
+            rg_ob["risk_guard"] = rsn_ob
+            rg_ob["base_risk_guard"] = rsn_ob
+            it["reasoning"] = rg_ob
+            return "KEEP_CHASE_LOCKED"
+
         is_soft_down = bool(
             not is_hard_bad
             and (
@@ -6705,11 +6870,7 @@ def refresh_snapshot_live_integrity(
         )
 
         if is_hard_bad:
-            reason = (
-                it["veto_reasons"][0]
-                if it["veto_reasons"]
-                else (ev["gate_reasons"][0] if ev["gate_reasons"] else "触发盘中风控否决")
-            )
+            reason = mb_reason_override or raw_hard_reason
             lbl = "0% 盘中风控熔断 · 严禁跟买" if actionable_board else "0% 规避 / 严禁接刀"
             it["position_pct"] = 0.0
             it["target_position_pct"] = 0.0
@@ -6886,7 +7047,14 @@ def refresh_snapshot_live_integrity(
             it["reasoning"] = rg
             return "DOWNGRADED"
 
-        # Still valid A/B pick: preserve allocated weight, guard WAIT_PULLBACK role label, recompute sizing at live price
+        # Still valid A/B pick: restore original weight if recovering from temporary OPENING_BUFFER, recompute sizing
+        if actionable_board and it.get("live_status") == "OPENING_BUFFER" and it.get("snapshot_orig_target_pct"):
+            it["target_position_pct"] = float(it["snapshot_orig_target_pct"])
+            it["position_pct"] = float(it["snapshot_orig_target_pct"])
+            if it.get("snapshot_orig_position_label"):
+                it["position_label"] = str(it["snapshot_orig_position_label"])
+            if it.get("snapshot_orig_position_tone"):
+                it["position_tone"] = str(it["snapshot_orig_position_tone"])
         cur_pct = float(it.get("target_position_pct", it.get("position_pct", 0.0)) or 0.0) if actionable_board else 0.0
         cur_lbl = str(it.get("position_label") or "")
         if cur_pct > 0 and ev["action"] == "WAIT_PULLBACK" and not any(w in cur_lbl for w in ("回踩", "低吸", "分批")):
@@ -7031,7 +7199,6 @@ def refresh_snapshot_live_integrity(
         snapshot[list_key] = kept
 
     # Single Source of Truth: re-sync EVERY incumbent_tracking row (CN & US) via `evaluate_holding_lifecycle_state`
-    is_intraday_li = bool(sess_info.get("is_intraday")) if mkt == "CN" else True
     if isinstance(snapshot.get("incumbent_tracking"), list) and snapshot["incumbent_tracking"]:
         synced_rows: list[dict[str, Any]] = []
         retained_cnt = 0
@@ -7068,6 +7235,8 @@ def refresh_snapshot_live_integrity(
                     current_price=live_px,
                     stop_loss=prev_stop,
                     new_stop_loss=float(tp_ev.get("stop_loss") or prev_stop),
+                    prev_close=float(ev.get("prev_close") or 0.0),
+                    high_price=float(ev.get("high_price") or 0.0),
                     asset_class=str(r_upd.get("asset_class") or diag_ev.get("asset_class") or "equity"),
                     atr_pct=atr_pct_li,
                     conviction_tier=str(cur_tier or ""),
@@ -7096,6 +7265,8 @@ def refresh_snapshot_live_integrity(
                 r_upd["status_cn"] = dec_li.status_cn
                 r_upd["note"] = dec_li.note
                 r_upd["latched_exit"] = dec_li.latched_exit
+                r_upd["t1_locked"] = dec_li.t1_locked
+                r_upd["limit_down_locked"] = dec_li.limit_down_locked
                 if dec_li.status in {"HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH", "STOP_BREACH_PENDING"}:
                     retained_cnt += 1
                 else:
@@ -7176,6 +7347,8 @@ def refresh_snapshot_live_integrity(
                     scope="INTRADAY_PRIOR",
                     current_price=live_px,
                     stop_loss=prior_stop,
+                    prev_close=float(ev.get("prev_close") or 0.0),
+                    high_price=float(ev.get("high_price") or 0.0),
                     asset_class=str(r_ip.get("asset_class") or diag_ev_ip.get("asset_class") or "equity"),
                     atr_pct=atr_pct_ip,
                     conviction_tier=str(cur_tier or ""),
@@ -7203,6 +7376,8 @@ def refresh_snapshot_live_integrity(
                 r_ip["status_cn"] = dec_ip_li.status_cn
                 r_ip["note"] = dec_ip_li.note
                 r_ip["latched_exit"] = dec_ip_li.latched_exit
+                r_ip["t1_locked"] = dec_ip_li.t1_locked
+                r_ip["limit_down_locked"] = dec_ip_li.limit_down_locked
                 r_ip["current_price"] = round(live_px, 3) if live_px > 0 else r_ip.get("current_price")
                 r_ip["chg_since_prior_pct"] = chg_ip
                 r_ip["conviction_tier"] = cur_tier
@@ -7230,7 +7405,9 @@ def refresh_snapshot_live_integrity(
     _recompute_portfolio_allocation_from_top_picks(snapshot, cfg)
     if invalidated_map or downgraded_map or chase_locked_map:
         surviving_top = [x for x in (snapshot.get("top_picks") or []) if isinstance(x, dict)]
-        active_buy_top = [x for x in surviving_top if x.get("live_status") != "OUT_OF_BUY_ZONE"]
+        active_buy_top = [
+            x for x in surviving_top if x.get("live_status") not in {"OUT_OF_BUY_ZONE", "OPENING_BUFFER"}
+        ]
         evicted_n = len(invalidated_map) + len(downgraded_map)
         orig_act = int(snapshot.get("actionable_total") or 0)
         if orig_act > 0:

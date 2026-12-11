@@ -729,7 +729,10 @@ def test_core_pipeline_modules_wired_in_production() -> None:
             "get_cached_cn_l0_thermometer",
         ),
         "backend/holding_lifecycle.py": (
+            "normalize_intraday_bar_volume_for_eval",
+            "is_cn_spot_limit_down_locked",
             "evaluate_holding_lifecycle_state",
+            "evaluate_main_board_intraday_breaker",
             "overlay_persisted_lifecycle_on_snapshot",
         ),
         "backend/universe_pool.py": (
