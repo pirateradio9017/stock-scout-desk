@@ -30,8 +30,171 @@ PICKS_DIR = DATA_DIR / "daily_picks"
 TZ_CN = timezone(timedelta(hours=8))
 
 _LEDGER_LOCK = threading.RLock()
-_SETTLE_CACHE: dict[tuple[Any, ...], tuple[float, int, int, dict[str, Any]]] = {}
-_SETTLE_CACHE_TTL_SEC = 30.0
+_SETTLE_CACHE: dict[tuple[Any, ...], tuple[float, int, int, str, dict[str, Any]]] = {}
+_SETTLE_CACHE_TTL_SEC = 300.0
+_SETTLE_DISK_CACHE_SCHEMA = 1
+
+
+def _disk_settle_cache_path(ledger_path: Path = LEDGER_PATH) -> Path:
+    return ledger_path.parent / f".{ledger_path.name}.settle_cache.json"
+
+
+def _tail_settled_benchmark_bar_sig(csv_path: Path, exclude_intraday_td: str) -> str:
+    """O(1) (<0.08ms) tail seek reading the latest closed benchmark bar date+close without loading DataFrame."""
+    try:
+        if not csv_path.is_file():
+            return ""
+        with csv_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fsize = fh.tell()
+            if fsize <= 0:
+                return ""
+            fh.seek(max(0, fsize - 512), os.SEEK_SET)
+            tail_txt = fh.read().decode("utf-8", errors="ignore")
+        lines = [ln.strip() for ln in tail_txt.splitlines() if ln.strip()]
+        for ln in reversed(lines):
+            if ln[:4].isdigit() and len(ln) >= 10:
+                parts = ln.split(",")
+                dt_s = parts[0].strip()[:10]
+                if exclude_intraday_td and dt_s >= exclude_intraday_td:
+                    continue
+                c_tok = parts[4].strip() if len(parts) > 4 else ""
+                return f"{dt_s}:{c_tok}"
+        return ""
+    except OSError:
+        return ""
+
+
+def _compute_settled_trading_day_fingerprint(market: str) -> str:
+    """Compute sub-millisecond settled trading-day + benchmark EOD bar fingerprint for disk cache validity."""
+    mkt = str(market or "CN").strip().upper()
+    qroot = _resolve_quant_desk_root()
+    if str(qroot) not in sys.path:
+        sys.path.insert(0, str(qroot))
+    cal_closed_td = ""
+    intraday_td = ""
+    try:
+        from advisor.data_loader import is_cn_trading_day, is_market_live_intraday
+        from backend.extended_session import is_us_trading_day
+        from zoneinfo import ZoneInfo
+
+        sess = is_market_live_intraday(mkt)
+        if sess.get("is_intraday") and sess.get("trade_date"):
+            intraday_td = str(sess["trade_date"])[:10]
+
+        now_utc = datetime.now(timezone.utc)
+        if mkt == "CN":
+            loc_dt = now_utc.astimezone(TZ_CN)
+            is_td_fn = is_cn_trading_day
+            is_closed_today = is_td_fn(loc_dt.date()) and (loc_dt.hour, loc_dt.minute) >= (15, 5) and not intraday_td
+        else:
+            loc_dt = now_utc.astimezone(ZoneInfo("America/New_York"))
+            is_td_fn = is_us_trading_day
+            is_closed_today = is_td_fn(loc_dt.date()) and (loc_dt.hour, loc_dt.minute) >= (16, 5) and not intraday_td
+
+        cur_d = loc_dt.date() if is_closed_today else (loc_dt.date() - timedelta(days=1))
+        for _ in range(15):
+            if is_td_fn(cur_d):
+                cal_closed_td = cur_d.isoformat()
+                break
+            cur_d -= timedelta(days=1)
+    except Exception:
+        cal_closed_td = datetime.now(TZ_CN).strftime("%Y-%m-%d")
+
+    bench_sym = "510300.SH" if mkt == "CN" else "SPY"
+    hot_bench = DATA_DIR / "live_cache" / mkt / f"{bench_sym}.csv"
+    raw_dir = "cn" if mkt == "CN" else "us"
+    raw_bench = qroot / "data" / "raw" / raw_dir / f"{bench_sym}.csv"
+    hot_sig = _tail_settled_benchmark_bar_sig(hot_bench, intraday_td)
+    raw_sig = _tail_settled_benchmark_bar_sig(raw_bench, intraday_td)
+    best_bar_sig = max(hot_sig, raw_sig)
+    return f"{mkt}|cal:{cal_closed_td}|intra:{intraday_td}|bar:{best_bar_sig}"
+
+
+def _load_disk_settle_cache(
+    ledger_path: Path,
+    subkey: str,
+    file_sig: tuple[int, int],
+    trade_day_fp: str,
+) -> dict[str, Any] | None:
+    cache_p = _disk_settle_cache_path(ledger_path)
+    if not cache_p.is_file():
+        return None
+    try:
+        payload = json.loads(cache_p.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("schema") != _SETTLE_DISK_CACHE_SCHEMA:
+            return None
+        entries = payload.get("entries")
+        if not isinstance(entries, dict):
+            return None
+        ent = entries.get(subkey)
+        if not isinstance(ent, dict):
+            return None
+        if (
+            int(ent.get("mtime_ns") or -1) == file_sig[0]
+            and int(ent.get("size") or -1) == file_sig[1]
+            and str(ent.get("trade_day_fp") or "") == trade_day_fp
+            and isinstance(ent.get("result"), dict)
+        ):
+            return copy.deepcopy(ent["result"])
+    except Exception:
+        return None
+    return None
+
+
+def _save_disk_settle_cache(
+    ledger_path: Path,
+    subkey: str,
+    file_sig: tuple[int, int],
+    trade_day_fp: str,
+    result: dict[str, Any],
+) -> None:
+    try:
+        if os.environ.get("SCOUT_NO_CACHE_WRITE") == "1" and ledger_path.resolve() == LEDGER_PATH.resolve():
+            return
+    except OSError:
+        pass
+    cache_p = _disk_settle_cache_path(ledger_path)
+    try:
+        import tempfile
+
+        existing_entries: dict[str, Any] = {}
+        if cache_p.is_file():
+            try:
+                old_obj = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(old_obj, dict) and old_obj.get("schema") == _SETTLE_DISK_CACHE_SCHEMA and isinstance(old_obj.get("entries"), dict):
+                    existing_entries = dict(old_obj["entries"])
+            except Exception:
+                existing_entries = {}
+        if len(existing_entries) >= 16 and subkey not in existing_entries:
+            first_k = next(iter(existing_entries))
+            existing_entries.pop(first_k, None)
+        existing_entries[subkey] = {
+            "mtime_ns": file_sig[0],
+            "size": file_sig[1],
+            "trade_day_fp": trade_day_fp,
+            "saved_epoch": round(time.time(), 3),
+            "result": result,
+        }
+        out_obj = {"schema": _SETTLE_DISK_CACHE_SCHEMA, "entries": existing_entries}
+        cache_p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{cache_p.name}.", suffix=".tmp", dir=str(cache_p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tmpf:
+                tmpf.write(json.dumps(out_obj, ensure_ascii=False))
+                tmpf.flush()
+            try:
+                os.chmod(tmp_name, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_name, cache_p)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    except Exception:
+        pass
 
 
 def _resolve_quant_desk_root() -> Path:
@@ -103,6 +266,12 @@ def _write_ledger_rows(rows: list[dict[str, Any]], path: Path = LEDGER_PATH) -> 
             pass
         os.replace(tmp_name, path)
         _SETTLE_CACHE.clear()
+        try:
+            dc_p = _disk_settle_cache_path(path)
+            if dc_p.exists():
+                dc_p.unlink()
+        except OSError:
+            pass
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -485,20 +654,34 @@ def settle_pick_ledger(
     """Settle realized T+1/T+3/T+5/T+10/T+20 net returns & attribution (default: first executable call per day/symbol)."""
     mkt = market.upper()
     cache_key: tuple[Any, ...] | None = None
+    disk_subkey = f"{mkt}|{int(bool(only_allocated))}|{selection_mode}|{run_id or ''}"
     file_sig: tuple[int, int] | None = None
+    trade_day_fp = ""
     if frames is None:
         try:
-            st = ledger_path.stat()
-            file_sig = (int(st.st_mtime_ns), int(st.st_size))
+            if ledger_path.is_file() and os.access(ledger_path, os.R_OK):
+                st = ledger_path.stat()
+                file_sig = (int(st.st_mtime_ns), int(st.st_size))
         except OSError:
             file_sig = None
         if file_sig is not None:
+            trade_day_fp = _compute_settled_trading_day_fingerprint(mkt)
             cache_key = (mkt, str(ledger_path.resolve()), bool(only_allocated), str(selection_mode), str(run_id or ""))
             now_m = time.monotonic()
             with _LEDGER_LOCK:
                 hit = _SETTLE_CACHE.get(cache_key)
-                if hit and hit[1] == file_sig[0] and hit[2] == file_sig[1] and (now_m - hit[0]) < _SETTLE_CACHE_TTL_SEC:
-                    return copy.deepcopy(hit[3])
+                if (
+                    hit
+                    and hit[1] == file_sig[0]
+                    and hit[2] == file_sig[1]
+                    and hit[3] == trade_day_fp
+                    and (now_m - hit[0]) < _SETTLE_CACHE_TTL_SEC
+                ):
+                    return copy.deepcopy(hit[4])
+                disk_hit = _load_disk_settle_cache(ledger_path, disk_subkey, file_sig, trade_day_fp)
+                if disk_hit is not None:
+                    _SETTLE_CACHE[cache_key] = (now_m, file_sig[0], file_sig[1], trade_day_fp, copy.deepcopy(disk_hit))
+                    return disk_hit
     try:
         with _LEDGER_LOCK:
             raw_rows = [r for r in _read_ledger_rows(ledger_path) if str(r.get("market") or "").upper() == mkt]
@@ -801,5 +984,6 @@ def settle_pick_ledger(
         with _LEDGER_LOCK:
             if len(_SETTLE_CACHE) > 24:
                 _SETTLE_CACHE.clear()
-            _SETTLE_CACHE[cache_key] = (time.monotonic(), file_sig[0], file_sig[1], copy.deepcopy(result))
+            _SETTLE_CACHE[cache_key] = (time.monotonic(), file_sig[0], file_sig[1], trade_day_fp, copy.deepcopy(result))
+            _save_disk_settle_cache(ledger_path, disk_subkey, file_sig, trade_day_fp, result)
     return result

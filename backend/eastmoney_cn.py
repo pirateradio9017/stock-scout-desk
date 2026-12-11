@@ -878,3 +878,95 @@ def fetch_cn_em_liquidity_snapshot(
             _EM_CACHE[cache_key] = (time.monotonic(), [dict(x) for x in out])
     return out
 
+
+
+def fetch_cn_em_l0_cross_section(
+    *,
+    force: bool = False,
+    allow_network: bool = True,
+    timeout_sec: float = 4.5,
+) -> list[dict[str, Any]]:
+    """Fetch full-market (~5,000+ non-ST A-share) L0 cross-section from Eastmoney with fast timeout & breaker fail-open."""
+    if not allow_network:
+        return []
+    cache_key = "em_l0_full_cross_section"
+    now_mono = time.monotonic()
+    with _EM_LOCK:
+        hit = _EM_CACHE.get(cache_key)
+        if hit and not force and (now_mono - hit[0]) < 120.0:
+            return list(hit[1])
+    if not force and _breaker_is_open():
+        return []
+
+    t_deadline = time.monotonic() + max(1.5, float(timeout_sec))
+    page_size = 200
+    max_pages = 30
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    fs = "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23"
+
+    for pn in range(1, max_pages + 1):
+        if time.monotonic() > t_deadline:
+            break
+        payload = _em_get_json(
+            EM_CLIST_URL,
+            {
+                "pn": pn,
+                "pz": page_size,
+                "po": 1,
+                "np": 1,
+                "fltt": 2,
+                "invt": 2,
+                "fid": "f6",
+                "fs": fs,
+                "fields": "f12,f13,f14,f2,f3,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23",
+            },
+            force=force if pn == 1 else False,
+        )
+        if payload is None:
+            break
+        diff = ((payload.get("data") or {}).get("diff")) or []
+        if not diff:
+            break
+        for row in diff:
+            name = str(row.get("f14") or "").strip()
+            if not name or is_st_or_junk_name(name):
+                continue
+            sym = normalize_em_symbol(str(row.get("f12") or ""), row.get("f13"))
+            if not sym or sym in seen:
+                continue
+            px = _safe_float(row.get("f2"))
+            prev_c = _safe_float(row.get("f18"))
+            if px is None or px <= 0 or prev_c is None or prev_c <= 0:
+                continue
+            turn_cny = _safe_float(row.get("f6")) or 0.0
+            tcap_cny = _safe_float(row.get("f20")) or 0.0
+            fcap_cny = _safe_float(row.get("f21")) or 0.0
+            seen.add(sym)
+            out.append(
+                {
+                    "symbol": sym,
+                    "name": name,
+                    "price": round(px, 3),
+                    "prev_close": round(prev_c, 3),
+                    "open": _safe_float(row.get("f17")) or px,
+                    "high": _safe_float(row.get("f15")) or px,
+                    "low": _safe_float(row.get("f16")) or px,
+                    "chg_pct": _safe_float(row.get("f3")),
+                    "turnover_yi": round(turn_cny / 1e8, 4) if turn_cny > 0 else 0.0,
+                    "turnover_rate_pct": _safe_float(row.get("f8")) or 0.0,
+                    "vol_ratio": _safe_float(row.get("f10")) or 0.0,
+                    "pe_dyn": _safe_float(row.get("f9")),
+                    "pb": _safe_float(row.get("f23")),
+                    "total_cap_yi": round(tcap_cny / 1e8, 2) if tcap_cny > 0 else 0.0,
+                    "float_cap_yi": round(fcap_cny / 1e8, 2) if fcap_cny > 0 else 0.0,
+                    "source": "EASTMONEY_L0",
+                }
+            )
+        if len(diff) < page_size // 2:
+            break
+
+    if len(out) >= 2000:
+        with _EM_LOCK:
+            _EM_CACHE[cache_key] = (time.monotonic(), list(out))
+    return out

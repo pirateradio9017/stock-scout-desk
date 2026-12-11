@@ -47,7 +47,12 @@ def _ensure_paths() -> None:
 
 _ensure_paths()
 
-from advisor.advanced_signals import assess_market_regime, compute_rrg_quadrant  # noqa: E402
+from advisor.advanced_signals import assess_market_regime  # noqa: E402
+from backend.cn_l0_snapshot import (  # noqa: E402
+    fetch_cn_l0_snapshot_and_thermometer,
+    get_cached_cn_l0_thermometer,
+)
+from backend.strategy_pods import build_sector_rrg_map_from_frames  # noqa: E402
 from advisor.data_loader import (  # noqa: E402
     CN_CLUSTER_FALLBACK_ETF,
     CN_CLUSTER_TO_ETF,
@@ -97,6 +102,8 @@ class CNUniverseWarmCache:
         self.warmed_at: float = 0.0
         self.last_spot_map: dict[str, dict[str, Any]] = {}
         self.last_spot_ts: float = 0.0
+        self.last_l0_thermometer: dict[str, Any] = {}
+        self.last_l1_promotion_audit: dict[str, Any] = {}
 
     def is_warm(self, today_str: str | None = None) -> bool:
         with self._lock:
@@ -320,18 +327,15 @@ class CNUniverseWarmCache:
         bench_df = self.get_overlaid_frame("510300.SH", spot_map)
         if bench_df is None or bench_df.empty:
             return {}
-        bench_s = bench_df.set_index("date_str")["close"]
         all_proxy_etfs = sorted(set(CN_CLUSTER_TO_ETF.values()) | set(CN_CLUSTER_FALLBACK_ETF.values()))
-        rrg_map: dict[str, dict[str, Any]] = {}
+        overlaid_etf_frames: dict[str, pd.DataFrame] = {"510300.SH": bench_df}
         for etf_sym in all_proxy_etfs:
             if etf_sym == "510300.SH":
                 continue
             ef = self.get_overlaid_frame(etf_sym, spot_map)
             if ef is not None and not ef.empty:
-                try:
-                    rrg_map[etf_sym] = compute_rrg_quadrant(ef.set_index("date_str")["close"], bench_s)
-                except Exception:
-                    pass
+                overlaid_etf_frames[etf_sym] = ef
+        rrg_map = build_sector_rrg_map_from_frames(overlaid_etf_frames, all_proxy_etfs, "510300.SH")
         with self._lock:
             self.rrg_by_etf = dict(rrg_map)
             self.rrg_ts = time.monotonic()
@@ -579,8 +583,12 @@ def build_cn_tape_reasoning(
         if (alloc_pct is not None and target_pct is not None)
         else (f"仓位控制在 ≤{target_pct:.0f}%" if target_pct is not None else "轻仓控节奏")
     )
+    is_crowded = bool(sent.get("sentiment_crowded") or sent_lv == "OVERHEAT" or rdet.get("cn_sentiment_crowded"))
     if track_mode in {"DEFENSIVE_SHELTER", "DEFENSE_TRACK"} or is_defensive:
         exec_core = f"应对纪律：{pos_clause}，优先红利、国债、黄金防守底仓，只做核心标的回踩低吸、严禁追突破。"
+    elif is_crowded:
+        crowd_rsn = str(sent.get("sentiment_crowded_reason") or "L0全市场情绪/主线拥挤度过热").strip()
+        exec_core = f"应对纪律：{pos_clause}，{crowd_rsn}已触发过热冻结门控（暂停追涨豁免），仅限买区内回踩低吸。"
     elif is_offense:
         exec_core = f"应对纪律：{pos_clause}，聚焦未拥挤领涨主线与机构承接龙头，回踩买区介入、破止损果断执行。"
     else:
@@ -709,8 +717,9 @@ def refresh_cn_live_pulse(
     spot_map: dict[str, dict[str, Any]] = {}
     cn_weather: dict[str, Any] = {}
     session_rot: dict[str, Any] | None = None
+    l0_thermometer: dict[str, Any] = {}
 
-    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="cn_l1_pulse")
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cn_l1_pulse")
     try:
         f_spot = (
             pool.submit(_CN_CACHE.fetch_fresh_spots, max_age_sec=15.0 if force else 45.0, force=force)
@@ -719,6 +728,12 @@ def refresh_cn_live_pulse(
         )
         f_weather = pool.submit(fetch_cn_market_weather, force=force)
         f_rot = pool.submit(fetch_cn_session_rotation, force=force)
+        f_l0 = pool.submit(
+            fetch_cn_l0_snapshot_and_thermometer,
+            force=False,
+            allow_network=True,
+            timeout_sec=7.0,
+        )
         if f_spot is not None:
             try:
                 spot_map = f_spot.result(timeout=6.0) or {}
@@ -732,8 +747,33 @@ def refresh_cn_live_pulse(
             session_rot = f_rot.result(timeout=6.0)
         except Exception:
             session_rot = None
+        try:
+            l0_got = f_l0.result(timeout=7.2)
+            l0_thermometer = dict(l0_got[0]) if isinstance(l0_got, tuple) and isinstance(l0_got[0], dict) else {}
+        except Exception:
+            l0_thermometer = get_cached_cn_l0_thermometer() or {}
     finally:
         pool.shutdown(wait=False, cancel_futures=False)
+
+    if l0_thermometer.get("available"):
+        base_sent = dict(cn_weather.get("cn_sentiment") or {}) if isinstance(cn_weather.get("cn_sentiment"), dict) else {}
+        merged_sent = {
+            **base_sent,
+            **{k: v for k, v in l0_thermometer.items() if k != "sector_crowding_map" and v is not None},
+        }
+        if base_sent.get("prev_zt_avg_chg_pct") is not None:
+            merged_sent["prev_zt_avg_chg_pct"] = base_sent["prev_zt_avg_chg_pct"]
+        if base_sent.get("prev_zt_count") is not None:
+            merged_sent["prev_zt_count"] = base_sent["prev_zt_count"]
+        if base_sent.get("max_board_height") is not None:
+            merged_sent["max_board_height"] = base_sent["max_board_height"]
+        cn_weather = dict(cn_weather)
+        cn_weather["available"] = True
+        cn_weather["cn_sentiment"] = merged_sent
+        if cn_weather.get("cn_total_turnover_yi") is None and l0_thermometer.get("total_turnover_yi"):
+            cn_weather["cn_total_turnover_yi"] = l0_thermometer["total_turnover_yi"]
+        with _CN_CACHE._lock:
+            _CN_CACHE.last_l0_thermometer = dict(l0_thermometer)
 
     # Compute live real-time breadth & market climate score across all ~1,025 symbols (<5ms when warm!)
     b_bbi, b_ma50, breadth_n = _CN_CACHE.compute_live_breadth(spot_map, bench_sym="510300.SH") if (cache_ready and spot_map) else (0.5, 0.5, 0)
@@ -802,6 +842,9 @@ def refresh_cn_live_pulse(
             ):
                 if cn_weather.get(wk) is not None:
                     rdet[wk] = cn_weather[wk]
+            sent_live = cn_weather.get("cn_sentiment") if isinstance(cn_weather.get("cn_sentiment"), dict) else {}
+            if sent_live.get("sentiment_crowded") is not None:
+                rdet["cn_sentiment_crowded"] = bool(sent_live.get("sentiment_crowded"))
         except Exception:
             regime_live = {}
 
@@ -840,6 +883,7 @@ def refresh_cn_live_pulse(
         "radar_interval_sec": int(CN_RADAR_INTERVAL_SEC),
         "regime": regime_live if regime_live else None,
         "cn_weather": cn_weather if cn_weather.get("available") else None,
+        "cn_l0_thermometer": l0_thermometer if l0_thermometer.get("available") else None,
         "session_rotation": session_rot if (isinstance(session_rot, dict) and session_rot.get("active")) else None,
         "cn_tape_reasoning": cn_tape_reasoning,
     }

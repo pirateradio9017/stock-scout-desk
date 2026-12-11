@@ -342,6 +342,108 @@ def compute_sector_rrg_snapshot(
     return results
 
 
+def build_sector_rrg_map_from_frames(
+    frames: Mapping[str, pd.DataFrame],
+    etf_symbols: Iterable[str],
+    bench_sym: str,
+    *,
+    short_win: int = 10,
+    long_win: int = 40,
+) -> dict[str, dict[str, Any]]:
+    """Adapter computing date-aligned sector ETF RRG dicts via `compute_sector_rrg_snapshot`.
+
+    Preserves `pod_quadrant` (including `IMPROVING_CROSS`) for Strategy Pods while keeping
+    `quadrant` 4-state compatible (`IMPROVING` for `IMPROVING_CROSS`) for legacy playbook scoring.
+    """
+    bench_df = frames.get(bench_sym)
+    if bench_df is None or bench_df.empty or "close" not in bench_df.columns:
+        return {}
+    min_len = long_win + short_win + 5
+    if len(bench_df) < min_len:
+        return {}
+
+    has_bench_dates = "date_str" in bench_df.columns
+    if has_bench_dates:
+        bench_ser = pd.to_numeric(
+            bench_df.drop_duplicates(subset=["date_str"], keep="last").set_index("date_str")["close"],
+            errors="coerce",
+        ).dropna()
+    else:
+        bench_ser = pd.to_numeric(bench_df["close"], errors="coerce").dropna()
+    if len(bench_ser) < min_len:
+        return {}
+
+    bench_arr = bench_ser.to_numpy(dtype=np.float64, copy=False)
+    bench_idx = bench_ser.index
+    same_grid_closes: dict[str, np.ndarray] = {}
+    custom_aligned: list[tuple[str, np.ndarray, np.ndarray]] = []
+
+    for raw_sym in etf_symbols:
+        etf_sym = str(raw_sym or "").strip().upper()
+        if not etf_sym or etf_sym == bench_sym:
+            continue
+        ef = frames.get(etf_sym)
+        if ef is None or ef.empty or "close" not in ef.columns or len(ef) < min_len:
+            continue
+        if has_bench_dates and "date_str" in ef.columns:
+            ef_ser = pd.to_numeric(
+                ef.drop_duplicates(subset=["date_str"], keep="last").set_index("date_str")["close"],
+                errors="coerce",
+            ).dropna()
+            m = min(len(ef_ser), len(bench_ser))
+            if m >= min_len and ef_ser.index[-m:].equals(bench_idx[-m:]):
+                same_grid_closes[etf_sym] = ef_ser.to_numpy(dtype=np.float64, copy=False)[-m:]
+            else:
+                s_al, b_al = ef_ser.align(bench_ser, join="inner")
+                if len(s_al) >= min_len:
+                    custom_aligned.append(
+                        (
+                            etf_sym,
+                            s_al.to_numpy(dtype=np.float64, copy=False),
+                            b_al.to_numpy(dtype=np.float64, copy=False),
+                        )
+                    )
+        else:
+            ef_arr = pd.to_numeric(ef["close"], errors="coerce").dropna().to_numpy(dtype=np.float64, copy=False)
+            if len(ef_arr) >= min_len:
+                same_grid_closes[etf_sym] = ef_arr
+
+    out: dict[str, dict[str, Any]] = {}
+    if same_grid_closes:
+        snap_batch = compute_sector_rrg_snapshot(
+            same_grid_closes,
+            bench_arr,
+            short_win=short_win,
+            long_win=long_win,
+        )
+        for k_sym, (p_quad, r_rat, r_mom) in snap_batch.items():
+            compat_q = "IMPROVING" if p_quad == "IMPROVING_CROSS" else p_quad
+            out[k_sym] = {
+                "quadrant": compat_q,
+                "pod_quadrant": p_quad,
+                "rs_ratio": r_rat,
+                "rs_momentum": r_mom,
+            }
+
+    for k_sym, s_arr, b_arr in custom_aligned:
+        snap_one = compute_sector_rrg_snapshot(
+            {k_sym: s_arr},
+            b_arr,
+            short_win=short_win,
+            long_win=long_win,
+        )
+        if k_sym in snap_one:
+            p_quad, r_rat, r_mom = snap_one[k_sym]
+            compat_q = "IMPROVING" if p_quad == "IMPROVING_CROSS" else p_quad
+            out[k_sym] = {
+                "quadrant": compat_q,
+                "pod_quadrant": p_quad,
+                "rs_ratio": r_rat,
+                "rs_momentum": r_mom,
+            }
+    return out
+
+
 # ============================================================================
 # 2. US Orthogonal Strategy Pods (3 Pods)
 # ============================================================================
@@ -868,8 +970,8 @@ def eval_cn_lock_left_peak(
         pod_score=score,
         last_close=round(last_c, 4),
         buy_zone_low=round(left_peak_px * 0.985, 4),
-        buy_zone_high=round(max(left_peak_px * 1.02, last_c * 1.01), 4),
-        chase_allowed=False,
+        buy_zone_high=round(left_peak_px * 1.022, 4),
+        chase_allowed=bool(last_c <= left_peak_px * 1.045),
         exit_contract=ExitContract(
             stop_price=round(left_peak_px * 0.965, 4),
             stop_rule="有效跌回左峰颈线下方3.5%锁仓逻辑证伪",
@@ -1124,7 +1226,12 @@ def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> Symb
     liq_pct = _scale_unit_or_pct_rank(raw_liq, default=60.0)
 
     rrg_obj = ev.get("rrg") if isinstance(ev.get("rrg"), Mapping) else {}
-    raw_quad = str(rrg_obj.get("quadrant") or ev.get("rrg_quadrant") or "LEADING").upper()
+    raw_quad = str(
+        rrg_obj.get("pod_quadrant")
+        or rrg_obj.get("quadrant")
+        or ev.get("rrg_quadrant")
+        or "LEADING"
+    ).upper()
     rs_mom = float(rrg_obj.get("rs_momentum") or 100.0)
     if raw_quad == "LEADING":
         rrg_quad: RRGQuadrant = "LEADING"
@@ -1203,10 +1310,12 @@ def evaluate_and_attach_pod_contract(
     df: pd.DataFrame | Mapping[str, Any] | None,
     *,
     market: str,
+    sentiment_crowded: bool = False,
 ) -> PodSignal | None:
     """
     Production SSOT hook called in BOTH `picks_engine.py` (pre-shortlist universe pass)
     AND `engine.py` (`analyze_stock` single-stock diagnosis).
+    Enforces `sentiment_crowded` overheat chase-exemption freeze identically to `route_orthogonal_pods`.
     """
     if df is None:
         return None
@@ -1216,6 +1325,20 @@ def evaluate_and_attach_pod_contract(
     sigs = evaluate_symbol_pods(df, meta)
     if not sigs:
         return None
+    crowded_active = bool(sentiment_crowded or ev.get("sentiment_crowded"))
+    if crowded_active:
+        kept_sigs: list[PodSignal] = []
+        for s_item in sigs:
+            if s_item.chase_allowed:
+                s_item = replace(s_item, chase_allowed=False)
+                if not s_item.in_buy_zone:
+                    continue
+            kept_sigs.append(s_item)
+        if not kept_sigs:
+            ev["pod_overheat_frozen"] = True
+            ev.pop("strategy_pod", None)
+            return None
+        sigs = kept_sigs
     merged = merge_symbol_pod_signals(sigs)
     payload = serialize_pod_signal(merged)
     ev["strategy_pod"] = payload

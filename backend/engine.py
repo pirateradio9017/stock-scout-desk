@@ -57,7 +57,6 @@ if str(QUANT_DESK_ROOT) not in sys.path:
 from advisor.advanced_signals import (  # noqa: E402
     assess_market_regime,
     build_symbol_feature_frame,
-    compute_rrg_quadrant,
 )
 from advisor.data_loader import (  # noqa: E402
     CN_CLUSTER_FALLBACK_ETF,
@@ -82,7 +81,11 @@ from advisor.playbooks import (  # noqa: E402
     evaluate_stock_fusion,
     load_calibration_weights,
 )
-from backend.strategy_pods import evaluate_and_attach_pod_contract  # noqa: E402
+from backend.cn_l0_snapshot import get_cached_cn_l0_thermometer  # noqa: E402
+from backend.strategy_pods import (  # noqa: E402
+    compute_sector_rrg_snapshot,
+    evaluate_and_attach_pod_contract,
+)
 from backend.conviction_engine import (  # noqa: E402
     CATEGORY_LABELS,
     build_buyer_catalyst_and_plan,
@@ -164,11 +167,34 @@ REGIME_SHORT_CN: dict[str, str] = {
 
 RRG_SHORT_CN: dict[str, str] = {
     "LEADING": "领涨",
+    "IMPROVING_CROSS": "改善转强",
     "IMPROVING": "改善",
     "WEAKENING": "转弱",
     "LAGGING": "落后",
     "NEUTRAL": "中性",
 }
+
+
+def compute_rrg_quadrant(sec_close: pd.Series, bench_close: pd.Series) -> dict[str, Any]:
+    """Compute date-aligned sector RRG quadrant via `strategy_pods.compute_sector_rrg_snapshot`."""
+    s_ser = pd.to_numeric(sec_close, errors="coerce").dropna()
+    b_ser = pd.to_numeric(bench_close, errors="coerce").dropna()
+    s_ser = s_ser[~s_ser.index.duplicated(keep="last")]
+    b_ser = b_ser[~b_ser.index.duplicated(keep="last")]
+    s_al, b_al = s_ser.align(b_ser, join="inner")
+    snap = compute_sector_rrg_snapshot(
+        {"SECTOR": s_al.to_numpy(dtype=np.float64, copy=False)},
+        b_al.to_numpy(dtype=np.float64, copy=False),
+    )
+    if "SECTOR" in snap:
+        p_quad, r_rat, r_mom = snap["SECTOR"]
+        return {
+            "quadrant": "IMPROVING" if p_quad == "IMPROVING_CROSS" else p_quad,
+            "pod_quadrant": p_quad,
+            "rs_ratio": r_rat,
+            "rs_momentum": r_mom,
+        }
+    return {"rs_ratio": 100.0, "rs_momentum": 100.0, "quadrant": "NEUTRAL"}
 
 SMC_SHORT_CN: dict[str, str] = {
     "BULL_HH_HL": "多头抬升(HH/HL)",
@@ -2934,7 +2960,10 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
                 if sec_df is not None and not sec_df.empty:
                     etf_proxy = fb_etf
             if sec_df is not None and not sec_df.empty:
-                rrg_calc = compute_rrg_quadrant(sec_df.set_index("date_str")["close"], bench_df.set_index("date_str")["close"])
+                rrg_calc = compute_rrg_quadrant(
+                    sec_df.set_index("date_str")["close"],
+                    bench_df.set_index("date_str")["close"],
+                )
                 rrg = {**rrg_calc, "proxy_etf": etf_proxy}
 
         b_bbi, b_ma50, b_src, hyg_ok = _read_latest_market_context(market)
@@ -2985,6 +3014,20 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
                     merged_cn_macro["cn_total_turnover_yi"] = cached_w["cn_total_turnover_yi"]
                 if cached_w.get("cn_sentiment"):
                     merged_cn_macro["cn_sentiment"] = cached_w["cn_sentiment"]
+            l0_cached = get_cached_cn_l0_thermometer() if os.environ.get("SCOUT_NO_CACHE_WRITE") != "1" else None
+            if isinstance(l0_cached, dict) and l0_cached.get("available"):
+                base_s_single = dict(merged_cn_macro.get("cn_sentiment") or {}) if isinstance(merged_cn_macro.get("cn_sentiment"), dict) else {}
+                merged_s_single = {
+                    **base_s_single,
+                    **{k: v for k, v in l0_cached.items() if k != "sector_crowding_map" and v is not None},
+                }
+                if base_s_single.get("prev_zt_avg_chg_pct") is not None:
+                    merged_s_single["prev_zt_avg_chg_pct"] = base_s_single["prev_zt_avg_chg_pct"]
+                merged_cn_macro["cn_sentiment"] = merged_s_single
+                merged_cn_macro["cn_sentiment_crowded"] = bool(merged_s_single.get("sentiment_crowded"))
+                l0_cm = l0_cached.get("sector_crowding_map")
+                if cn_crowd_pct_single is None and isinstance(l0_cm, dict) and isinstance(l0_cm.get(cluster), dict):
+                    cn_crowd_pct_single = _safe_float(l0_cm[cluster].get("crowding_pct"))
             macro_info = merged_cn_macro
             if meta.get("asset_class", "equity") == "equity":
                 sb_sym = resolve_cn_style_benchmark(sym, cluster)
@@ -3202,7 +3245,24 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
             for _rk in ("full_universe_rs_pct_rank", "rs_pct_rank", "liquidity_pct_rank"):
                 if diag.get(_rk) is None and snap_ssot_for_pod.get(_rk) is not None:
                     diag[_rk] = snap_ssot_for_pod[_rk]
-        evaluate_and_attach_pod_contract(diag, df_1d, market=market)
+        reg_det_single = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
+        sent_single_obj = reg_det_single.get("cn_sentiment") if isinstance(reg_det_single.get("cn_sentiment"), dict) else {}
+        single_sentiment_crowded = bool(
+            market == "CN"
+            and (
+                reg_det_single.get("cn_sentiment_crowded")
+                or macro_info.get("cn_sentiment_crowded")
+                or sent_single_obj.get("sentiment_crowded")
+            )
+        )
+        if single_sentiment_crowded:
+            reg_det_single["cn_sentiment_crowded"] = True
+        evaluate_and_attach_pod_contract(
+            diag,
+            df_1d,
+            market=market,
+            sentiment_crowded=single_sentiment_crowded,
+        )
         if diag.get("strategy_pod") is None and isinstance(snap_ssot_for_pod, dict) and isinstance(snap_ssot_for_pod.get("strategy_pod"), dict):
             diag["strategy_pod"] = snap_ssot_for_pod["strategy_pod"]
         conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(

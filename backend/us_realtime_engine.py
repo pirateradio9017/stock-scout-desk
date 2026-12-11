@@ -50,7 +50,8 @@ def _ensure_paths() -> None:
 
 _ensure_paths()
 
-from advisor.advanced_signals import assess_market_regime, compute_rrg_quadrant  # noqa: E402
+from advisor.advanced_signals import assess_market_regime  # noqa: E402
+from backend.strategy_pods import build_sector_rrg_map_from_frames  # noqa: E402
 from advisor.data_loader import (  # noqa: E402
     US_CLUSTER_FALLBACK_ETF,
     US_CLUSTER_TO_ETF,
@@ -829,18 +830,15 @@ class USUniverseWarmCache:
         bench_df = self.get_overlaid_frame("SPY", spot_map)
         if bench_df is None or bench_df.empty:
             return {}
-        bench_s = bench_df.set_index("date_str")["close"]
         all_proxy_etfs = sorted(set(US_CLUSTER_TO_ETF.values()) | set(US_CLUSTER_FALLBACK_ETF.values()))
-        rrg_map: dict[str, dict[str, Any]] = {}
+        overlaid_etf_frames: dict[str, pd.DataFrame] = {"SPY": bench_df}
         for etf_sym in all_proxy_etfs:
             if etf_sym == "SPY":
                 continue
             ef = self.get_overlaid_frame(etf_sym, spot_map)
             if ef is not None and not ef.empty:
-                try:
-                    rrg_map[etf_sym] = compute_rrg_quadrant(ef.set_index("date_str")["close"], bench_s)
-                except Exception:
-                    pass
+                overlaid_etf_frames[etf_sym] = ef
+        rrg_map = build_sector_rrg_map_from_frames(overlaid_etf_frames, all_proxy_etfs, "SPY")
         with self._lock:
             self.rrg_by_etf = dict(rrg_map)
             self.rrg_ts = time.monotonic()

@@ -72,7 +72,17 @@ from advisor.playbooks import (  # noqa: E402
     evaluate_stock_fusion,
     load_calibration_weights,
 )
-from backend.strategy_pods import evaluate_and_attach_pod_contract  # noqa: E402
+from backend.cn_l0_snapshot import (  # noqa: E402
+    fetch_cn_l0_snapshot_and_thermometer,
+    get_cached_cn_l0_thermometer,
+)
+from backend.strategy_pods import (  # noqa: E402
+    adapt_to_scout_ssot_payload,
+    build_sector_rrg_map_from_frames,
+    build_symbol_meta_from_eval_item,
+    evaluate_and_attach_pod_contract,
+    route_orthogonal_pods,
+)
 from backend.conviction_engine import (  # noqa: E402
     CATEGORY_LABELS,
     allocate_portfolio_positions,
@@ -484,7 +494,7 @@ def get_picks_run_status(market: str | None = None) -> dict[str, Any]:
         return {"US": _clean_item("US"), "CN": _clean_item("CN")}
 
 
-_RRG_BRACKET_RE = re.compile(r"RRG\s*\[(LEADING|IMPROVING|WEAKENING|LAGGING|NEUTRAL)\](\s*象限)?")
+_RRG_BRACKET_RE = re.compile(r"RRG\s*\[(LEADING|IMPROVING_CROSS|IMPROVING|WEAKENING|LAGGING|NEUTRAL)\](\s*象限)?")
 _RAW_SMC_ENUM_RE = re.compile(
     r"\b(" + "|".join(re.escape(k) for k in SMC_SHORT_CN.keys() if "_" in k) + r")\b"
 )
@@ -844,6 +854,8 @@ def _build_quant_strategy_summary(
     regime_info: dict[str, Any],
     portfolio_meta: dict[str, Any],
     items: list[dict[str, Any]],
+    *,
+    orthogonal_pod_routing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Summarize Wave 1-4 strategy fusion telemetry across surfaced picks."""
     det = (regime_info or {}).get("details") or {}
@@ -882,6 +894,14 @@ def _build_quant_strategy_summary(
         "vol_target_scalar": sh.get("vol_target_scalar"),
         "portfolio_vol_eff_ann": sh.get("portfolio_vol_eff_ann"),
         "cppi_scale": cppi.get("scale", 1.0),
+        "sentiment_crowded": bool(
+            det.get("cn_sentiment_crowded")
+            or (isinstance(det.get("cn_sentiment"), dict) and det["cn_sentiment"].get("sentiment_crowded"))
+        ),
+        "sentiment_crowded_reason": str(
+            (det.get("cn_sentiment") or {}).get("sentiment_crowded_reason") or ""
+        ) if isinstance(det.get("cn_sentiment"), dict) else "",
+        "orthogonal_pod_seats": int((orthogonal_pod_routing or {}).get("allocated_seat_count") or 0),
     }
 
 
@@ -1458,6 +1478,13 @@ def _resolve_production_regime_router(
 ) -> dict[str, Any]:
     det = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
     freeze = bool(mkt_u == "CN" and det.get("cn_sentiment_freeze"))
+    crowded = bool(
+        mkt_u == "CN"
+        and (
+            det.get("cn_sentiment_crowded")
+            or (isinstance(det.get("cn_sentiment"), dict) and det["cn_sentiment"].get("sentiment_crowded"))
+        )
+    )
     existing = regime_info.get("regime_router")
     if isinstance(existing, dict) and existing.get("regime_state") in {"RISK_ON", "NEUTRAL", "RISK_OFF"}:
         if freeze and existing.get("regime_state") != "RISK_OFF":
@@ -1467,6 +1494,13 @@ def _resolve_production_regime_router(
                 "track_a_ratio": 0.0,
                 "track_b_ratio": 1.0,
                 "allow_chase_exemption": False,
+                "sentiment_crowded": crowded,
+            }
+        if crowded and existing.get("allow_chase_exemption"):
+            return {
+                **existing,
+                "allow_chase_exemption": False,
+                "sentiment_crowded": True,
             }
         return existing
 
@@ -1483,7 +1517,8 @@ def _resolve_production_regime_router(
         "regime_state": state,
         "track_a_ratio": q["track_a_ratio"],
         "track_b_ratio": q["track_b_ratio"],
-        "allow_chase_exemption": q["allow_chase_exemption"],
+        "allow_chase_exemption": False if crowded else q["allow_chase_exemption"],
+        "sentiment_crowded": crowded,
     }
 
 
@@ -1543,6 +1578,13 @@ def _route_production_dual_track_portfolio(
     det = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
     track_mode = str(det.get("cn_track_mode") or "BALANCED_SELECTIVE")
     sentiment_freeze = bool(mkt_u == "CN" and det.get("cn_sentiment_freeze"))
+    sentiment_crowded = bool(
+        mkt_u == "CN"
+        and (
+            det.get("cn_sentiment_crowded")
+            or (isinstance(det.get("cn_sentiment"), dict) and det["cn_sentiment"].get("sentiment_crowded"))
+        )
+    )
     amt_ratio = det.get("cn_amt_ratio")
     liq_shrink = bool(mkt_u == "CN" and amt_ratio is not None and float(amt_ratio) < 0.90)
     req_date = str(latest_market_date or "")[:10]
@@ -1594,9 +1636,25 @@ def _route_production_dual_track_portfolio(
         if is_imminent_earnings_gate(cand.get("event_risk"), max_days=2):
             continue
         dt_c = cand.get("dual_track") if isinstance(cand.get("dual_track"), dict) else {}
-        chase_exempt = bool(reg_state == "RISK_ON" and dt_c.get("chase_exemption_active") and not dt_c.get("exceeds_chase_redline"))
+        chase_exempt = bool(
+            not sentiment_crowded
+            and reg_state == "RISK_ON"
+            and dt_c.get("chase_exemption_active")
+            and not dt_c.get("exceeds_chase_redline")
+        )
         if not chase_exempt and (is_single_day_chase_gated(cand, mkt_u) or is_multi_day_chase_gated(cand, mkt_u)):
             continue
+        if sentiment_crowded and not is_def_etf:
+            if cand.get("pod_overheat_frozen"):
+                continue
+            sp_c = cand.get("strategy_pod")
+            if isinstance(sp_c, dict) and not bool(sp_c.get("in_buy_zone", True)):
+                continue
+            tp_c = cand.get("trade_plan") if isinstance(cand.get("trade_plan"), dict) else {}
+            cur_px_c = float(tp_c.get("price") or 0.0)
+            buy_hi_c = float(tp_c.get("ideal_buy_high") or 0.0)
+            if cur_px_c > 0 and buy_hi_c > 0 and cur_px_c > buy_hi_c * 1.005:
+                continue
         if sentiment_freeze:
             is_def = bool(cand.get("category") == "hedge" or sym_cu in _DEFENSIVE_HEDGE_ETFS)
             if not is_def:
@@ -1631,6 +1689,7 @@ def _route_production_dual_track_portfolio(
         **router_meta,
         "track_mode": eff_track_mode,
         "sentiment_freeze": sentiment_freeze,
+        "sentiment_crowded": sentiment_crowded,
         "liquidity_shrink": liq_shrink,
         "offense_count": off_cnt,
         "defense_count": def_cnt,
@@ -1674,6 +1733,13 @@ def _apply_pre_shortlist_regime_and_dual_track(
         cn_amt_ratio=reg_det.get("cn_amt_ratio"),
         vix=reg_det.get("vix"),
     )
+    cn_sentiment_crowded = bool(
+        mkt_u == "CN"
+        and (
+            reg_det.get("cn_sentiment_crowded")
+            or (isinstance(sent_d, dict) and sent_d.get("sentiment_crowded"))
+        )
+    )
     if mkt_u == "CN" and reg_det.get("cn_sentiment_freeze"):
         router_res = {
             **router_res,
@@ -1681,11 +1747,53 @@ def _apply_pre_shortlist_regime_and_dual_track(
             "track_a_ratio": 0.0,
             "track_b_ratio": 1.0,
             "allow_chase_exemption": False,
+            "sentiment_crowded": cn_sentiment_crowded,
+        }
+    elif cn_sentiment_crowded:
+        reg_det["cn_sentiment_crowded"] = True
+        router_res = {
+            **router_res,
+            "allow_chase_exemption": False,
+            "sentiment_crowded": True,
         }
     if isinstance(raw.get("regime"), dict):
         raw["regime"]["regime_router"] = router_res
         raw["regime"]["regime_state"] = router_res["regime_state"]
 
+    # Recompute sector ETF RRG quadrants via `compute_sector_rrg_snapshot` (includes `IMPROVING_CROSS`)
+    bench_sym_rrg = "SPY" if mkt_u == "US" else "510300.SH"
+    proxy_etfs: set[str] = set()
+    for ev_r in all_evaluated:
+        rrg_ev = ev_r.get("rrg")
+        if isinstance(rrg_ev, dict) and rrg_ev.get("proxy_etf"):
+            proxy_etfs.add(str(rrg_ev["proxy_etf"]).upper())
+        if str(ev_r.get("asset_class") or "").lower() == "etf" and ev_r.get("symbol"):
+            proxy_etfs.add(str(ev_r["symbol"]).upper())
+    for r_top in (raw.get("rrg_top") or []):
+        if isinstance(r_top, dict) and r_top.get("etf"):
+            proxy_etfs.add(str(r_top["etf"]).upper())
+    pod_rrg_map = build_sector_rrg_map_from_frames(frames_d, proxy_etfs, bench_sym_rrg)
+    if pod_rrg_map and isinstance(raw.get("rrg_top"), list):
+        updated_rrg_top: list[dict[str, Any]] = []
+        for r_top in raw["rrg_top"]:
+            if isinstance(r_top, dict):
+                etf_k = str(r_top.get("etf") or "").upper()
+                if etf_k in pod_rrg_map:
+                    updated_rrg_top.append({**r_top, **pod_rrg_map[etf_k]})
+                else:
+                    updated_rrg_top.append(r_top)
+        updated_rrg_top.sort(
+            key=lambda x: (
+                x.get("quadrant") == "LEADING",
+                x.get("pod_quadrant") == "IMPROVING_CROSS",
+                x.get("quadrant") == "IMPROVING",
+                float(x.get("rs_ratio") or 100.0) + float(x.get("rs_momentum") or 100.0),
+            ),
+            reverse=True,
+        )
+        raw["rrg_top"] = updated_rrg_top
+
+    l0_crowd_override = raw.get("_l0_sector_crowding_map") if isinstance(raw.get("_l0_sector_crowding_map"), dict) else {}
     vis_map_all = compute_liquidity_visibility_metrics(mkt_u, all_evaluated, frames=frames_d)
     rs_ranks_all = compute_cross_section_rs_ranks(all_evaluated)
     pool_sz = len(all_evaluated)
@@ -1693,8 +1801,21 @@ def _apply_pre_shortlist_regime_and_dual_track(
 
     track_a_cands: list[dict[str, Any]] = []
     track_b_cands: list[dict[str, Any]] = []
+    pod_signals_pool: list[Any] = []
+    pod_meta_map: dict[str, Any] = {}
     for ev in all_evaluated:
         su = str(ev.get("symbol") or "").upper()
+        rrg_cur = ev.get("rrg") if isinstance(ev.get("rrg"), dict) else {}
+        p_etf = str(rrg_cur.get("proxy_etf") or (su if str(ev.get("asset_class") or "").lower() == "etf" else "")).upper()
+        if p_etf and p_etf in pod_rrg_map:
+            ev["rrg"] = {**rrg_cur, **pod_rrg_map[p_etf], "proxy_etf": p_etf}
+        if mkt_u == "CN" and l0_crowd_override:
+            cl_ev = str(ev.get("cluster") or "")
+            if cl_ev in l0_crowd_override and isinstance(l0_crowd_override[cl_ev], dict):
+                l0_cp = l0_crowd_override[cl_ev].get("crowding_pct")
+                if l0_cp is not None:
+                    ev["sector_crowding_pct"] = float(l0_cp)
+                    ev["sector_turnover_share_pct"] = l0_crowd_override[cl_ev].get("turnover_share_pct")
         vm = vis_map_all.get(su)
         if vm:
             ev["visibility"] = vm
@@ -1721,8 +1842,15 @@ def _apply_pre_shortlist_regime_and_dual_track(
         ev["signal_track"] = dt_pre["assigned_track"]
         ev["signal_track_label"] = dt_pre["assigned_track_label"]
         ev["rank_score"] = compute_pick_rank_score(ev)
-        pod_hit = evaluate_and_attach_pod_contract(ev, frames_d.get(su), market=mkt_u)
+        pod_hit = evaluate_and_attach_pod_contract(
+            ev,
+            frames_d.get(su),
+            market=mkt_u,
+            sentiment_crowded=cn_sentiment_crowded,
+        )
         if pod_hit is not None:
+            pod_meta_map[su] = build_symbol_meta_from_eval_item(ev, mkt_u)
+            pod_signals_pool.append(pod_hit)
             pod_boost = 5.5 if len(pod_hit.pod_ids) > 1 else 3.2
             ev["rank_score"] = round(min(99.5, float(ev["rank_score"]) + pod_boost), 2)
 
@@ -1733,6 +1861,16 @@ def _apply_pre_shortlist_regime_and_dual_track(
                 track_a_cands.append(ev)
             elif dt_pre.get("track_b_eligible") and not dt_pre.get("turnaround_watch_only"):
                 track_b_cands.append(ev)
+
+    eff_pod_reg = reg_state_now if reg_state_now in {"RISK_ON", "NEUTRAL", "RISK_OFF"} else "NEUTRAL"
+    pod_routing_rep = route_orthogonal_pods(
+        pod_signals_pool,
+        pod_meta_map,
+        "US" if mkt_u == "US" else "CN",
+        eff_pod_reg,  # type: ignore[arg-type]
+        sentiment_crowded=cn_sentiment_crowded,
+    )
+    raw["orthogonal_pod_routing"] = adapt_to_scout_ssot_payload(pod_routing_rep)
 
     track_a_cands.sort(
         key=lambda x: (
@@ -3486,16 +3624,27 @@ def _run_daily_picks_locked(
 
     try:
         cn_weather: dict[str, Any] = {}
+        cn_l0_thermometer: dict[str, Any] = {}
         extra_macro: dict[str, Any] | None = None
         prefetched_rot: dict[str, Any] | None = None
         preloaded_univ: tuple[dict[str, pd.DataFrame], dict[str, dict[str, Any]], dict[str, Any]] | None = None
 
-        # Stage 1: Parallelize warm-RAM universe spot load + market weather + session rotation
+        # Stage 1: Parallelize warm-RAM universe spot load + market weather + L0 full-market thermometer + session rotation
         if live:
-            stage1_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix=f"rebal_s1_{mkt.lower()}")
+            stage1_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"rebal_s1_{mkt.lower()}")
             try:
                 f_univ = stage1_pool.submit(_load_universe_fast_for_rebalance, mkt, live=live, on_progress=_on_progress)
                 f_weather = stage1_pool.submit(fetch_cn_market_weather, force=True) if mkt == "CN" else None
+                f_l0 = (
+                    stage1_pool.submit(
+                        fetch_cn_l0_snapshot_and_thermometer,
+                        force=False,
+                        allow_network=True,
+                        timeout_sec=8.0,
+                    )
+                    if mkt == "CN"
+                    else None
+                )
                 f_rot = (
                     stage1_pool.submit(fetch_us_session_rotation, force=True)
                     if mkt == "US"
@@ -3510,6 +3659,12 @@ def _run_daily_picks_locked(
                         cn_weather = f_weather.result(timeout=8.0) or {}
                     except Exception:
                         cn_weather = {}
+                if f_l0 is not None:
+                    try:
+                        l0_res = f_l0.result(timeout=8.2)
+                        cn_l0_thermometer = dict(l0_res[0]) if isinstance(l0_res, tuple) and isinstance(l0_res[0], dict) else {}
+                    except Exception:
+                        cn_l0_thermometer = get_cached_cn_l0_thermometer() or {}
                 try:
                     prefetched_rot = f_rot.result(timeout=8.0)
                 except Exception:
@@ -3517,7 +3672,23 @@ def _run_daily_picks_locked(
             finally:
                 stage1_pool.shutdown(wait=False, cancel_futures=False)
 
+            if mkt == "CN" and cn_l0_thermometer.get("available"):
+                base_w_sent = dict(cn_weather.get("cn_sentiment") or {}) if isinstance(cn_weather.get("cn_sentiment"), dict) else {}
+                merged_w_sent = {
+                    **base_w_sent,
+                    **{k: v for k, v in cn_l0_thermometer.items() if k != "sector_crowding_map" and v is not None},
+                }
+                for _pk in ("prev_zt_avg_chg_pct", "prev_zt_count", "max_board_height"):
+                    if base_w_sent.get(_pk) is not None:
+                        merged_w_sent[_pk] = base_w_sent[_pk]
+                cn_weather = dict(cn_weather)
+                cn_weather["available"] = True
+                cn_weather["cn_sentiment"] = merged_w_sent
+                if cn_weather.get("cn_total_turnover_yi") is None and cn_l0_thermometer.get("total_turnover_yi"):
+                    cn_weather["cn_total_turnover_yi"] = cn_l0_thermometer["total_turnover_yi"]
+
             if mkt == "CN" and cn_weather.get("available"):
+                sent_em = cn_weather.get("cn_sentiment") if isinstance(cn_weather.get("cn_sentiment"), dict) else {}
                 extra_macro = {
                     "cn_total_turnover_yi": cn_weather.get("cn_total_turnover_yi"),
                     "cn_prev_trade_date": cn_weather.get("cn_prev_trade_date"),
@@ -3526,6 +3697,7 @@ def _run_daily_picks_locked(
                     "cn_turnover_delta_pct": cn_weather.get("cn_turnover_delta_pct"),
                     "cn_turnover_is_intraday": cn_weather.get("cn_turnover_is_intraday"),
                     "cn_sentiment": cn_weather.get("cn_sentiment"),
+                    "cn_sentiment_crowded": bool(sent_em.get("sentiment_crowded")),
                     "cn_margin": cn_weather.get("cn_margin"),
                 }
 
@@ -3548,7 +3720,30 @@ def _run_daily_picks_locked(
         frames = ctx.get("frames") or {}
         meta_map = ctx.get("meta_map") or {}
         rrg_by_etf = ctx.get("rrg_by_etf") or {}
-        cn_crowding_map: dict[str, dict[str, float]] = ctx.get("cn_crowding_map") or {}
+        cn_crowding_map: dict[str, dict[str, float]] = dict(ctx.get("cn_crowding_map") or {})
+        if mkt == "CN":
+            if cn_l0_thermometer.get("available"):
+                l0_cm_raw = cn_l0_thermometer.get("sector_crowding_map")
+                if isinstance(l0_cm_raw, dict):
+                    for cl_k, cl_v in l0_cm_raw.items():
+                        if not isinstance(cl_v, dict):
+                            continue
+                        prev_cv = cn_crowding_map.get(cl_k)
+                        if isinstance(prev_cv, dict) and prev_cv.get("crowding_pct") is not None:
+                            cn_crowding_map[cl_k] = {
+                                "crowding_pct": round(max(float(prev_cv["crowding_pct"]), float(cl_v.get("crowding_pct") or 0.0)), 1),
+                                "turnover_share_pct": float(cl_v.get("turnover_share_pct") or prev_cv.get("turnover_share_pct") or 0.0),
+                            }
+                        else:
+                            cn_crowding_map[cl_k] = dict(cl_v)
+                raw["_l0_sector_crowding_map"] = cn_crowding_map
+            if isinstance(raw.get("regime"), dict):
+                r_det_init = raw["regime"].setdefault("details", {})
+                if cn_weather.get("cn_sentiment") and not r_det_init.get("cn_sentiment"):
+                    r_det_init["cn_sentiment"] = cn_weather["cn_sentiment"]
+                s_init = r_det_init.get("cn_sentiment")
+                if isinstance(s_init, dict) and s_init.get("sentiment_crowded"):
+                    r_det_init["cn_sentiment_crowded"] = True
         for _ev in all_evaluated:
             _ev["cluster"] = normalize_symbol_cluster(
                 mkt,
@@ -3774,7 +3969,15 @@ def _run_daily_picks_locked(
                         re_eval["signal_track"] = dt_re["assigned_track"]
                         re_eval["signal_track_label"] = dt_re["assigned_track_label"]
                         re_eval["rank_score"] = compute_pick_rank_score(re_eval)
-                        pod_re = evaluate_and_attach_pod_contract(re_eval, df_e, market="CN")
+                        stale_crowded = bool(
+                            ((raw.get("regime") or {}).get("details") or {}).get("cn_sentiment_crowded")
+                        )
+                        pod_re = evaluate_and_attach_pod_contract(
+                            re_eval,
+                            df_e,
+                            market="CN",
+                            sentiment_crowded=stale_crowded,
+                        )
                         if pod_re is not None:
                             re_eval["rank_score"] = round(min(99.5, float(re_eval["rank_score"]) + (5.5 if len(pod_re.pod_ids) > 1 else 3.2)), 2)
                         return norm_s, df_1d, re_eval
@@ -4350,6 +4553,7 @@ def _run_daily_picks_locked(
             raw["regime"],
             portfolio_meta,
             top_picks + tech_top_picks + etf_top_picks + pullback_watch,
+            orthogonal_pod_routing=raw.get("orthogonal_pod_routing"),
         )
 
         inc_src_snap = prev_snapshot if mkt == "CN" else prev_day_snapshot
@@ -4394,8 +4598,10 @@ def _run_daily_picks_locked(
                 "cn_cluster_pe": cn_cluster_pe,
                 "cn_sector_crowding": cn_crowding_map if mkt == "CN" else None,
                 "cn_weather": cn_weather if (mkt == "CN" and cn_weather.get("available")) else None,
+                "cn_l0_thermometer": cn_l0_thermometer if (mkt == "CN" and cn_l0_thermometer.get("available")) else None,
                 "cn_national_team": cn_nt_summary if mkt == "CN" else None,
                 "cn_dual_track": cn_dual_meta if mkt == "CN" else None,
+                "orthogonal_pod_routing": raw.get("orthogonal_pod_routing"),
                 "cn_tape_reasoning": (
                     build_cn_tape_reasoning(
                         regime=raw["regime"],
@@ -4647,6 +4853,18 @@ def _run_cn_fast_radar_v2(
                 "week52_low": sp.get("week52_low"),
             }
             res["rank_score"] = compute_pick_rank_score(res)
+            radar_crowded = bool(
+                ((regime_info.get("details") or {}).get("cn_sentiment_crowded"))
+                or (((cn_weather.get("cn_sentiment") or {}).get("sentiment_crowded")) if isinstance(cn_weather.get("cn_sentiment"), dict) else False)
+            )
+            pod_rd = evaluate_and_attach_pod_contract(
+                res,
+                df_s,
+                market="CN",
+                sentiment_crowded=radar_crowded,
+            )
+            if pod_rd is not None:
+                res["rank_score"] = round(min(99.5, float(res["rank_score"]) + (5.5 if len(pod_rd.pod_ids) > 1 else 3.2)), 2)
             return res
         except Exception:
             return None

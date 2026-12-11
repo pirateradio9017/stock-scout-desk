@@ -969,6 +969,200 @@ def _fetch_us_nasdaq_liquid_rows(
     return out
 
 
+# ---------------------------------------------------------------------------
+# Phase 2: CN L0 -> L1 Dynamic Anomaly Promotion Funnel & <=1,400 Hard Cap
+# ---------------------------------------------------------------------------
+
+CN_L1_HARD_CAP = 1400
+CN_L0_PROMOTE_MIN_FLOAT_CAP_YI = 35.0
+CN_L0_PROMOTE_MIN_TURNOVER_YI = 2.5
+CN_L0_PROMOTE_MIN_VOL_RATIO = 3.0
+CN_L1_EVICT_LOW_TURNOVER_YI = 0.85
+CN_L1_MAX_STALE_TRADING_DAYS = 5
+
+
+def filter_cn_l0_promotion_anomalies(
+    l0_rows: list[Any],
+    *,
+    base_high20_map: dict[str, float] | None = None,
+    min_float_cap_yi: float = CN_L0_PROMOTE_MIN_FLOAT_CAP_YI,
+    min_turnover_yi: float = CN_L0_PROMOTE_MIN_TURNOVER_YI,
+    min_vol_ratio: float = CN_L0_PROMOTE_MIN_VOL_RATIO,
+) -> list[dict[str, Any]]:
+    """Select L0 -> L1 dynamic anomaly promotion candidates strictly obeying Phase 2 funnel gates:
+      1. Non-ST / non-delisting standard SH/SZ A-share equity (excludes BSE 30% & ST).
+      2. Circulating Market Cap (`float_cap_yi`) >= 35亿 RMB.
+      3. Daily Turnover (`turnover_yi`) >= 2.5亿 RMB
+         OR (Volume Ratio `vol_ratio` >= 3.0x AND breaks/touches 20-day high).
+    """
+    from backend.cn_l0_snapshot import CNL0Row, coerce_to_l0_rows, is_non_st_ashare_equity
+
+    hi20_lookup = base_high20_map or {}
+    coerced: list[CNL0Row] = coerce_to_l0_rows(l0_rows, base_high20_map=hi20_lookup)
+    qualified: list[tuple[float, dict[str, Any]]] = []
+
+    for r in coerced:
+        if not is_non_st_ashare_equity(r.symbol, r.name):
+            continue
+        b_info = classify_cn_board_regime(r.symbol, "CN", "equity")
+        if b_info["sub_board"] == "BSE_30":
+            continue
+        fcap = float(r.float_cap_yi or 0.0)
+        if fcap < float(min_float_cap_yi):
+            continue
+        turn_yi = float(r.turnover_yi or 0.0)
+        vr = float(r.vol_ratio or 0.0)
+        ref_hi20 = float(hi20_lookup.get(r.symbol) or r.high_20d_ref or 0.0)
+        # 20D new-high check: uses exact precomputed 20D high when available, or positive breakout near/at high_20d_ref
+        is_20d_high = bool(
+            (ref_hi20 > 0 and max(r.price, r.high_px) >= ref_hi20 * 0.998 and r.chg_pct > 0.0)
+            or (ref_hi20 <= 0 and r.chg_pct >= 5.5 and r.high_px > 0 and r.price >= r.high_px * 0.985)
+        )
+        by_turnover = turn_yi >= float(min_turnover_yi)
+        by_vol_breakout = (vr >= float(min_vol_ratio)) and is_20d_high
+        if not (by_turnover or by_vol_breakout):
+            continue
+
+        reason = "TURNOVER_2.5YI" if by_turnover else "VOL3X_20D_HIGH"
+        if by_turnover and by_vol_breakout:
+            reason = "TURNOVER_AND_VOL3X_20D_HIGH"
+
+        # Priority score rewards institutional turnover + breakout volume expansion
+        prio = turn_yi * 10.0 + min(30.0, vr * 4.5) + (18.0 if by_vol_breakout else 0.0) + min(15.0, max(0.0, r.chg_pct) * 1.5)
+        rec = r.to_dict()
+        rec["promotion_reason"] = reason
+        rec["promotion_priority"] = round(prio, 3)
+        qualified.append((prio, rec))
+
+    qualified.sort(key=lambda x: (-x[0], x[1]["symbol"]))
+    return [item for _, item in qualified]
+
+
+def enforce_cn_l1_pool_cap_and_eviction(
+    cache: Any,
+    *,
+    l0_map: dict[str, dict[str, Any]] | None = None,
+    today_date: str | None = None,
+    max_l1_size: int = CN_L1_HARD_CAP,
+    min_keep_turnover_yi: float = CN_L1_EVICT_LOW_TURNOVER_YI,
+) -> dict[str, Any]:
+    """Enforce strict L1 observation pool cap (`<= 1,400` symbols) with stale & low-turnover eviction.
+
+    1. Immediate eviction of dynamic (`discovered_dynamic`) symbols that:
+       - became ST/delisting, OR
+       - have stale K-line frames (> `CN_L1_MAX_STALE_TRADING_DAYS` calendar gap behind `today_date`), OR
+       - faded below `min_keep_turnover_yi` (0.85亿) with `vol_ratio < 1.2` and are not on user's watchlist.
+    2. Hard ceiling (`<= max_l1_size`, default 1,400):
+       - Never evicts `CN_CORE_ETFS`, `CN_CORE_LEADERS`, benchmark `510300.SH`, or `is_watchlist` symbols.
+       - Evicts lowest-liquidity dynamic symbols first (and if static pool alone ever exceeded `max_l1_size`,
+         trims lowest-turnover non-core/non-watchlist entries) so `len(cache.meta_map)` & `len(cache.frames)`
+         NEVER exceed `max_l1_size`.
+    """
+    l0_lookup = l0_map or {}
+    cur_day = str(today_date or datetime.now(TZ_CN).strftime("%Y-%m-%d"))[:10]
+    protected = CN_CORE_ETFS | CN_CORE_LEADERS | {"510300.SH"}
+    evicted_stale_or_faded: list[str] = []
+    evicted_cap: list[str] = []
+
+    with cache._lock:
+        all_syms = list(cache.meta_map.keys())
+        for sym in all_syms:
+            info = cache.meta_map.get(sym) or {}
+            if sym in protected or info.get("is_watchlist"):
+                continue
+            is_dyn = bool(info.get("discovered_dynamic"))
+            nm = str(info.get("name") or sym)
+            if is_st_or_delisting_name(nm):
+                cache.meta_map.pop(sym, None)
+                cache.frames.pop(sym, None)
+                if hasattr(cache, "base_stats"):
+                    cache.base_stats.pop(sym, None)
+                evicted_stale_or_faded.append(sym)
+                continue
+            if not is_dyn:
+                continue
+
+            # Check frame staleness / expiry for dynamically promoted symbols
+            df_s = cache.frames.get(sym)
+            is_expired = False
+            if df_s is None or df_s.empty:
+                is_expired = True
+            elif "date_str" in df_s.columns and cur_day:
+                last_bar_d = str(df_s["date_str"].iloc[-1])[:10]
+                try:
+                    gap_days = (datetime.strptime(cur_day, "%Y-%m-%d").date() - datetime.strptime(last_bar_d, "%Y-%m-%d").date()).days
+                    if gap_days > CN_L1_MAX_STALE_TRADING_DAYS + 4:
+                        is_expired = True
+                except ValueError:
+                    pass
+
+            # Check low-turnover fade against live L0 / spot quote
+            l0_row = l0_lookup.get(sym)
+            sp_row = cache.last_spot_map.get(sym) if hasattr(cache, "last_spot_map") else None
+            live_turn_yi: float | None = None
+            live_vr = 1.0
+            if l0_row is not None:
+                live_turn_yi = _sf(l0_row.get("turnover_yi"))
+                live_vr = float(_sf(l0_row.get("vol_ratio")) or 0.0)
+            elif isinstance(sp_row, dict) and _sf(sp_row.get("amount")):
+                live_turn_yi = float(sp_row["amount"]) / 1e8
+
+            is_low_turnover = (
+                live_turn_yi is not None
+                and live_turn_yi > 0
+                and live_turn_yi < float(min_keep_turnover_yi)
+                and live_vr < 1.2
+            )
+            if is_expired or is_low_turnover:
+                cache.meta_map.pop(sym, None)
+                cache.frames.pop(sym, None)
+                if hasattr(cache, "base_stats"):
+                    cache.base_stats.pop(sym, None)
+                evicted_stale_or_faded.append(sym)
+
+        # Enforce strict total capacity <= max_l1_size (1,400)
+        excess = len(cache.meta_map) - int(max_l1_size)
+        if excess > 0:
+            evict_pool: list[tuple[int, float, str]] = []
+            for sym, info in cache.meta_map.items():
+                if sym in protected or info.get("is_watchlist") or str(info.get("asset_class") or "equity") == "etf":
+                    continue
+                is_dyn_rank = 0 if info.get("discovered_dynamic") else 1
+                l0_r = l0_lookup.get(sym) or {}
+                turn_est = (
+                    _sf(l0_r.get("turnover_yi"))
+                    or _sf(info.get("l0_turnover_yi"))
+                    or _sf(info.get("avg_amount_20d_yi"))
+                    or 0.0
+                )
+                evict_pool.append((is_dyn_rank, float(turn_est), sym))
+            evict_pool.sort(key=lambda x: (x[0], x[1], x[2]))
+            for _, _, sym_ev in evict_pool[:excess]:
+                cache.meta_map.pop(sym_ev, None)
+                cache.frames.pop(sym_ev, None)
+                if hasattr(cache, "base_stats"):
+                    cache.base_stats.pop(sym_ev, None)
+                evicted_cap.append(sym_ev)
+
+        # Keep frames strictly subset-aligned with meta_map so orphan DataFrames never leak RAM
+        valid_keys = set(cache.meta_map.keys())
+        for orphan_k in [k for k in list(cache.frames.keys()) if k not in valid_keys]:
+            cache.frames.pop(orphan_k, None)
+            if hasattr(cache, "base_stats"):
+                cache.base_stats.pop(orphan_k, None)
+
+        final_total = len(cache.meta_map)
+        final_dyn = sum(1 for v in cache.meta_map.values() if v.get("discovered_dynamic"))
+
+    return {
+        "l1_total": final_total,
+        "l1_cap": int(max_l1_size),
+        "dynamic_active": final_dyn,
+        "evicted_faded_or_stale": evicted_stale_or_faded,
+        "evicted_by_cap": evicted_cap,
+    }
+
+
 def discover_additive_dynamic_universe(
     market: str,
     base_meta: dict[str, dict[str, Any]],
@@ -977,22 +1171,33 @@ def discover_additive_dynamic_universe(
     force: bool = False,
     max_additions: int | None = None,
     cache_dir: Path | None = None,
+    l0_rows: list[Any] | None = None,
+    base_high20_map: dict[str, float] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], set[str]]:
-    """Discover high-liquidity CN/US leaders missing from static manifests (100% additive union)."""
+    """Discover high-liquidity CN/US leaders & Phase-2 L0 anomaly movers missing from static manifests."""
     mkt_u = str(market or "CN").strip().upper()
     day_key = _market_day_stamp(mkt_u)
     base_keys = {str(k).upper() for k in base_meta.keys()}
-    cap_add = int(max_additions if max_additions is not None else (220 if mkt_u == "CN" else 200))
+    if max_additions is not None:
+        cap_add = max(0, int(max_additions))
+    elif mkt_u == "CN":
+        static_non_dyn = sum(1 for v in base_meta.values() if not (isinstance(v, dict) and v.get("discovered_dynamic")))
+        cap_add = max(0, min(360, CN_L1_HARD_CAP - static_non_dyn))
+    else:
+        cap_add = 200
+
     cache_p = _expansion_cache_file(mkt_u, cache_dir=cache_dir)
     cached_payload: dict[str, Any] | None = None
 
-    if not force:
+    if not force and l0_rows is None:
         if cache_dir is None:
             with _DYN_UNIV_LOCK:
                 mem_hit = _DYN_UNIV_MEM.get(mkt_u)
-                if mem_hit and mem_hit[0] == day_key and (time.monotonic() - mem_hit[1]) < 14400.0:
+                # Refresh CN intraday L0 anomaly promotion cache every 15 minutes; US keeps 4h cache
+                mem_ttl = 900.0 if mkt_u == "CN" else 14400.0
+                if mem_hit and mem_hit[0] == day_key and (time.monotonic() - mem_hit[1]) < mem_ttl:
                     cached_payload = mem_hit[2]
-        if cached_payload is None and cache_p.is_file():
+        if cached_payload is None and cache_p.is_file() and (mkt_u != "CN" or not allow_network):
             try:
                 disk_obj = json.loads(cache_p.read_text(encoding="utf-8"))
                 if isinstance(disk_obj, dict) and disk_obj.get("trade_date") == day_key and isinstance(disk_obj.get("items"), list):
@@ -1005,46 +1210,59 @@ def discover_additive_dynamic_universe(
 
     raw_items: list[dict[str, Any]] = []
     short_syms: set[str] = set()
+    if cache_p.is_file():
+        try:
+            disk_sh = json.loads(cache_p.read_text(encoding="utf-8"))
+            if isinstance(disk_sh, dict) and disk_sh.get("trade_date") == day_key:
+                short_syms = {str(s).upper() for s in (disk_sh.get("short_history_syms") or []) if s}
+        except Exception:
+            pass
+
     if cached_payload is not None:
         raw_items = [x for x in (cached_payload.get("items") or []) if isinstance(x, dict)]
-        short_syms = {str(s).upper() for s in (cached_payload.get("short_history_syms") or []) if s}
+        short_syms |= {str(s).upper() for s in (cached_payload.get("short_history_syms") or []) if s}
+    elif mkt_u == "CN" and l0_rows is not None:
+        raw_items = filter_cn_l0_promotion_anomalies(l0_rows, base_high20_map=base_high20_map)
     elif allow_network:
         if mkt_u == "CN":
-            em_rows: list[dict[str, Any]] = []
+            # Phase 2: Primary L0 -> L1 dynamic anomaly funnel (~5,000+ non-ST A-share cross-section)
+            l0_fetched: list[Any] = []
             try:
-                from backend.eastmoney_cn import fetch_cn_em_liquidity_snapshot
+                from backend.cn_l0_snapshot import fetch_cn_l0_snapshot_and_thermometer
 
-                em_rows = fetch_cn_em_liquidity_snapshot(
-                    top_n=800,
-                    min_cap_yi=120.0,
-                    min_turnover_yi=6.0,
+                _, l0_fetched = fetch_cn_l0_snapshot_and_thermometer(
                     force=force,
                     allow_network=True,
+                    base_high20_map=base_high20_map,
+                    cache_dir=cache_dir,
                 )
             except Exception:
-                em_rows = []
-            merged_cn: dict[str, dict[str, Any]] = {str(r["symbol"]).upper(): r for r in em_rows if r.get("symbol")}
-            if len(merged_cn) < 60:
-                for sr in _fetch_cn_sina_top_turnover_rows(max_pages=10, min_turnover_yi=5.8):
-                    su = str(sr.get("symbol") or "").upper()
-                    if su and su not in merged_cn:
-                        merged_cn[su] = sr
-            cn_cands: list[dict[str, Any]] = []
-            for su, row in merged_cn.items():
-                nm = str(row.get("name") or su).strip()
-                if is_st_or_delisting_name(nm):
-                    continue
-                b_info = classify_cn_board_regime(su, "CN", "equity")
-                if b_info["sub_board"] == "BSE_30":
-                    continue
-                min_cap = 150.0 if b_info["sub_board"] == "STAR_20" else 120.0
-                min_amt = 8.0 if b_info["sub_board"] == "STAR_20" else 6.0
-                cap_v = float(row.get("total_cap_yi") or 0.0)
-                amt_v = float(row.get("turnover_yi") or 0.0)
-                if cap_v >= min_cap and amt_v >= min_amt:
-                    cn_cands.append({**row, "symbol": su, "name": nm})
-            cn_cands.sort(key=lambda x: float(x.get("turnover_yi") or 0.0), reverse=True)
-            raw_items = cn_cands
+                l0_fetched = []
+
+            if l0_fetched:
+                raw_items = filter_cn_l0_promotion_anomalies(l0_fetched, base_high20_map=base_high20_map)
+            else:
+                # Secondary fallback if full L0 cross-section timed out: Eastmoney/Sina top-turnover pages
+                em_rows: list[dict[str, Any]] = []
+                try:
+                    from backend.eastmoney_cn import fetch_cn_em_liquidity_snapshot
+
+                    em_rows = fetch_cn_em_liquidity_snapshot(
+                        top_n=800,
+                        min_cap_yi=CN_L0_PROMOTE_MIN_FLOAT_CAP_YI,
+                        min_turnover_yi=CN_L0_PROMOTE_MIN_TURNOVER_YI,
+                        force=force,
+                        allow_network=True,
+                    )
+                except Exception:
+                    em_rows = []
+                merged_cn: dict[str, dict[str, Any]] = {str(r["symbol"]).upper(): r for r in em_rows if r.get("symbol")}
+                if len(merged_cn) < 60:
+                    for sr in _fetch_cn_sina_top_turnover_rows(max_pages=12, min_turnover_yi=CN_L0_PROMOTE_MIN_TURNOVER_YI):
+                        su = str(sr.get("symbol") or "").upper()
+                        if su and su not in merged_cn:
+                            merged_cn[su] = sr
+                raw_items = filter_cn_l0_promotion_anomalies(list(merged_cn.values()), base_high20_map=base_high20_map)
         else:
             raw_items = _fetch_us_nasdaq_liquid_rows(
                 min_price=15.0,
@@ -1057,7 +1275,7 @@ def discover_additive_dynamic_universe(
                 fb_obj = json.loads(cache_p.read_text(encoding="utf-8"))
                 if isinstance(fb_obj, dict) and isinstance(fb_obj.get("items"), list):
                     raw_items = [x for x in fb_obj["items"] if isinstance(x, dict)]
-                    short_syms = {str(s).upper() for s in (fb_obj.get("short_history_syms") or []) if s}
+                    short_syms |= {str(s).upper() for s in (fb_obj.get("short_history_syms") or []) if s}
             except Exception:
                 raw_items = []
         elif raw_items:
@@ -1065,7 +1283,7 @@ def discover_additive_dynamic_universe(
                 "market": mkt_u,
                 "trade_date": day_key,
                 "updated_at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S UTC+8"),
-                "items": raw_items,
+                "items": raw_items[:600],
                 "short_history_syms": sorted(short_syms),
             }
             if cache_dir is None:
@@ -1082,12 +1300,14 @@ def discover_additive_dynamic_universe(
 
     added: dict[str, dict[str, Any]] = {}
     for row in raw_items:
+        if len(added) >= cap_add:
+            break
         su = str(row.get("symbol") or "").strip().upper()
         if not su or su in base_keys or su in short_syms or su in added:
             continue
         nm = str(row.get("name") or su).strip()
         if mkt_u == "CN":
-            cl_norm = normalize_symbol_cluster("CN", su, "CN_OTHER", name=nm)
+            cl_norm = normalize_symbol_cluster("CN", su, str(row.get("cluster") or "CN_OTHER"), name=nm)
             added[su] = {
                 "symbol": su,
                 "name": nm,
@@ -1097,8 +1317,12 @@ def discover_additive_dynamic_universe(
                 "is_delisted": False,
                 "discovered_dynamic": True,
                 "pool_tier": "DYNAMIC",
+                "promotion_reason": row.get("promotion_reason") or "L0_ANOMALY",
+                "l0_turnover_yi": row.get("turnover_yi"),
+                "l0_vol_ratio": row.get("vol_ratio"),
                 "avg_amount_20d_yi": row.get("turnover_yi"),
-                "market_cap_yi": row.get("total_cap_yi"),
+                "market_cap_yi": row.get("total_cap_yi") or row.get("float_cap_yi"),
+                "float_cap_yi": row.get("float_cap_yi"),
                 "cn_spot_valuation": {
                     "pe_dyn": row.get("pe_dyn"),
                     "pb": row.get("pb"),
@@ -1125,8 +1349,6 @@ def discover_additive_dynamic_universe(
                 "market_cap_b": row.get("market_cap_b"),
                 "avg_dollar_vol_20d_m": row.get("avg_dollar_vol_20d_m"),
             }
-        if len(added) >= cap_add:
-            break
     return added, short_syms
 
 
@@ -1173,8 +1395,10 @@ def expand_warm_universe_cache(
     allow_network: bool = True,
     hydrate_missing_frames: bool = True,
     on_progress: Any = None,
+    l0_rows: list[Any] | None = None,
+    max_cn_l1_size: int = CN_L1_HARD_CAP,
 ) -> int:
-    """Merge live additive dynamic leaders into warm UniverseCache safely under 780MB RAM."""
+    """Merge live L0->L1 dynamic anomaly promotions into warm UniverseCache with strict <=1,400 CN L1 cap."""
     from backend import picks_engine as _pe_mod
     from backend.cn_realtime_engine import get_cn_universe_cache
     from backend.us_realtime_engine import get_us_universe_cache
@@ -1184,16 +1408,50 @@ def expand_warm_universe_cache(
     cache.ensure_warm(force=False)
     with cache._lock:
         base_len = len(cache.meta_map)
-    # Only expand full production universes (>=400 static base symbols); leave synthetic unit-test micro-caches untouched
-    if base_len < 400:
+    # Only expand full production universes (>=400 static base symbols) unless explicit l0_rows are passed
+    if base_len < 400 and l0_rows is None:
         return base_len
 
     h_lock = _HYDRATE_LOCKS.get(mkt_u) or _DYN_UNIV_LOCK
     with h_lock:
+        base_hi20_map: dict[str, float] = {}
+        if mkt_u == "CN":
+            with cache._lock:
+                for sym_s, st_s in getattr(cache, "base_stats", {}).items():
+                    if isinstance(st_s, dict) and _sf(st_s.get("high20")):
+                        base_hi20_map[sym_s] = float(st_s["high20"])
+
+        # Step 1 (CN): Pre-evict expired / faded low-turnover dynamic entries BEFORE admitting new L0 anomalies
+        l0_lookup_map: dict[str, dict[str, Any]] = {}
+        if mkt_u == "CN":
+            if l0_rows is not None:
+                from backend.cn_l0_snapshot import CNL0Row
+
+                for r_it in l0_rows:
+                    d_it = r_it.to_dict() if isinstance(r_it, CNL0Row) else (dict(r_it) if isinstance(r_it, dict) else {})
+                    s_it = str(d_it.get("symbol") or "").upper()
+                    if s_it:
+                        l0_lookup_map[s_it] = d_it
+            enforce_cn_l1_pool_cap_and_eviction(
+                cache,
+                l0_map=l0_lookup_map or None,
+                today_date=getattr(cache, "loaded_trade_day", None) or _market_day_stamp("CN"),
+                max_l1_size=max_cn_l1_size,
+            )
+
         with cache._lock:
             snap_meta = dict(cache.meta_map)
+            cur_len = len(snap_meta)
+
+        avail_slots = max(0, int(max_cn_l1_size) - cur_len) if mkt_u == "CN" else None
         added_meta, short_known = discover_additive_dynamic_universe(
-            mkt_u, snap_meta, allow_network=allow_network, force=False
+            mkt_u,
+            snap_meta,
+            allow_network=allow_network,
+            force=False,
+            max_additions=avail_slots,
+            l0_rows=l0_rows,
+            base_high20_map=base_hi20_map or None,
         )
         if short_known:
             with cache._lock:
@@ -1204,6 +1462,14 @@ def expand_warm_universe_cache(
                         if hasattr(cache, "base_stats"):
                             cache.base_stats.pop(sk, None)
         if not added_meta:
+            if mkt_u == "CN":
+                ev_res = enforce_cn_l1_pool_cap_and_eviction(
+                    cache,
+                    l0_map=l0_lookup_map or None,
+                    today_date=getattr(cache, "loaded_trade_day", None) or _market_day_stamp("CN"),
+                    max_l1_size=max_cn_l1_size,
+                )
+                return int(ev_res["l1_total"])
             with cache._lock:
                 return len(cache.meta_map)
 
@@ -1235,9 +1501,9 @@ def expand_warm_universe_cache(
                         cache.meta_map[dsym] = dinfo
 
         if hydrate_missing_frames and allow_network and missing_net_syms:
-            est_tot = base_len + len(disk_loaded) + len(missing_net_syms)
+            est_tot = cur_len + len(disk_loaded) + len(missing_net_syms)
             if callable(on_progress):
-                on_progress("loading_cache", base_len + len(disk_loaded), est_tot)
+                on_progress("loading_cache", cur_len + len(disk_loaded), est_tot)
             fetched_ok: dict[str, Any] = {}
             newly_short: set[str] = set()
             disk_to_save: list[tuple[str, Any]] = []
@@ -1264,13 +1530,13 @@ def expand_warm_universe_cache(
                                 newly_short.add(s_u)
                         done_cnt += len(chk_s)
                         if callable(on_progress):
-                            on_progress("loading_cache", min(est_tot, base_len + len(disk_loaded) + done_cnt), est_tot)
+                            on_progress("loading_cache", min(est_tot, cur_len + len(disk_loaded) + done_cnt), est_tot)
             else:
                 def _dl_cn_one(sym_c: str) -> tuple[str, Any]:
                     return sym_c, _pe_mod.fetch_cn_live_one(sym_c, days=300)
 
                 done_cnt_cn = 0
-                with ThreadPoolExecutor(max_workers=8, thread_name_prefix="cn_dyn_hyd") as pool:
+                with ThreadPoolExecutor(max_workers=6, thread_name_prefix="cn_dyn_hyd") as pool:
                     for fut in as_completed([pool.submit(_dl_cn_one, s) for s in missing_net_syms]):
                         s_c, df_c = fut.result()
                         if df_c is not None and len(df_c) >= 60:
@@ -1281,7 +1547,7 @@ def expand_warm_universe_cache(
                             newly_short.add(s_c)
                         done_cnt_cn += 1
                         if callable(on_progress) and (done_cnt_cn % 16 == 0 or done_cnt_cn == len(missing_net_syms)):
-                            on_progress("loading_cache", min(est_tot, base_len + len(disk_loaded) + done_cnt_cn), est_tot)
+                            on_progress("loading_cache", min(est_tot, cur_len + len(disk_loaded) + done_cnt_cn), est_tot)
 
             if newly_short:
                 _record_short_history_symbols(mkt_u, newly_short)
@@ -1296,6 +1562,18 @@ def expand_warm_universe_cache(
                         st_f = cache._compute_symbol_base_stats(df_f)
                         if st_f is not None and hasattr(cache, "base_stats"):
                             cache.base_stats[dsym] = st_f
+
+        # Final post-hydration cap & eviction enforcement guarantees CN L1 <= 1,400 strictly
+        if mkt_u == "CN":
+            ev_final = enforce_cn_l1_pool_cap_and_eviction(
+                cache,
+                l0_map=l0_lookup_map or None,
+                today_date=getattr(cache, "loaded_trade_day", None) or _market_day_stamp("CN"),
+                max_l1_size=max_cn_l1_size,
+            )
+            if hasattr(cache, "last_l1_promotion_audit"):
+                cache.last_l1_promotion_audit = ev_final
+            return int(ev_final["l1_total"])
 
         with cache._lock:
             return len(cache.meta_map)

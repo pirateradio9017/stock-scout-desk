@@ -3348,6 +3348,7 @@
 
       const RRG_CN = {
         LEADING: "领涨",
+        IMPROVING_CROSS: "改善转强",
         IMPROVING: "改善",
         WEAKENING: "转弱",
         LAGGING: "落后",
@@ -3451,8 +3452,8 @@
         if (raw === null || raw === undefined) return "";
         let s = String(raw)
           .replace(/[（(]\s*(?:HOLIDAY_LOCK|INTRADAY_LOCK|POST_CLOSE_SETTLE|REBALANCE_WINDOW|PRE_MARKET|NIGHT_SESSION|OFF_HOURS|AFTER_HOURS|INTRADAY|HOLIDAY)\s*[）)]/g, "")
-          .replace(/处于\s*RRG\s*\[(LEADING|IMPROVING|WEAKENING|LAGGING|NEUTRAL)\]\s*象限/g, (_, q) => `处于 RRG ${RRG_CN[q] || q}象限`)
-          .replace(/RRG\s*\[(LEADING|IMPROVING|WEAKENING|LAGGING|NEUTRAL)\]/g, (_, q) => `RRG ${RRG_CN[q] || q}`)
+          .replace(/处于\s*RRG\s*\[(LEADING|IMPROVING_CROSS|IMPROVING|WEAKENING|LAGGING|NEUTRAL)\]\s*象限/g, (_, q) => `处于 RRG ${RRG_CN[q] || q}象限`)
+          .replace(/RRG\s*\[(LEADING|IMPROVING_CROSS|IMPROVING|WEAKENING|LAGGING|NEUTRAL)\]/g, (_, q) => `RRG ${RRG_CN[q] || q}`)
           .replace(/\bBULL_HH_HL\b/g, "多头抬升 (HH/HL)")
           .replace(/\bBEAR_LH_LL\b/g, "空头压低 (LH/LL)")
           .replace(/\bBULL_BOS\b/g, "多头突破 (BOS)")
@@ -6745,8 +6746,13 @@
         );
 
         const rDet = (snap.regime && snap.regime.details) || {};
-        const cw = snap.cn_weather || {};
-        const cnSent = rDet.cn_sentiment || cw.cn_sentiment || null;
+        const cw = (cnPulse && cnPulse.cn_weather && cnPulse.cn_weather.available) ? cnPulse.cn_weather : (snap.cn_weather || {});
+        const cnL0 = (cnPulse && cnPulse.cn_l0_thermometer && cnPulse.cn_l0_thermometer.available)
+          ? cnPulse.cn_l0_thermometer
+          : (snap.cn_l0_thermometer || null);
+        const cnSent = (cnL0 && cnL0.available)
+          ? Object.assign({}, cw.cn_sentiment || {}, rDet.cn_sentiment || {}, cnL0)
+          : (rDet.cn_sentiment || cw.cn_sentiment || null);
         const cnTotYi = rDet.cn_total_turnover_yi ?? cw.cn_total_turnover_yi;
         const cnAmtRatio = rDet.cn_amt_ratio;
         const cnDomStyle = rDet.cn_dominant_style || "";
@@ -6949,8 +6955,19 @@
         const macroKpisEl = $("picksMacroKpis");
         if (snap.market === "CN") {
           macroKpisEl.classList.remove("is-us-pair");
-          const sentTone = cnSent && cnSent.sentiment_level === "FREEZE" ? "tone-terra" : (cnSent && cnSent.sentiment_level === "HOT" ? "tone-sage" : (cnSent && cnSent.sentiment_level === "COLD" ? "tone-ochre" : "tone-slate"));
-          const sentLbl = (cnSent && cnSent.available && cnSent.sentiment_label_cn) ? cnSent.sentiment_label_cn.replace(/\(.*\)/, "") : "量能观测";
+          const sentTone = cnSent && cnSent.sentiment_level === "FREEZE"
+            ? "tone-terra"
+            : (cnSent && (cnSent.sentiment_level === "OVERHEAT" || cnSent.sentiment_crowded)
+                ? "tone-ochre"
+                : (cnSent && cnSent.sentiment_level === "HOT"
+                    ? "tone-sage"
+                    : (cnSent && cnSent.sentiment_level === "COLD" ? "tone-ochre" : "tone-slate")));
+          const rawSentLbl = (cnSent && cnSent.available && cnSent.sentiment_label_cn)
+            ? cnSent.sentiment_label_cn.replace(/\(.*\)/, "")
+            : "量能观测";
+          const sentLbl = (cnSent && isNum(cnSent.temperature_score))
+            ? `${rawSentLbl} ${Math.round(Number(cnSent.temperature_score))}°`
+            : rawSentLbl;
           const turnTxt = isNum(cnTotYi) ? `${(Number(cnTotYi) / 10000).toFixed(2)}万亿` : "--";
           const arTxt = isNum(cnAmtRatio) ? `20日量比 ${Number(cnAmtRatio).toFixed(2)}x` : "";
           const cnDeltaYi = rDet.cn_turnover_delta_yi ?? cw.cn_turnover_delta_yi;
@@ -7018,11 +7035,19 @@
           }
           const sentKvItems = [];
           if (cnSent && cnSent.available) {
+            if (isNum(cnSent.up_count) && isNum(cnSent.down_count)) {
+              const adRatioTip = isNum(cnSent.adv_dec_ratio) ? ` · 涨跌比 ${Number(cnSent.adv_dec_ratio).toFixed(2)}` : "";
+              const sampTip = isNum(cnSent.sample_count) ? `（L0全市场非ST ${cnSent.sample_count}只${adRatioTip}）` : "";
+              sentKvItems.push(`<span class="ek-kv" title="上涨 ${cnSent.up_count} / 下跌 ${cnSent.down_count}${esc(sampTip)}">涨跌 <b>${cnSent.up_count}/${cnSent.down_count}</b></span>`);
+            }
             sentKvItems.push(`<span class="ek-kv">涨跌停 <b>${cnSent.zt_count ?? "-"}/${cnSent.dt_count ?? "-"}</b></span>`);
             if (isNum(cnSent.zb_rate_pct)) {
               sentKvItems.push(`<span class="ek-kv">炸板 <b>${Number(cnSent.zb_rate_pct).toFixed(0)}%</b></span>`);
             }
-            if (isNum(cnSent.prev_zt_avg_chg_pct)) {
+            if (isNum(cnSent.max_crowding_pct) && (cnSent.sentiment_crowded || !isNum(cnSent.prev_zt_avg_chg_pct))) {
+              const crCl = cnSent.max_crowding_cluster ? ` (${cnSent.max_crowding_cluster})` : "";
+              sentKvItems.push(`<span class="ek-kv ek-kv-desk" title="板块成交拥挤度分位${esc(crCl)}">拥挤 <b>${Number(cnSent.max_crowding_pct).toFixed(0)}%</b></span>`);
+            } else if (isNum(cnSent.prev_zt_avg_chg_pct)) {
               const pzt = Number(cnSent.prev_zt_avg_chg_pct);
               sentKvItems.push(`<span class="ek-kv ek-kv-desk">昨涨停 <b class="${pzt > 0 ? "up-txt" : (pzt < 0 ? "down-txt" : "")}">${esc(fmtSigned(pzt, 1, "%"))}</b></span>`);
             }
@@ -7627,6 +7652,20 @@
             const visibleStrats = stratDefs.filter((sd) => !sd.key || sd.cnt > 0 || STATE.strategyFilter === sd.key);
             const hasHitStrat = visibleStrats.some((sd) => Boolean(sd.key));
             const teleRecords = [];
+            if (snap.market === "CN" && (qSum.sentiment_crowded || rDet.cn_sentiment_crowded || (cnSent && cnSent.sentiment_crowded))) {
+              const crowdTip = (qSum && qSum.sentiment_crowded_reason)
+                || (cnSent && cnSent.sentiment_crowded_reason)
+                || "L0全市场情绪或主线拥挤度过热，已自动冻结追涨豁免";
+              teleRecords.push({
+                tone: "ochre",
+                sev: 1,
+                label: "过热冻结追涨",
+                soloLabel: "过热冻结追涨",
+                val: (cnSent && isNum(cnSent.temperature_score)) ? `${Math.round(Number(cnSent.temperature_score))}°` : "",
+                tip: `${crowdTip}（仅保留买区回踩低吸）`,
+                soloNote: "已暂停追涨豁免·仅限买区回踩",
+              });
+            }
             if (isNum(qSum.vix_vix3m)) {
               const vr = Number(qSum.vix_vix3m);
               teleRecords.push({

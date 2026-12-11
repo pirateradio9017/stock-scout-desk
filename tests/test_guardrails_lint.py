@@ -723,8 +723,15 @@ def test_zero_unused_imports_in_backend() -> None:
 def test_core_pipeline_modules_wired_in_production() -> None:
     """Gate 2: AST call-graph gate proving core entrypoints in universe_pool / regime_router / decision_plan are called in backend/ production code (never test/audit-only orphans)."""
     core_entrypoints: dict[str, tuple[str, ...]] = {
+        "backend/cn_l0_snapshot.py": (
+            "fetch_cn_l0_snapshot_and_thermometer",
+            "compute_cn_l0_thermometer",
+            "get_cached_cn_l0_thermometer",
+        ),
         "backend/universe_pool.py": (
             "compute_liquidity_visibility_metrics",
+            "filter_cn_l0_promotion_anomalies",
+            "enforce_cn_l1_pool_cap_and_eviction",
             "discover_additive_dynamic_universe",
             "expand_warm_universe_cache",
         ),
@@ -736,8 +743,16 @@ def test_core_pipeline_modules_wired_in_production() -> None:
             "route_dual_track_portfolio",
         ),
         "backend/strategy_pods.py": (
+            "compute_sector_rrg_snapshot",
+            "build_sector_rrg_map_from_frames",
             "evaluate_and_attach_pod_contract",
             "evaluate_symbol_pods",
+            "route_orthogonal_pods",
+            "adapt_to_scout_ssot_payload",
+        ),
+        "backend/pick_ledger.py": (
+            "record_daily_picks_to_ledger",
+            "settle_pick_ledger",
         ),
         "backend/decision_plan.py": (
             "classify_cn_board_regime",
