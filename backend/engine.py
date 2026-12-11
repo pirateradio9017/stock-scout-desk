@@ -82,6 +82,7 @@ from advisor.playbooks import (  # noqa: E402
     evaluate_stock_fusion,
     load_calibration_weights,
 )
+from backend.strategy_pods import evaluate_and_attach_pod_contract  # noqa: E402
 from backend.conviction_engine import (  # noqa: E402
     CATEGORY_LABELS,
     build_buyer_catalyst_and_plan,
@@ -3196,6 +3197,14 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         diag["dual_track"] = dual_track_single
         diag["signal_track"] = dual_track_single["assigned_track"]
         diag["signal_track_label"] = dual_track_single["assigned_track_label"]
+        snap_ssot_for_pod = _read_snapshot_pick_ssot(market, sym, as_of_date=signal_as_of_date)
+        if isinstance(snap_ssot_for_pod, dict):
+            for _rk in ("full_universe_rs_pct_rank", "rs_pct_rank", "liquidity_pct_rank"):
+                if diag.get(_rk) is None and snap_ssot_for_pod.get(_rk) is not None:
+                    diag[_rk] = snap_ssot_for_pod[_rk]
+        evaluate_and_attach_pod_contract(diag, df_1d, market=market)
+        if diag.get("strategy_pod") is None and isinstance(snap_ssot_for_pod, dict) and isinstance(snap_ssot_for_pod.get("strategy_pod"), dict):
+            diag["strategy_pod"] = snap_ssot_for_pod["strategy_pod"]
         conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(
             market,
             diag,

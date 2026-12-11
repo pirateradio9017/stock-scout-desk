@@ -1055,6 +1055,36 @@
     .action-plan-box.wait { background: var(--warm); border-left-color: var(--ochre); }
     .action-plan-box.avoid { background: var(--terra-bg); border-left-color: var(--terra); }
     .plan-risk { color: var(--terra); font-size: 11.5px; font-weight: 600; }
+    .pod-tactical-pill {
+      font-weight: 700 !important; letter-spacing: 0.01em;
+      border: 1px solid rgba(46, 111, 94, 0.34) !important;
+      box-shadow: 0 1px 2px rgba(30, 35, 32, 0.04);
+    }
+    .pod-tactical-pill.tone-ochre { border-color: rgba(184, 125, 43, 0.36) !important; }
+    .pod-contract-box {
+      margin-top: 3px; padding: 6px 8px; border-radius: 8px;
+      background: rgba(255, 255, 255, 0.78); border: 1px dashed rgba(46, 111, 94, 0.28);
+      display: grid; gap: 2.5px; font-size: 11.3px; line-height: 1.45;
+    }
+    .pod-c-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-weight: 700; color: var(--sage);
+    }
+    .pod-c-time {
+      font-family: var(--mono); font-size: 10.5px; font-weight: 600;
+      padding: 0.5px 6px; border-radius: 999px; background: var(--sage-bg); color: var(--sage);
+    }
+    .pod-c-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; color: var(--ink-2); }
+    .pod-c-stop { color: var(--terra); font-weight: 700; font-family: var(--mono); }
+    .single-pod-bar {
+      grid-column: 1 / -1; padding: 9px 12px; border-radius: 10px;
+      background: linear-gradient(90deg, #EAF3F0 0%, #F7FAF8 100%);
+      border: 1px solid rgba(46, 111, 94, 0.26);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px;
+      font-size: 12px;
+    }
+    .single-pod-left { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+    .single-pod-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 11.5px; color: var(--ink-2); }
 
     .setup-foot {
       display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px;
@@ -4321,7 +4351,24 @@
         const netRrMkt = Number.isFinite(Number(d.net_rr_market ?? tp.net_rr_market)) ? Number(d.net_rr_market ?? tp.net_rr_market).toFixed(2) : tp.rr_now;
         const netRrPb = Number.isFinite(Number(d.net_rr_pullback ?? tp.net_rr_pullback)) ? Number(d.net_rr_pullback ?? tp.net_rr_pullback).toFixed(2) : tp.rr_ideal;
         const stopAnchorLbl = tp.stop_loss_anchor_label || tp.support_1_label || "日线结构止损";
+        const spSingle = (d.strategy_pod && d.strategy_pod.pod_id && d.strategy_pod.exit_contract) ? d.strategy_pod : null;
+        const singlePodHtml = spSingle ? (() => {
+          const ecS = spSingle.exit_contract || {};
+          return `
+          <div class="single-pod-bar">
+            <div class="single-pod-left">
+              <span class="pill ${spSingle.in_buy_zone ? "tone-sage" : "tone-ochre"} pod-tactical-pill">◆ ${spSingle.resonance_count > 1 ? "多战术共振 · " : "正交战术 · "}${esc(spSingle.tactical_tag || "")} (${Number(spSingle.pod_score || 0).toFixed(0)}分)</span>
+              <span>战术买区 <b class="mono" style="color:var(--sage);">${fmtPx(spSingle.buy_zone_low, cur)} ~ ${fmtPx(spSingle.buy_zone_high, cur)}</b>${spSingle.in_buy_zone ? ' <span class="pill tone-sage" style="padding:0.5px 6px;font-size:10px;">击球区内</span>' : ""}</span>
+            </div>
+            <div class="single-pod-right">
+              <span class="pod-c-stop">契约止损 ${fmtPx(ecS.stop_price, cur)}（${esc(humanizeText(ecS.stop_rule || ""))}）</span>
+              <span>止盈：${esc(humanizeText(ecS.target_rule || ""))}</span>
+              <span class="pod-c-time">限时 ${Number(ecS.max_hold_days || 15)}交易日</span>
+            </div>
+          </div>`;
+        })() : "";
         $("actionTiles").innerHTML = `
+          ${singlePodHtml}
           <div class="kpi-box">
             <span class="kpi-lbl">静态结构买区${tp.buy_zone_anchor_label ? ` (${esc(tp.buy_zone_anchor_label)})` : ""}</span>
             <span class="kpi-val sage">${fmtPx(tp.ideal_buy_low, cur)} ~ ${fmtPx(tp.ideal_buy_high, cur)}</span>
@@ -7540,9 +7587,22 @@
 
             const qSum = snap.quant_strategy_summary || {};
             const allCardsForCount = activeTopList;
+            const getPodIds = (item) => {
+              const sp = (item && item.strategy_pod) || {};
+              const qs = (item && item.quant_signals) || {};
+              if (Array.isArray(sp.pod_ids) && sp.pod_ids.length) return sp.pod_ids;
+              if (sp.pod_id) return [sp.pod_id];
+              if (Array.isArray(qs.pod_ids) && qs.pod_ids.length) return qs.pod_ids;
+              return qs.pod_id ? [qs.pod_id] : [];
+            };
             const matchStrategy = (item, key) => {
               const qs = (item && item.quant_signals) || {};
+              const pids = getPodIds(item);
               if (!key) return true;
+              if (key === "pod_hit") return pids.length > 0;
+              if (key === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK");
+              if (key === "pod_pead_yin") return pids.includes("US_PEAD_AVWAP") || pids.includes("CN_LEADER_FIRST_YIN");
+              if (key === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
               if (key === "donchian") return Boolean(qs.donchian_break20 || qs.donchian_break55);
               if (key === "avwap") return Boolean(qs.avwap_sweet_spot);
               if (key === "pead_gpa") return Boolean(qs.pead_sue_car_pass || qs.gpa_tier === "HIGH");
@@ -7552,6 +7612,10 @@
             };
             const stratDefs = [
               { key: "", label: "全部", tip: "显示全部候选标的", cnt: allCardsForCount.length },
+              { key: "pod_hit", label: "正交战术", tip: "命中中美 3+3 正交战术子引擎（绑定专属止损与限时退场契约）", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_hit")).length },
+              { key: "pod_pead_yin", label: snap.market === "CN" ? "主线首阴" : "财报漂移", tip: snap.market === "CN" ? "主线容量中军倍量启动后首次缩量阴线分歧回踩" : "超预期跳空缺口后锚定AVWAP窄旗形整理", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_pead_yin")).length },
+              { key: "pod_vcp_lock", label: snap.market === "CN" ? "缩量过左峰" : "VCP口袋支点", tip: snap.market === "CN" ? "筹码高度锁定缩量平推突破左峰套牢区" : "VCP三次波动率递减压缩+箱体右端口袋支点放量", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_vcp_lock")).length },
+              { key: "pod_mr_etf", label: snap.market === "CN" ? "ETF潜伏挤压" : "慢牛恐慌反抽", tip: snap.market === "CN" ? "ETF份额净流入/OBV吸筹叠加布林带极度压缩突破" : "MA200上方核心资产RSI(2)<10极端超卖短平快反抽", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_mr_etf")).length },
               { key: "donchian", label: "通道突破", tip: "20日/55日高点通道突破", cnt: allCardsForCount.filter((x) => matchStrategy(x, "donchian")).length },
               { key: "avwap", label: "机构成本甜区", tip: "现价位于60日机构成交均价(AVWAP)上方低位击球区", cnt: allCardsForCount.filter((x) => matchStrategy(x, "avwap")).length },
               { key: "pead_gpa", label: "绩优高毛利", tip: "财报超预期(PEAD)或高毛利盈利质量(GP/A)优选", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pead_gpa")).length },
@@ -7809,6 +7873,14 @@
           const sf = STATE.strategyFilter;
           if (!sf) return true;
           const qs = (x && x.quant_signals) || {};
+          const sp = (x && x.strategy_pod) || {};
+          const pids = Array.isArray(sp.pod_ids) && sp.pod_ids.length
+            ? sp.pod_ids
+            : (sp.pod_id ? [sp.pod_id] : (Array.isArray(qs.pod_ids) ? qs.pod_ids : (qs.pod_id ? [qs.pod_id] : [])));
+          if (sf === "pod_hit") return pids.length > 0;
+          if (sf === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK");
+          if (sf === "pod_pead_yin") return pids.includes("US_PEAD_AVWAP") || pids.includes("CN_LEADER_FIRST_YIN");
+          if (sf === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
           if (sf === "donchian") return Boolean(qs.donchian_break20 || qs.donchian_break55);
           if (sf === "avwap") return Boolean(qs.avwap_sweet_spot);
           if (sf === "pead_gpa") return Boolean(qs.pead_sue_car_pass || qs.gpa_tier === "HIGH");
@@ -7881,6 +7953,21 @@
           const cnNtTag = cnNtH
             ? `<span class="m-session-pill ${cnNtH.change_summary === "减持" ? "tone-ochre" : "tone-slate"}" title="官方十大流通股东 (${esc(cnNtH.report_date || "--")})：${esc((cnNtH.holders || []).map((h) => `${h.name}(${h.float_pct ?? "-"}%·${h.change_label || "持仓"})`).join("；"))}">${esc(cnNtH.badge_text || "国家队持股")}</span>`
             : "";
+          const spCard = (!isRiskContrast && tier !== "D" && x.strategy_pod && x.strategy_pod.pod_id) ? x.strategy_pod : null;
+          const podTagHtml = spCard
+            ? `<span class="m-session-pill pod-tactical-pill ${spCard.in_buy_zone ? "tone-sage" : "tone-ochre"}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : "战术·"}${esc(spCard.tactical_tag || "")}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
+            : "";
+          const podContractHtml = (spCard && spCard.exit_contract) ? (() => {
+            const ec = spCard.exit_contract;
+            return `<div class="pod-contract-box">
+              <div class="pod-c-head">
+                <span>专属退场契约 · ${esc(spCard.tactical_tag || "")}</span>
+                <span class="pod-c-time">限时 ${Number(ec.max_hold_days || 15)}交易日</span>
+              </div>
+              <div class="pod-c-row"><span class="pod-c-stop">契约止损 ${fmtPx(ec.stop_price, cur)}</span><span>${esc(humanizeText(ec.stop_rule || ""))}</span></div>
+              <div class="pod-c-row muted"><span>止盈纪律：${esc(humanizeText(ec.target_rule || ""))}</span></div>
+            </div>`;
+          })() : "";
           const qBadgesHtml = Array.isArray(x.quant_badges) && x.quant_badges.length
             ? x.quant_badges.map((qb) => `<span class="m-session-pill tone-${esc(qb.tone || "slate")}" title="${esc(qb.tip || "")}">${esc(qb.label || "")}</span>`).join("")
             : "";
@@ -8022,7 +8109,7 @@
                 <span class="pill tone-${safeTone(posTone)} setup-pos-pill">${esc(posLabel)}</span>
               </div>
 
-              ${(anchorTag || mlTag || themeBadge || flowBadge || hvTag || cnCrowdTag || cnHeatTag || cnEvTag || cnNtTag || qBadgesHtml) ? `<div class="setup-sub-tags">${anchorTag}${mlTag}${themeBadge}${qBadgesHtml}${flowBadge}${cnNtTag}${cnEvTag}${cnCrowdTag}${cnHeatTag}${hvTag}</div>` : ""}
+              ${(podTagHtml || anchorTag || mlTag || themeBadge || flowBadge || hvTag || cnCrowdTag || cnHeatTag || cnEvTag || cnNtTag || qBadgesHtml) ? `<div class="setup-sub-tags">${podTagHtml}${anchorTag}${mlTag}${themeBadge}${qBadgesHtml}${flowBadge}${cnNtTag}${cnEvTag}${cnCrowdTag}${cnHeatTag}${hvTag}</div>` : ""}
 
               ${valSub}
 
@@ -8065,6 +8152,7 @@
               <div class="action-plan-box ${bkt === "wait" ? "wait" : bkt === "avoid" ? "avoid" : ""}">
                 <div>${esc(catalystTxt)}</div>
                 ${cardResNotes.length ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">核心阻力/风险：${esc(humanizeText(cardResNotes[0]))}</div>` : ""}
+                ${podContractHtml}
                 <div class="plan-risk">风控底线：${esc(humanizeText(cardInvRule))}</div>
               </div>
 
@@ -8088,6 +8176,10 @@
 
         // 2-column Setup Cards (Unified with Trading Desk + interactive Mainline & Strategy filter)
         const STRAT_LABEL_MAP = {
+          pod_hit: "正交战术",
+          pod_pead_yin: snap.market === "CN" ? "主线首阴" : "财报漂移",
+          pod_vcp_lock: snap.market === "CN" ? "缩量过左峰" : "VCP口袋支点",
+          pod_mr_etf: snap.market === "CN" ? "ETF潜伏挤压" : "慢牛恐慌反抽",
           donchian: "通道突破",
           avwap: "机构成本甜区",
           pead_gpa: "绩优高毛利",
@@ -8120,7 +8212,7 @@
                 : "";
               const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
-              const tags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · ");
+              const podPrefix = (x.strategy_pod && x.strategy_pod.tactical_tag) ? `◆${x.strategy_pod.tactical_tag}` : ""; const baseTags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · "); const tags = [podPrefix, baseTags].filter(Boolean).join(" · ");
               return `<tr>
                 <td class="tbl-sym-cell"><button type="button" class="sym-jump" style="font-size:13.5px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button><span class="tbl-sub">${esc(x.name)}</span></td>
                 <td><span class="pill ${bkt === "buy" ? "tone-sage" : bkt === "wait" ? "tone-ochre" : bkt === "avoid" ? "tone-terra" : "tone-slate"}">${esc(scoreLbl)}</span></td>
@@ -8142,7 +8234,7 @@
                 : "";
               const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
-              const tags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · ");
+              const podPrefix = (x.strategy_pod && x.strategy_pod.tactical_tag) ? `◆${x.strategy_pod.tactical_tag}` : ""; const baseTags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · "); const tags = [podPrefix, baseTags].filter(Boolean).join(" · ");
               return `
                 <div class="mob-row-card">
                   <div class="mob-row-top">

@@ -1,0 +1,1230 @@
+"""Orthogonal Strategy Pods (3 US + 3 CN) & Production SSOT Enricher for Stock Scout Desk.
+
+Design invariants:
+1. Strict Non-Repainting (Causal Prefix Invariance): Evaluating bars [0..t] produces
+   identical signals regardless of future bars [t+1..T].
+2. Zero DataFrame Deep-Copy: Operates on 1D float64 NumPy views per symbol so a
+   1,400-symbol universe runs well inside a 780M/950M VPS systemd memory cap.
+3. Single Source of Truth (SSOT): Attaches immutable `strategy_pod` contracts (tactical
+   badge, strategy-specific buy zone, and ExitContract with stop price, target rule, and
+   time stop) identically across `run_daily_picks` and single-stock `analyze_stock`.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Iterable, Literal, Mapping
+
+import numpy as np
+import pandas as pd
+
+MarketType = Literal["US", "CN"]
+TrackType = Literal["OFFENSIVE", "MEAN_REVERSION", "ETF_CORE"]
+RegimeType = Literal["RISK_ON", "NEUTRAL", "RISK_OFF"]
+RRGQuadrant = Literal["LEADING", "IMPROVING_CROSS", "IMPROVING", "WEAKENING", "LAGGING"]
+
+MIN_BARS_REQUIRED = 60
+EPS = 1e-9
+
+REGIME_TRACK_QUOTAS: dict[RegimeType, dict[TrackType, int]] = {
+    "RISK_ON": {"OFFENSIVE": 7, "MEAN_REVERSION": 0, "ETF_CORE": 3},
+    "NEUTRAL": {"OFFENSIVE": 4, "MEAN_REVERSION": 2, "ETF_CORE": 4},
+    "RISK_OFF": {"OFFENSIVE": 0, "MEAN_REVERSION": 3, "ETF_CORE": 7},
+}
+
+
+@dataclass(frozen=True)
+class ExitContract:
+    """Immutable exit & invalidation contract bound to a specific tactical setup."""
+
+    stop_price: float
+    stop_rule: str
+    target_rule: str
+    max_hold_days: int
+
+
+@dataclass(frozen=True)
+class SymbolMeta:
+    """Cross-sectional & event metadata normalized to [0, 100] percentile scale."""
+
+    symbol: str
+    market: MarketType
+    sector: str = "UNCLASSIFIED"
+    is_etf: bool = False
+    is_hedge_etf: bool = False
+    rs_pct_rank: float = 50.0
+    liquidity_pct_rank: float = 50.0
+    has_earnings_within_5d: bool = False
+    has_major_unlock_or_veto: bool = False
+    has_recent_catalyst: bool = False
+    iopv_premium_pct: float = 0.0
+    etf_share_change_10d_pct: float | None = None
+    sector_breadth_ma20_pct: float | None = None
+    sector_rrg_quadrant: RRGQuadrant = "LEADING"
+    sector_turnover_pct_rank: float = 50.0
+
+
+@dataclass(frozen=True)
+class PodSignal:
+    """Unified output emitted by any US or CN orthogonal strategy pod."""
+
+    symbol: str
+    market: MarketType
+    sector: str
+    is_etf: bool
+    pod_id: str
+    pod_ids: tuple[str, ...]
+    tactical_tag: str
+    track: TrackType
+    pod_score: float
+    last_close: float
+    buy_zone_low: float
+    buy_zone_high: float
+    chase_allowed: bool
+    exit_contract: ExitContract
+    diagnostics: Mapping[str, float | str | bool]
+
+    @property
+    def in_buy_zone(self) -> bool:
+        return self.buy_zone_low <= self.last_close <= self.buy_zone_high
+
+
+@dataclass(frozen=True)
+class RoutingReport:
+    """Complete output of the 10-seat orthogonal auction router."""
+
+    market: MarketType
+    regime: RegimeType
+    selected_seats: list[PodSignal]
+    etf_top_picks: list[PodSignal]
+    unfilled_cash_seats: int
+    vetoed_symbols: list[str]
+    sector_capped_symbols: list[str]
+    pod_trigger_counts: dict[str, int]
+
+
+# ============================================================================
+# 1. Causal Vectorized Indicator Primitives (1D NumPy, O(N) time, O(N) stack)
+# ============================================================================
+
+
+def extract_ohlcv_arrays(
+    df: pd.DataFrame | Mapping[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extracts 1D float64 views without copying the parent DataFrame."""
+    if isinstance(df, pd.DataFrame):
+        col_map = {str(c).lower(): c for c in df.columns}
+        c_key = col_map.get("close") or col_map.get("raw_close")
+        if c_key is None or "open" not in col_map or "high" not in col_map or "low" not in col_map:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty, empty, empty, empty
+        v_key = col_map.get("volume") or col_map.get("amount")
+        o = np.asarray(df[col_map["open"]].to_numpy(copy=False), dtype=np.float64)
+        h = np.asarray(df[col_map["high"]].to_numpy(copy=False), dtype=np.float64)
+        low_arr = np.asarray(df[col_map["low"]].to_numpy(copy=False), dtype=np.float64)
+        c = np.asarray(df[c_key].to_numpy(copy=False), dtype=np.float64)
+        v = (
+            np.asarray(df[v_key].to_numpy(copy=False), dtype=np.float64)
+            if v_key is not None
+            else np.ones(len(c), dtype=np.float64)
+        )
+    else:
+        o = np.asarray(df["open"], dtype=np.float64)
+        h = np.asarray(df["high"], dtype=np.float64)
+        low_arr = np.asarray(df["low"], dtype=np.float64)
+        c = np.asarray(df["close"], dtype=np.float64)
+        v = np.asarray(df["volume"], dtype=np.float64)
+    return o, h, low_arr, c, v
+
+
+def compute_sma(arr: np.ndarray, period: int) -> np.ndarray:
+    n = len(arr)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n < period or period <= 0:
+        return out
+    csum = np.cumsum(np.insert(arr, 0, 0.0))
+    out[period - 1 :] = (csum[period:] - csum[:-period]) / float(period)
+    return out
+
+
+def compute_ema(arr: np.ndarray, period: int) -> np.ndarray:
+    n = len(arr)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n == 0 or period <= 0:
+        return out
+    alpha = 2.0 / (period + 1.0)
+    out[0] = arr[0]
+    for i in range(1, n):
+        out[i] = alpha * arr[i] + (1.0 - alpha) * out[i - 1]
+    return out
+
+
+def compute_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int = 14) -> np.ndarray:
+    """Wilder's Average True Range."""
+    n = len(close)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n < period + 1:
+        return out
+    tr = np.empty(n, dtype=np.float64)
+    tr[0] = high[0] - low[0]
+    prev_c = close[:-1]
+    tr[1:] = np.maximum.reduce([
+        high[1:] - low[1:],
+        np.abs(high[1:] - prev_c),
+        np.abs(low[1:] - prev_c),
+    ])
+    out[period - 1] = float(np.mean(tr[:period]))
+    alpha = 1.0 / float(period)
+    for i in range(period, n):
+        out[i] = alpha * tr[i] + (1.0 - alpha) * out[i - 1]
+    return out
+
+
+def compute_wilder_rsi(close: np.ndarray, period: int = 2) -> np.ndarray:
+    """Causal Wilder RSI(period) for Connors short-horizon mean reversion."""
+    n = len(close)
+    out = np.full(n, 50.0, dtype=np.float64)
+    if n <= period:
+        return out
+    delta = np.diff(close)
+    gains = np.where(delta > 0.0, delta, 0.0)
+    losses = np.where(delta < 0.0, -delta, 0.0)
+
+    avg_gain = float(np.mean(gains[:period]))
+    avg_loss = float(np.mean(losses[:period]))
+    out[period] = 100.0 if avg_loss <= EPS else 100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
+
+    alpha = 1.0 / float(period)
+    for i in range(period, len(delta)):
+        avg_gain = alpha * gains[i] + (1.0 - alpha) * avg_gain
+        avg_loss = alpha * losses[i] + (1.0 - alpha) * avg_loss
+        if avg_loss <= EPS:
+            out[i + 1] = 100.0 if avg_gain > EPS else 50.0
+        else:
+            rs = avg_gain / avg_loss
+            out[i + 1] = 100.0 - (100.0 / (1.0 + rs))
+    return out
+
+
+def compute_clv(high: np.ndarray, low: np.ndarray, close: np.ndarray) -> np.ndarray:
+    """Close Location Value in [-1, 1], handling A-share one-word limit boards."""
+    n = len(close)
+    span = high - low
+    clv = np.zeros(n, dtype=np.float64)
+    valid = span > EPS
+    clv[valid] = ((close[valid] - low[valid]) - (high[valid] - close[valid])) / span[valid]
+    if n > 1:
+        flat_idx = np.where(~valid)[0]
+        for idx in flat_idx:
+            if idx > 0:
+                ret = close[idx] / max(close[idx - 1], EPS) - 1.0
+                if ret >= 0.045:
+                    clv[idx] = 1.0
+                elif ret <= -0.045:
+                    clv[idx] = -1.0
+    return np.clip(clv, -1.0, 1.0)
+
+
+def compute_anchored_vwap(
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    anchor_idx: int,
+) -> np.ndarray:
+    """Cumulative volume-weighted typical price starting strictly at anchor_idx."""
+    tp = (high[anchor_idx:] + low[anchor_idx:] + close[anchor_idx:]) / 3.0
+    vol = np.maximum(volume[anchor_idx:], 0.0)
+    cum_pv = np.cumsum(tp * vol)
+    cum_v = np.cumsum(vol)
+    return np.where(cum_v > EPS, cum_pv / np.maximum(cum_v, EPS), tp)
+
+
+def compute_bollinger_bandwidth(close: np.ndarray, period: int = 20, num_std: float = 2.0) -> np.ndarray:
+    """Normalized Bollinger Bandwidth: (Upper - Lower) / Middle."""
+    n = len(close)
+    bbw = np.full(n, np.nan, dtype=np.float64)
+    if n < period:
+        return bbw
+    sma = compute_sma(close, period)
+    windows = np.lib.stride_tricks.sliding_window_view(close, period)
+    stds = np.std(windows, axis=1, ddof=0)
+    bbw[period - 1 :] = (2.0 * num_std * stds) / np.maximum(sma[period - 1 :], EPS)
+    return bbw
+
+
+def compute_obv_slope_tstat(close: np.ndarray, volume: np.ndarray, window: int = 15) -> float:
+    """OLS t-statistic of On-Balance Volume over `window` bars (scale-free accumulation proxy)."""
+    if len(close) < window + 1:
+        return 0.0
+    c_win = close[-(window + 1) :]
+    v_win = volume[-window:]
+    direction = np.sign(np.diff(c_win))
+    obv = np.cumsum(direction * v_win)
+    x = np.arange(window, dtype=np.float64)
+    x_centered = x - np.mean(x)
+    y_centered = obv - np.mean(obv)
+    sxx = float(np.sum(x_centered**2))
+    if sxx <= EPS:
+        return 0.0
+    slope = float(np.sum(x_centered * y_centered)) / sxx
+    resid = y_centered - slope * x_centered
+    dof = max(window - 2, 1)
+    se = float(np.sqrt(np.sum(resid**2) / dof / sxx))
+    if se <= EPS:
+        return 10.0 if slope > 0 else (-10.0 if slope < 0 else 0.0)
+    return slope / se
+
+
+def is_utad_distribution_bar(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+) -> bool:
+    """Detects Wyckoff UTAD / blow-off distribution bar (high effort, bearish upper-wick rejection)."""
+    if len(close) < 22:
+        return False
+    vol_ma20 = float(np.mean(volume[-21:-1]))
+    if vol_ma20 <= EPS:
+        return False
+    vol_ratio = float(volume[-1]) / vol_ma20
+    bar_range = float(high[-1] - low[-1])
+    if bar_range <= EPS:
+        return False
+    upper_wick_ratio = float(high[-1] - close[-1]) / bar_range
+    made_20d_high = float(high[-1]) >= float(np.max(high[-21:-1])) * 0.995
+    bearish_close = float(close[-1]) < float(open_[-1]) or float(close[-1]) < float(close[-2])
+    return bool(made_20d_high and vol_ratio >= 2.1 and upper_wick_ratio >= 0.62 and bearish_close)
+
+
+def compute_sector_rrg_snapshot(
+    sector_closes: Mapping[str, np.ndarray],
+    benchmark_close: np.ndarray,
+    short_win: int = 10,
+    long_win: int = 40,
+) -> dict[str, tuple[RRGQuadrant, float, float]]:
+    """Computes Relative Rotation Graph (RS-Ratio, RS-Momentum) centered at 100."""
+    results: dict[str, tuple[RRGQuadrant, float, float]] = {}
+    b_len = len(benchmark_close)
+    if b_len < long_win + short_win + 5:
+        return results
+
+    for sector, s_close in sector_closes.items():
+        m = min(len(s_close), b_len)
+        if m < long_win + short_win + 5:
+            continue
+        rs_raw = s_close[-m:] / np.maximum(benchmark_close[-m:], EPS)
+        rs_ema = compute_ema(rs_raw, short_win)
+        rs_sma_long = compute_sma(rs_ema, long_win)
+
+        rel_dev = (rs_ema[-long_win:] - rs_sma_long[-long_win:]) / np.maximum(rs_sma_long[-long_win:], EPS)
+        dev_scale = max(float(np.nanstd(rel_dev)), 0.01)
+        rs_ratio = 100.0 + (float(rel_dev[-1]) / dev_scale) * 2.0
+
+        rs_roc_series = rs_ema[short_win:] / np.maximum(rs_ema[:-short_win], EPS) - 1.0
+        roc_scale = max(float(np.nanstd(rs_roc_series[-long_win:])), 0.008)
+        rs_momentum = 100.0 + (float(rs_roc_series[-1]) / roc_scale) * 2.0
+
+        if rs_ratio >= 100.0 and rs_momentum >= 100.0:
+            quad: RRGQuadrant = "LEADING"
+        elif rs_ratio >= 98.2 and rs_momentum >= 100.8:
+            quad = "IMPROVING_CROSS"
+        elif rs_ratio < 100.0 and rs_momentum >= 100.0:
+            quad = "IMPROVING"
+        elif rs_ratio >= 100.0 and rs_momentum < 100.0:
+            quad = "WEAKENING"
+        else:
+            quad = "LAGGING"
+        results[sector] = (quad, round(rs_ratio, 2), round(rs_momentum, 2))
+    return results
+
+
+# ============================================================================
+# 2. US Orthogonal Strategy Pods (3 Pods)
+# ============================================================================
+
+
+def eval_us_pead_avwap(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+) -> PodSignal | None:
+    """US-1: Post-Earnings / Episodic Pivot Drift + Anchored VWAP Tight Flag."""
+    n = len(close)
+    if n < MIN_BARS_REQUIRED or meta.is_etf:
+        return None
+    if is_utad_distribution_bar(open_, high, low, close, volume):
+        return None
+
+    clv = compute_clv(high, low, close)
+    ema20 = compute_ema(close, 20)
+    min_gap = 0.03 if meta.has_recent_catalyst else 0.04
+
+    best_anchor: int | None = None
+    best_vol_mult = 0.0
+
+    max_lookback = min(15, n - 22)
+    for k in range(3, max_lookback + 1):
+        t0 = n - 1 - k
+        prev_c = close[t0 - 1]
+        if prev_c <= EPS:
+            continue
+        gap_pct = open_[t0] / prev_c - 1.0
+        day_ret = close[t0] / prev_c - 1.0
+        vol_base = float(np.mean(volume[t0 - 20 : t0]))
+        if vol_base <= EPS:
+            continue
+        vol_mult = float(volume[t0]) / vol_base
+        if gap_pct >= min_gap and day_ret >= 0.06 and vol_mult >= 2.8 and clv[t0] >= 0.35:
+            if vol_mult > best_vol_mult:
+                best_vol_mult = vol_mult
+                best_anchor = t0
+
+    if best_anchor is None:
+        return None
+
+    t0 = best_anchor
+    if float(np.min(close[t0 + 1 :])) < float(low[t0]):
+        return None
+
+    avwap_series = compute_anchored_vwap(high, low, close, volume, t0)
+    avwap_now = float(avwap_series[-1])
+    last_c = float(close[-1])
+    dist_to_avwap = last_c / max(avwap_now, EPS) - 1.0
+    if not (-0.005 <= dist_to_avwap <= 0.045):
+        return None
+
+    recent_vol3 = float(np.mean(volume[-3:]))
+    vol_contraction = recent_vol3 / max(float(volume[t0]), EPS)
+    if vol_contraction > 0.50:
+        return None
+
+    tightness_score = max(0.0, 1.0 - abs(dist_to_avwap) / 0.045) * 30.0
+    vol_score = min(30.0, (best_vol_mult / 5.0) * 30.0)
+    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 40.0
+    score = round(float(np.clip(tightness_score + vol_score + rs_score, 55.0, 100.0)), 2)
+
+    stop_px = round(min(float(low[t0]), avwap_now * 0.98), 4)
+    return PodSignal(
+        symbol=meta.symbol,
+        market="US",
+        sector=meta.sector,
+        is_etf=False,
+        pod_id="US_PEAD_AVWAP",
+        pod_ids=("US_PEAD_AVWAP",),
+        tactical_tag="财报漂移窄旗形",
+        track="OFFENSIVE",
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=round(avwap_now * 0.995, 4),
+        buy_zone_high=round(max(avwap_now * 1.028, last_c * 1.01), 4),
+        chase_allowed=bool(dist_to_avwap <= 0.035),
+        exit_contract=ExitContract(
+            stop_price=stop_px,
+            stop_rule="跌破跳空缺口日最低价或锚定AVWAP(-2%)",
+            target_rule="沿EMA20移动止盈，下次财报前3日锁定半仓",
+            max_hold_days=25,
+        ),
+        diagnostics={
+            "anchor_bars_ago": int(n - 1 - t0),
+            "gap_vol_mult": round(best_vol_mult, 2),
+            "avwap": round(avwap_now, 4),
+            "ema20": round(float(ema20[-1]), 4),
+        },
+    )
+
+
+def eval_us_vcp_pivot(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+) -> PodSignal | None:
+    """US-2: Minervini VCP Volatility Contraction + Gil Morales Pocket Pivot."""
+    n = len(close)
+    if n < 120 or meta.is_etf or meta.rs_pct_rank < 78.0:
+        return None
+    if is_utad_distribution_bar(open_, high, low, close, volume):
+        return None
+
+    last_c = float(close[-1])
+    ma50 = compute_sma(close, 50)
+    if n >= 200:
+        ma150 = compute_sma(close, 150)
+        ma200 = compute_sma(close, 200)
+        trend_ok = (
+            last_c > ma50[-1] > ma150[-1] > ma200[-1]
+            and ma200[-1] >= ma200[-20]
+        )
+    else:
+        ma100 = compute_sma(close, 100)
+        trend_ok = last_c > ma50[-1] > ma100[-1] and ma50[-1] > ma50[-15]
+    if not trend_ok:
+        return None
+
+    high_52w = float(np.max(high[-min(n, 252) :]))
+    if last_c < 0.85 * high_52w:
+        return None
+
+    def _seg_depth(h_seg: np.ndarray, l_seg: np.ndarray) -> float:
+        pk = float(np.max(h_seg))
+        return (pk - float(np.min(l_seg))) / max(pk, EPS)
+
+    d1 = _seg_depth(high[-60:-40], low[-60:-40])
+    d2 = _seg_depth(high[-40:-20], low[-40:-20])
+    d3 = _seg_depth(high[-20:], low[-20:])
+
+    atr10 = compute_atr(high, low, close, period=10)
+    atr_pct = atr10[-120:] / np.maximum(close[-120:], EPS)
+    valid_atr = atr_pct[~np.isnan(atr_pct)]
+    if len(valid_atr) < 30:
+        return None
+    atr_rank = float(np.mean(valid_atr <= valid_atr[-1])) * 100.0
+
+    strict_3wave = (d1 > d2 > d3) and (d3 <= 0.12)
+    compressed_2wave = (d3 <= 0.10) and (d3 < d1 * 0.65) and (atr_rank <= 25.0)
+    if not (strict_3wave or compressed_2wave):
+        return None
+
+    clv = compute_clv(high, low, close)
+    if not (last_c > float(open_[-1]) and last_c > float(close[-2]) and clv[-1] >= 0.20):
+        return None
+
+    ema10 = compute_ema(close, 10)
+    ema20 = compute_ema(close, 20)
+    near_ma = min(abs(float(low[-1]) - float(ema10[-1])), abs(float(low[-1]) - float(ema20[-1]))) / last_c
+    if near_ma > 0.022 or last_c < float(ema10[-1]):
+        return None
+
+    prior_closes = close[-12:-1]
+    prior_vols = volume[-11:-1]
+    down_mask = np.diff(prior_closes) < 0.0
+    if np.any(down_mask):
+        max_down_vol = float(np.max(prior_vols[down_mask]))
+        if float(volume[-1]) <= max_down_vol:
+            return None
+        vol_ratio = float(volume[-1]) / max(max_down_vol, EPS)
+    else:
+        avg_vol10 = float(np.mean(prior_vols))
+        if float(volume[-1]) <= 1.5 * avg_vol10:
+            return None
+        vol_ratio = float(volume[-1]) / max(avg_vol10, EPS)
+
+    contraction_quality = max(0.0, (0.12 - d3) / 0.12) * 30.0
+    vol_score = min(25.0, (vol_ratio - 1.0) * 25.0)
+    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 45.0
+    score = round(float(np.clip(contraction_quality + vol_score + rs_score, 60.0, 100.0)), 2)
+
+    stop_px = round(min(float(low[-1]), float(ema20[-1])) * 0.99, 4)
+    return PodSignal(
+        symbol=meta.symbol,
+        market="US",
+        sector=meta.sector,
+        is_etf=False,
+        pod_id="US_VCP_PIVOT",
+        pod_ids=("US_VCP_PIVOT",),
+        tactical_tag="VCP口袋支点",
+        track="OFFENSIVE",
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=round(min(float(ema10[-1]), last_c * 0.99), 4),
+        buy_zone_high=round(last_c * 1.018, 4),
+        chase_allowed=False,
+        exit_contract=ExitContract(
+            stop_price=stop_px,
+            stop_rule="跌破口袋支点阳线最低价与EMA20(-1%)",
+            target_rule="突破箱体前高后沿EMA20移动止盈",
+            max_hold_days=30,
+        ),
+        diagnostics={
+            "d1_d2_d3": f"{d1:.3f}>{d2:.3f}>{d3:.3f}",
+            "atr_pct_rank": round(atr_rank, 1),
+            "pivot_vol_ratio": round(vol_ratio, 2),
+        },
+    )
+
+
+def eval_us_connors_mr(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+) -> PodSignal | None:
+    """US-3: Long-Term Uptrend (>MA200) Extreme Panic Pullback (Connors RSI-2 < 10)."""
+    n = len(close)
+    if n < 200 or meta.is_hedge_etf:
+        return None
+    if not (meta.is_etf or meta.liquidity_pct_rank >= 80.0):
+        return None
+
+    last_c = float(close[-1])
+    ma200 = compute_sma(close, 200)
+    if last_c <= float(ma200[-1]):
+        return None
+
+    rsi2 = compute_wilder_rsi(close, period=2)
+    ema20 = compute_ema(close, 20)
+    atr14 = compute_atr(high, low, close, period=14)
+    if np.isnan(atr14[-1]) or float(atr14[-1]) <= EPS:
+        return None
+
+    three_down = bool(close[-1] < close[-2] < close[-3] < close[-4])
+    atr_stretch = (float(ema20[-1]) - last_c) / float(atr14[-1])
+    if float(rsi2[-1]) >= 10.0 or not (three_down or atr_stretch >= 2.0):
+        return None
+
+    oversold_intensity = (10.0 - float(rsi2[-1])) / 10.0 * 50.0
+    stretch_bonus = min(30.0, max(0.0, atr_stretch - 1.5) * 15.0)
+    liq_bonus = (meta.liquidity_pct_rank / 100.0) * 20.0
+    score = round(float(np.clip(oversold_intensity + stretch_bonus + liq_bonus + 15.0, 55.0, 98.0)), 2)
+
+    track: TrackType = "ETF_CORE" if meta.is_etf else "MEAN_REVERSION"
+    stop_px = round(last_c - 1.8 * float(atr14[-1]), 4)
+    return PodSignal(
+        symbol=meta.symbol,
+        market="US",
+        sector="BROAD_ETF" if (meta.is_etf and meta.sector == "BROAD_ETF") else meta.sector,
+        is_etf=meta.is_etf,
+        pod_id="US_CONNORS_MR",
+        pod_ids=("US_CONNORS_MR",),
+        tactical_tag="慢牛恐慌反抽",
+        track=track,
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=round(last_c * 0.985, 4),
+        buy_zone_high=round(last_c * 1.005, 4),
+        chase_allowed=False,
+        exit_contract=ExitContract(
+            stop_price=stop_px,
+            stop_rule="继续下杀破1.8倍ATR硬止损，或连续2日收于MA200下方",
+            target_rule="收盘价重新站回MA5当日即刻止盈（短平快）",
+            max_hold_days=7,
+        ),
+        diagnostics={
+            "rsi2": round(float(rsi2[-1]), 2),
+            "atr_stretch": round(atr_stretch, 2),
+            "ma200": round(float(ma200[-1]), 4),
+        },
+    )
+
+
+# ============================================================================
+# 3. CN (A-Share) Orthogonal Strategy Pods (3 Pods)
+# ============================================================================
+
+
+def eval_cn_leader_first_yin(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+) -> PodSignal | None:
+    """CN-1: Leading Sector Capacity Leader First Volume-Contracted Pullback ('主线中军首阴')."""
+    n = len(close)
+    if n < MIN_BARS_REQUIRED or meta.is_etf:
+        return None
+    if meta.sector_rrg_quadrant not in ("LEADING", "IMPROVING_CROSS"):
+        return None
+    if meta.sector_turnover_pct_rank > 92.0:
+        return None
+    if meta.liquidity_pct_rank < 82.0 or meta.rs_pct_rank < 82.0:
+        return None
+
+    last_c = float(close[-1])
+    clv = compute_clv(high, low, close)
+    is_pullback_bar = (last_c < float(open_[-1])) or (last_c < float(close[-2]))
+    day_change = last_c / max(float(close[-2]), EPS) - 1.0
+    if not is_pullback_bar or clv[-1] < -0.35 or day_change <= -0.065:
+        return None
+
+    anchor_t0: int | None = None
+    for k in range(1, 5):
+        t0 = n - 1 - k
+        if t0 < 21:
+            continue
+        ret_t0 = close[t0] / max(close[t0 - 1], EPS) - 1.0
+        vol_ma20 = float(np.mean(volume[t0 - 20 : t0]))
+        if vol_ma20 <= EPS:
+            continue
+        vol_mult = float(volume[t0]) / vol_ma20
+        prior_20d_high = float(np.max(high[t0 - 20 : t0]))
+        if ret_t0 >= 0.055 and vol_mult >= 1.75 and close[t0] >= prior_20d_high * 0.98:
+            prior_yin_exists = any(
+                (close[j] < open_[j] or close[j] < close[j - 1]) for j in range(t0 + 1, n - 1)
+            )
+            if not prior_yin_exists:
+                anchor_t0 = t0
+                break
+
+    if anchor_t0 is None:
+        return None
+
+    t0 = anchor_t0
+    vol_ratio_vs_t0 = float(volume[-1]) / max(float(volume[t0]), EPS)
+    if vol_ratio_vs_t0 > 0.68:
+        return None
+
+    avwap_now = float(compute_anchored_vwap(high, low, close, volume, t0)[-1])
+    midpoint_t0 = 0.5 * float(open_[t0] + close[t0])
+    support_floor = min(midpoint_t0, avwap_now)
+    if last_c < support_floor or float(low[-1]) < float(low[t0]):
+        return None
+
+    shrink_bonus = max(0.0, (0.68 - vol_ratio_vs_t0) / 0.68) * 25.0
+    rrg_bonus = 15.0 if meta.sector_rrg_quadrant == "IMPROVING_CROSS" else 10.0
+    rs_liq_score = (0.5 * meta.rs_pct_rank + 0.5 * meta.liquidity_pct_rank) * 0.60
+    score = round(float(np.clip(shrink_bonus + rrg_bonus + rs_liq_score, 62.0, 100.0)), 2)
+
+    return PodSignal(
+        symbol=meta.symbol,
+        market="CN",
+        sector=meta.sector,
+        is_etf=False,
+        pod_id="CN_LEADER_FIRST_YIN",
+        pod_ids=("CN_LEADER_FIRST_YIN",),
+        tactical_tag="主线中军首阴",
+        track="OFFENSIVE",
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=round(min(avwap_now, last_c * 0.99), 4),
+        buy_zone_high=round(last_c * 1.012, 4),
+        chase_allowed=False,
+        exit_contract=ExitContract(
+            stop_price=round(float(low[t0]) * 0.99, 4),
+            stop_rule="跌破倍量启动阳线最低价，或板块单日炸板率超40%退潮",
+            target_rule="反包前高分批止盈，余仓沿EMA10趋势持有",
+            max_hold_days=12,
+        ),
+        diagnostics={
+            "launch_bars_ago": int(n - 1 - t0),
+            "yin_vol_vs_launch": round(vol_ratio_vs_t0, 2),
+            "avwap": round(avwap_now, 4),
+        },
+    )
+
+
+def eval_cn_etf_squeeze_flow(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+) -> PodSignal | None:
+    """CN-2: ETF Smart-Money Share Inflow (with OBV graceful fallback) + Bollinger Squeeze."""
+    n = len(close)
+    if n < 120 or not meta.is_etf or meta.is_hedge_etf:
+        return None
+    if meta.iopv_premium_pct > 1.5:
+        return None
+
+    last_c = float(close[-1])
+    ema20 = compute_ema(close, 20)
+    if last_c <= float(ema20[-1]) or last_c <= float(close[-2]):
+        return None
+
+    vol_ma20 = float(np.mean(volume[-21:-1]))
+    if vol_ma20 <= EPS or float(volume[-1]) < 1.15 * vol_ma20:
+        return None
+
+    bbw = compute_bollinger_bandwidth(close, period=20, num_std=2.0)
+    valid_bbw = bbw[-120:]
+    valid_bbw = valid_bbw[~np.isnan(valid_bbw)]
+    if len(valid_bbw) < 60:
+        return None
+    recent_min_bbw = float(np.min(valid_bbw[-6:]))
+    bbw_pct_rank = float(np.mean(valid_bbw <= recent_min_bbw)) * 100.0
+    if bbw_pct_rank > 22.0:
+        return None
+
+    flow_mode = "SHARE_INFLOW"
+    if meta.etf_share_change_10d_pct is not None:
+        breadth_ok = (meta.sector_breadth_ma20_pct or 0.0) >= 40.0
+        flow_ok = meta.etf_share_change_10d_pct >= 4.0 or (
+            meta.etf_share_change_10d_pct >= 1.5 and breadth_ok
+        )
+        flow_strength = min(35.0, max(0.0, meta.etf_share_change_10d_pct) * 5.0)
+    else:
+        flow_mode = "OBV_ACCUMULATION_FALLBACK"
+        base_ret_15d = float(close[-2]) / max(float(close[-17]), EPS) - 1.0
+        obv_t = compute_obv_slope_tstat(close[:-1], volume[:-1], window=15)
+        flow_ok = (-0.045 <= base_ret_15d <= 0.045) and (obv_t >= 1.5)
+        flow_strength = min(30.0, max(0.0, obv_t) * 8.0)
+
+    if not flow_ok:
+        return None
+
+    squeeze_score = max(0.0, (22.0 - bbw_pct_rank) / 22.0) * 35.0
+    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 30.0
+    score = round(float(np.clip(flow_strength + squeeze_score + rs_score + 15.0, 58.0, 98.0)), 2)
+
+    box_low = float(np.min(low[-20:]))
+    return PodSignal(
+        symbol=meta.symbol,
+        market="CN",
+        sector=meta.sector,
+        is_etf=True,
+        pod_id="CN_ETF_SQUEEZE_FLOW",
+        pod_ids=("CN_ETF_SQUEEZE_FLOW",),
+        tactical_tag="ETF潜伏挤压",
+        track="ETF_CORE",
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=round(float(ema20[-1]) * 0.995, 4),
+        buy_zone_high=round(last_c * 1.012, 4),
+        chase_allowed=False,
+        exit_contract=ExitContract(
+            stop_price=round(box_low * 0.99, 4),
+            stop_rule="放量跌破20日挤压箱体下沿(-1%)",
+            target_rule="沿MA20波段持有，IOPV溢价率超3%减半",
+            max_hold_days=30,
+        ),
+        diagnostics={
+            "flow_mode": flow_mode,
+            "bbw_pct_rank": round(bbw_pct_rank, 1),
+            "iopv_premium_pct": round(meta.iopv_premium_pct, 2),
+        },
+    )
+
+
+def eval_cn_lock_left_peak(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+) -> PodSignal | None:
+    """CN-3: Volume-Shrunk Crossover of Prior Left Peak ('缩量锁仓过左峰')."""
+    n = len(close)
+    if n < 90 or meta.is_etf or meta.rs_pct_rank < 75.0:
+        return None
+    if is_utad_distribution_bar(open_, high, low, close, volume):
+        return None
+
+    last_c = float(close[-1])
+    ema20 = compute_ema(close, 20)
+    ema50 = compute_ema(close, 50)
+    if not (last_c > float(ema20[-1]) > float(ema50[-1])):
+        return None
+
+    search_start = max(5, n - 120)
+    search_end = n - 25
+    if search_end <= search_start + 5:
+        return None
+
+    rel_idx = int(np.argmax(high[search_start:search_end]))
+    t_peak = search_start + rel_idx
+    left_peak_px = float(high[t_peak])
+
+    if float(np.max(high[t_peak + 1 : n - 5])) > left_peak_px * 1.01:
+        return None
+    if float(np.min(low[t_peak + 1 : n - 5])) > left_peak_px * 0.92:
+        return None
+
+    if not (0.985 * left_peak_px <= last_c <= 1.045 * left_peak_px):
+        return None
+
+    peak_win_vols = np.sort(volume[max(0, t_peak - 2) : min(n, t_peak + 3)])
+    v_peak = float(np.mean(peak_win_vols[-3:]))
+    if v_peak <= EPS:
+        return None
+    recent_v3 = float(np.mean(volume[-3:]))
+    vol_ratio = recent_v3 / v_peak
+    if not (0.35 <= vol_ratio <= 0.75):
+        return None
+
+    clv = compute_clv(high, low, close)
+    clv_mean5 = float(np.mean(clv[-5:]))
+    if clv_mean5 < 0.30 or float(clv[-1]) < 0.25:
+        return None
+
+    lock_quality = (1.0 - abs(vol_ratio - 0.55) / 0.25) * 30.0
+    clv_score = min(25.0, clv_mean5 * 30.0)
+    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 45.0
+    score = round(float(np.clip(lock_quality + clv_score + rs_score, 60.0, 100.0)), 2)
+
+    return PodSignal(
+        symbol=meta.symbol,
+        market="CN",
+        sector=meta.sector,
+        is_etf=False,
+        pod_id="CN_LOCK_LEFT_PEAK",
+        pod_ids=("CN_LOCK_LEFT_PEAK",),
+        tactical_tag="缩量锁仓过左峰",
+        track="OFFENSIVE",
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=round(left_peak_px * 0.985, 4),
+        buy_zone_high=round(max(left_peak_px * 1.02, last_c * 1.01), 4),
+        chase_allowed=False,
+        exit_contract=ExitContract(
+            stop_price=round(left_peak_px * 0.965, 4),
+            stop_rule="有效跌回左峰颈线下方3.5%锁仓逻辑证伪",
+            target_rule="高位放出左峰2倍天量长上影止盈，否则沿EMA15持有",
+            max_hold_days=20,
+        ),
+        diagnostics={
+            "left_peak_bars_ago": int(n - 1 - t_peak),
+            "left_peak_price": round(left_peak_px, 4),
+            "vol_vs_left_peak": round(vol_ratio, 2),
+            "clv_5d_mean": round(clv_mean5, 2),
+        },
+    )
+
+
+# ============================================================================
+# 4. Market Dispatchers, 10-Seat Auction Router & Production SSOT Enricher
+# ============================================================================
+
+
+def evaluate_symbol_pods(
+    df: pd.DataFrame | Mapping[str, Any],
+    meta: SymbolMeta,
+) -> list[PodSignal]:
+    """Evaluates all 3 orthogonal pods for the symbol's market (`US` or `CN`)."""
+    o, h, low_arr, c, v = extract_ohlcv_arrays(df)
+    if len(c) < MIN_BARS_REQUIRED:
+        return []
+
+    pods = (
+        (eval_us_pead_avwap, eval_us_vcp_pivot, eval_us_connors_mr)
+        if meta.market == "US"
+        else (eval_cn_leader_first_yin, eval_cn_etf_squeeze_flow, eval_cn_lock_left_peak)
+    )
+    out: list[PodSignal] = []
+    for pod_fn in pods:
+        sig = pod_fn(o, h, low_arr, c, v, meta)
+        if sig is not None:
+            out.append(sig)
+    return out
+
+
+def evaluate_universe_pods(
+    ohlcv_by_symbol: Mapping[str, pd.DataFrame | Mapping[str, Any]],
+    meta_by_symbol: Mapping[str, SymbolMeta],
+) -> list[PodSignal]:
+    """Streaming evaluation across an entire CN or US symbol pool."""
+    signals: list[PodSignal] = []
+    for sym, meta in meta_by_symbol.items():
+        bars = ohlcv_by_symbol.get(sym)
+        if bars is None:
+            continue
+        signals.extend(evaluate_symbol_pods(bars, meta))
+    return signals
+
+
+def merge_symbol_pod_signals(sym_sigs: list[PodSignal]) -> PodSignal:
+    """Merges 1 or more orthogonal PodSignals on the same symbol with resonance bonus."""
+    ordered = sorted(sym_sigs, key=lambda s: s.pod_score, reverse=True)
+    primary = ordered[0]
+    if len(ordered) <= 1:
+        return primary
+    bonus = 8.0 * (len(ordered) - 1)
+    combined_tags = " + ".join(dict.fromkeys(s.tactical_tag for s in ordered))
+    combined_ids = tuple(dict.fromkeys(s.pod_id for s in ordered))
+    narrow_stop = max(s.exit_contract.stop_price for s in ordered)
+    bz_low = round(max(s.buy_zone_low for s in ordered), 4)
+    bz_high_cand = round(min(s.buy_zone_high for s in ordered), 4)
+    bz_high = bz_high_cand if bz_low <= bz_high_cand else primary.buy_zone_high
+    return replace(
+        primary,
+        pod_ids=combined_ids,
+        tactical_tag=combined_tags,
+        pod_score=round(min(100.0, primary.pod_score + bonus), 2),
+        buy_zone_low=bz_low,
+        buy_zone_high=bz_high,
+        exit_contract=replace(primary.exit_contract, stop_price=narrow_stop),
+    )
+
+
+def route_orthogonal_pods(
+    signals: Iterable[PodSignal],
+    meta_by_symbol: Mapping[str, SymbolMeta],
+    market: MarketType,
+    regime: RegimeType,
+    sentiment_crowded: bool = False,
+    extra_hard_vetoes: set[str] | None = None,
+    max_seats: int = 10,
+    max_per_sector: int = 3,
+) -> RoutingReport:
+    """10-Seat Orthogonal Auction & Sector-Correlation Cap Router."""
+    veto_set = set(extra_hard_vetoes or ())
+    pod_counts: dict[str, int] = defaultdict(int)
+    by_symbol: dict[str, list[PodSignal]] = defaultdict(list)
+    vetoed_hit: set[str] = set()
+
+    for sig in signals:
+        if sig.market != market:
+            continue
+        pod_counts[sig.pod_id] += 1
+        meta = meta_by_symbol.get(sig.symbol)
+        is_vetoed = (
+            sig.symbol in veto_set
+            or (meta is not None and (meta.has_earnings_within_5d or meta.has_major_unlock_or_veto))
+        )
+        if is_vetoed:
+            vetoed_hit.add(sig.symbol)
+            continue
+        if sentiment_crowded and sig.chase_allowed:
+            sig = replace(sig, chase_allowed=False)
+            if not sig.in_buy_zone:
+                continue
+        by_symbol[sig.symbol].append(sig)
+
+    merged_pool = [merge_symbol_pod_signals(sym_sigs) for sym_sigs in by_symbol.values()]
+    merged_pool.sort(key=lambda s: (-s.pod_score, s.symbol))
+
+    etf_top_picks = [
+        s for s in merged_pool
+        if s.is_etf and not (meta_by_symbol.get(s.symbol) and meta_by_symbol[s.symbol].is_hedge_etf)
+    ]
+
+    eff_regime: RegimeType = regime if regime in REGIME_TRACK_QUOTAS else "NEUTRAL"
+    quotas = dict(REGIME_TRACK_QUOTAS[eff_regime])
+    sector_counts: dict[str, int] = defaultdict(int)
+    selected: list[PodSignal] = []
+    sector_capped: list[str] = []
+
+    for cand in merged_pool:
+        if len(selected) >= max_seats:
+            break
+        if quotas.get(cand.track, 0) <= 0:
+            continue
+        is_broad_etf = cand.is_etf and cand.sector == "BROAD_ETF"
+        if not is_broad_etf and sector_counts[cand.sector] >= max_per_sector:
+            sector_capped.append(cand.symbol)
+            continue
+
+        selected.append(cand)
+        quotas[cand.track] -= 1
+        if not is_broad_etf:
+            sector_counts[cand.sector] += 1
+
+    return RoutingReport(
+        market=market,
+        regime=eff_regime,
+        selected_seats=selected,
+        etf_top_picks=etf_top_picks,
+        unfilled_cash_seats=max(0, max_seats - len(selected)),
+        vetoed_symbols=sorted(vetoed_hit),
+        sector_capped_symbols=sector_capped,
+        pod_trigger_counts=dict(pod_counts),
+    )
+
+
+def adapt_to_scout_ssot_payload(report: RoutingReport) -> dict[str, Any]:
+    """Serializes RoutingReport into Stock Scout Desk's JSON schema."""
+    seat_weight = round(1.0 / 10.0, 4)
+    active_positions = [
+        {
+            "symbol": s.symbol,
+            "market": s.market,
+            "sector": s.sector,
+            "is_etf": s.is_etf,
+            "track": s.track,
+            "rank_score": s.pod_score,
+            "pod_id": s.pod_id,
+            "pod_ids": list(s.pod_ids),
+            "tactical_tag": s.tactical_tag,
+            "last_close": s.last_close,
+            "buy_zone_low": s.buy_zone_low,
+            "buy_zone_high": s.buy_zone_high,
+            "in_buy_zone": s.in_buy_zone,
+            "chase_exemption_active": s.chase_allowed,
+            "target_weight": seat_weight,
+            "exit_contract": asdict(s.exit_contract),
+            "diagnostics": dict(s.diagnostics),
+        }
+        for s in report.selected_seats
+    ]
+    return {
+        "market": report.market,
+        "regime": report.regime,
+        "max_active_positions": 10,
+        "allocated_seat_count": len(active_positions),
+        "unfilled_cash_seats": report.unfilled_cash_seats,
+        "cash_reserve_weight": round(report.unfilled_cash_seats * seat_weight, 4),
+        "active_positions": active_positions,
+        "etf_top_picks": [
+            {
+                "symbol": e.symbol,
+                "sector": e.sector,
+                "rank_score": e.pod_score,
+                "tactical_tag": e.tactical_tag,
+                "buy_zone_low": e.buy_zone_low,
+                "buy_zone_high": e.buy_zone_high,
+                "in_buy_zone": e.in_buy_zone,
+                "exit_contract": asdict(e.exit_contract),
+            }
+            for e in report.etf_top_picks
+        ],
+        "routing_audit": {
+            "vetoed_symbols": report.vetoed_symbols,
+            "sector_capped_symbols": report.sector_capped_symbols,
+            "pod_trigger_counts": report.pod_trigger_counts,
+        },
+    }
+
+
+def _scale_unit_or_pct_rank(raw_val: Any, default: float = 50.0) -> float:
+    """Normalizes Stock Scout Desk's [0.0, 1.0] percentile ranks (or [0, 100] ranks) to [0, 100]."""
+    if raw_val is None:
+        return default
+    try:
+        val = float(raw_val)
+    except (TypeError, ValueError):
+        return default
+    if not np.isfinite(val):
+        return default
+    if 0.0 <= val <= 1.0:
+        return round(val * 100.0, 2)
+    return round(float(np.clip(val, 0.0, 100.0)), 2)
+
+
+def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> SymbolMeta:
+    """Constructs `SymbolMeta` directly from a Stock Scout Desk evaluated/diagnosis item."""
+    mkt: MarketType = "US" if str(market).upper() == "US" else "CN"
+    sym = str(ev.get("symbol") or "").strip().upper()
+    asset_class = str(ev.get("asset_class") or "equity").lower()
+    is_etf = asset_class == "etf"
+    is_hedge = bool(
+        is_etf and (ev.get("category") == "hedge" or ev.get("signal_track") == "DEFENSIVE_HEDGE")
+    )
+    cluster = str(ev.get("cluster") or "UNCLASSIFIED").strip() or "UNCLASSIFIED"
+    sector = "BROAD_ETF" if (is_etf and cluster in {"CN_INDEX", "US_INDEX", "BROAD_ETF"}) else cluster
+
+    raw_rs = ev.get("full_universe_rs_pct_rank")
+    if raw_rs is None:
+        raw_rs = ev.get("rs_pct_rank")
+    if raw_rs is None:
+        ind = ev.get("indicators") or {}
+        if bool(ind.get("rs_new_high_60")) or float(ind.get("ret_60d_pct") or 0.0) >= 18.0:
+            raw_rs = 0.88
+    rs_pct = _scale_unit_or_pct_rank(raw_rs, default=55.0)
+
+    raw_liq = ev.get("liquidity_pct_rank")
+    if raw_liq is None:
+        if mkt == "CN" and float(ev.get("avg_amount_20d_yi") or 0.0) >= 12.0:
+            raw_liq = 0.88
+        elif mkt == "US" and float(ev.get("avg_dollar_vol_20d_m") or 0.0) >= 280.0:
+            raw_liq = 0.88
+    liq_pct = _scale_unit_or_pct_rank(raw_liq, default=60.0)
+
+    rrg_obj = ev.get("rrg") if isinstance(ev.get("rrg"), Mapping) else {}
+    raw_quad = str(rrg_obj.get("quadrant") or ev.get("rrg_quadrant") or "LEADING").upper()
+    rs_mom = float(rrg_obj.get("rs_momentum") or 100.0)
+    if raw_quad == "LEADING":
+        rrg_quad: RRGQuadrant = "LEADING"
+    elif raw_quad == "IMPROVING_CROSS" or (raw_quad == "IMPROVING" and rs_mom >= 100.8):
+        rrg_quad = "IMPROVING_CROSS"
+    elif raw_quad == "IMPROVING":
+        rrg_quad = "IMPROVING"
+    elif raw_quad == "WEAKENING":
+        rrg_quad = "WEAKENING"
+    elif raw_quad == "LAGGING":
+        rrg_quad = "LAGGING"
+    else:
+        rrg_quad = "LEADING" if rs_pct >= 82.0 else "IMPROVING"
+
+    ev_risk = ev.get("event_risk") if isinstance(ev.get("event_risk"), Mapping) else {}
+    d_earn = ev_risk.get("days_to_earnings")
+    has_earn_5d = False
+    if d_earn is not None:
+        try:
+            has_earn_5d = 0 <= int(d_earn) <= 5
+        except (TypeError, ValueError):
+            has_earn_5d = False
+
+    cn_ev = ev.get("cn_event_risk") if isinstance(ev.get("cn_event_risk"), Mapping) else {}
+    unlock_pct = float(((cn_ev.get("unlock") or {}).get("float_ratio_pct")) or 0.0) if isinstance(cn_ev.get("unlock"), Mapping) else 0.0
+    has_cn_veto = bool(cn_ev.get("severe_risk") or unlock_pct >= 5.0)
+
+    fund = ev.get("fundamentals") if isinstance(ev.get("fundamentals"), Mapping) else {}
+    pead_sc = fund.get("pead_sue_car") if isinstance(fund.get("pead_sue_car"), Mapping) else {}
+    has_cat = bool(pead_sc.get("pead_sue_car_pass") or ((cn_ev.get("earnings_forecast") or {}).get("positive") if isinstance(cn_ev.get("earnings_forecast"), Mapping) else False))
+
+    crowding = float(ev.get("sector_crowding_pct") or 50.0)
+    iopv_prem = float(ev.get("iopv_premium_pct") or 0.0)
+    raw_share_chg = ev.get("etf_share_change_10d_pct")
+    share_chg = float(raw_share_chg) if raw_share_chg is not None else None
+
+    return SymbolMeta(
+        symbol=sym,
+        market=mkt,
+        sector=sector,
+        is_etf=is_etf,
+        is_hedge_etf=is_hedge,
+        rs_pct_rank=rs_pct,
+        liquidity_pct_rank=liq_pct,
+        has_earnings_within_5d=has_earn_5d,
+        has_major_unlock_or_veto=has_cn_veto,
+        has_recent_catalyst=has_cat,
+        iopv_premium_pct=iopv_prem,
+        etf_share_change_10d_pct=share_chg,
+        sector_rrg_quadrant=rrg_quad,
+        sector_turnover_pct_rank=crowding,
+    )
+
+
+def serialize_pod_signal(sig: PodSignal) -> dict[str, Any]:
+    """Serializes a `PodSignal` into a JSON-clean SSOT dictionary for backend & Worker SPA."""
+    return {
+        "pod_id": sig.pod_id,
+        "pod_ids": list(sig.pod_ids),
+        "tactical_tag": sig.tactical_tag,
+        "track": sig.track,
+        "pod_score": sig.pod_score,
+        "last_close": sig.last_close,
+        "buy_zone_low": sig.buy_zone_low,
+        "buy_zone_high": sig.buy_zone_high,
+        "in_buy_zone": sig.in_buy_zone,
+        "chase_allowed": sig.chase_allowed,
+        "resonance_count": len(sig.pod_ids),
+        "exit_contract": asdict(sig.exit_contract),
+        "diagnostics": dict(sig.diagnostics),
+    }
+
+
+def evaluate_and_attach_pod_contract(
+    ev: dict[str, Any],
+    df: pd.DataFrame | Mapping[str, Any] | None,
+    *,
+    market: str,
+) -> PodSignal | None:
+    """
+    Production SSOT hook called in BOTH `picks_engine.py` (pre-shortlist universe pass)
+    AND `engine.py` (`analyze_stock` single-stock diagnosis).
+    """
+    if df is None:
+        return None
+    meta = build_symbol_meta_from_eval_item(ev, market)
+    if meta.has_earnings_within_5d or meta.has_major_unlock_or_veto:
+        return None
+    sigs = evaluate_symbol_pods(df, meta)
+    if not sigs:
+        return None
+    merged = merge_symbol_pod_signals(sigs)
+    payload = serialize_pod_signal(merged)
+    ev["strategy_pod"] = payload
+    qs = ev.get("quant_signals")
+    if not isinstance(qs, dict):
+        qs = {}
+    qs["pod_id"] = merged.pod_id
+    qs["pod_ids"] = list(merged.pod_ids)
+    qs["tactical_tag"] = merged.tactical_tag
+    qs["pod_in_buy_zone"] = merged.in_buy_zone
+    ev["quant_signals"] = qs
+    return merged

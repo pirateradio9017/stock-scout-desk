@@ -735,6 +735,10 @@ def test_core_pipeline_modules_wired_in_production() -> None:
             "evaluate_dual_track_profile",
             "route_dual_track_portfolio",
         ),
+        "backend/strategy_pods.py": (
+            "evaluate_and_attach_pod_contract",
+            "evaluate_symbol_pods",
+        ),
         "backend/decision_plan.py": (
             "classify_cn_board_regime",
             "round_market_shares",

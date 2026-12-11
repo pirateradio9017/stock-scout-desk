@@ -72,6 +72,7 @@ from advisor.playbooks import (  # noqa: E402
     evaluate_stock_fusion,
     load_calibration_weights,
 )
+from backend.strategy_pods import evaluate_and_attach_pod_contract  # noqa: E402
 from backend.conviction_engine import (  # noqa: E402
     CATEGORY_LABELS,
     allocate_portfolio_positions,
@@ -689,6 +690,12 @@ def _build_quant_signals_and_badges(
         qs.update(prev_signals)
     if isinstance(item.get("quant_signals"), dict):
         qs.update(item["quant_signals"])
+    pod_meta = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else None
+    if pod_meta and pod_meta.get("pod_id"):
+        qs["pod_id"] = pod_meta.get("pod_id")
+        qs["pod_ids"] = list(pod_meta.get("pod_ids") or [pod_meta["pod_id"]])
+        qs["tactical_tag"] = pod_meta.get("tactical_tag")
+        qs["pod_in_buy_zone"] = bool(pod_meta.get("in_buy_zone"))
 
     if qs.get("z_avwap_low60") is None and tp.get("z_avwap_low60") is not None:
         qs["z_avwap_low60"] = tp.get("z_avwap_low60")
@@ -854,6 +861,7 @@ def _build_quant_strategy_summary(
     return {
         "market": str(market).upper(),
         "total_surfaced": len(uniq),
+        "pod_hits": sum(1 for x in uniq if isinstance(x.get("strategy_pod"), dict) and x["strategy_pod"].get("pod_id")),
         "donchian_hits": sum(1 for x in uniq if (x.get("quant_signals") or {}).get("donchian_break20") or (x.get("quant_signals") or {}).get("donchian_break55")),
         "avwap_sweet_hits": sum(1 for x in uniq if (x.get("quant_signals") or {}).get("avwap_sweet_spot")),
         "pead_gpa_hits": sum(1 for x in uniq if (x.get("quant_signals") or {}).get("pead_sue_car_pass") or (x.get("quant_signals") or {}).get("gpa_tier") == "HIGH"),
@@ -1394,6 +1402,7 @@ def _enrich_pick_item(
         "veto": item.get("veto", {}),
         "veto_ice": bool(item.get("veto", {}).get("ice_veto", False)),
         "veto_reasons": [_clean_text(r) for r in item.get("veto", {}).get("ice_reasons", [])],
+        "strategy_pod": item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else None,
         "quant_signals": quant_signals,
         "quant_badges": quant_badges,
         "sizing": sizing,
@@ -1712,6 +1721,10 @@ def _apply_pre_shortlist_regime_and_dual_track(
         ev["signal_track"] = dt_pre["assigned_track"]
         ev["signal_track_label"] = dt_pre["assigned_track_label"]
         ev["rank_score"] = compute_pick_rank_score(ev)
+        pod_hit = evaluate_and_attach_pod_contract(ev, frames_d.get(su), market=mkt_u)
+        if pod_hit is not None:
+            pod_boost = 5.5 if len(pod_hit.pod_ids) > 1 else 3.2
+            ev["rank_score"] = round(min(99.5, float(ev["rank_score"]) + pod_boost), 2)
 
         veto_e = ev.get("veto") if isinstance(ev.get("veto"), dict) else {}
         is_eq = str(ev.get("asset_class") or "equity").lower() == "equity"
@@ -3659,9 +3672,17 @@ def _run_daily_picks_locked(
                 if psym and psym not in prev_inc_syms_seen and psym in eval_by_sym_all:
                     prev_inc_syms_seen.add(psym)
                     prev_incumbent_raw.append(eval_by_sym_all[psym])
+        pod_shortlist = [
+            x for x in all_evaluated
+            if isinstance(x.get("strategy_pod"), dict)
+            and not x.get("leveraged", False)
+            and not (x.get("veto") or {}).get("blacklist_veto")
+        ]
+        pod_shortlist.sort(key=lambda x: float(x.get("rank_score") or 0.0), reverse=True)
         shortlist_map: dict[str, dict[str, Any]] = {}
         for bucket in (
             prev_incumbent_raw,
+            pod_shortlist[:16],
             rotation_breakouts,
             mainline_leaders,
             raw.get("top_picks", []),
@@ -3753,6 +3774,9 @@ def _run_daily_picks_locked(
                         re_eval["signal_track"] = dt_re["assigned_track"]
                         re_eval["signal_track_label"] = dt_re["assigned_track_label"]
                         re_eval["rank_score"] = compute_pick_rank_score(re_eval)
+                        pod_re = evaluate_and_attach_pod_contract(re_eval, df_e, market="CN")
+                        if pod_re is not None:
+                            re_eval["rank_score"] = round(min(99.5, float(re_eval["rank_score"]) + (5.5 if len(pod_re.pod_ids) > 1 else 3.2)), 2)
                         return norm_s, df_1d, re_eval
                     except Exception:
                         return None
