@@ -59,6 +59,362 @@ from backend.cn_realtime_engine import get_cn_universe_cache, refresh_cn_live_pu
 from backend.us_realtime_engine import get_us_universe_cache, refresh_us_live_pulse  # noqa: E402
 from backend.cn_national_team import fetch_cn_national_team_overview  # noqa: E402
 from backend.pick_ledger import bootstrap_ledger_from_snapshots, settle_pick_ledger  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Buy-Zone Geometric SSOT & Post-Close EOD Settlement Harmonizer
+# ---------------------------------------------------------------------------
+from datetime import datetime  # noqa: E402
+from backend.conviction_engine import (  # noqa: E402
+    is_cn_event_severe_gated,
+    is_cn_tail_spike_gated,
+    is_imminent_earnings_gate,
+    is_multi_day_chase_gated,
+    is_overheat_gated,
+    is_sharp_drop_gated,
+    is_single_day_chase_gated,
+    is_supply_fade_gated,
+)
+from backend.decision_plan import (  # noqa: E402
+    TZ_CN as _SSOT_TZ_CN,
+    TZ_ET as _SSOT_TZ_ET,
+    is_tail_session_window,
+    resolve_sizing_aware_action_labels,
+    sanitize_intraday_tail_copy,
+)
+
+_SSOT_LIST_KEYS: tuple[str, ...] = (
+    "top_picks",
+    "tech_top_picks",
+    "etf_top_picks",
+    "bottom_ignition_picks",
+    "pullback_watch",
+    "tech_pullback_watch",
+    "etf_pullback_watch",
+    "watchlist_snapshot",
+)
+_CN_EOD_SETTLE_LOCK = threading.Lock()
+
+
+def _rewrite_in_zone_pullback_copy(text: str, buy_low: float, buy_high: float, cur: str, nd: int) -> str:
+    if not text or "回踩" not in text:
+        return text
+    s = str(text)
+    z_en = f"{cur}{buy_low:.{nd}f}–{cur}{buy_high:.{nd}f}"
+    z_em = f"{cur}{buy_low:.{nd}f}—{cur}{buy_high:.{nd}f}"
+    s = s.replace(f"回踩 {z_en} 赔率占优", f"现价落入买区 {z_en} 赔率占优")
+    s = s.replace(f"回踩 {z_em} 赔率占优", f"现价落入买区 {z_en} 赔率占优")
+    return s.replace("分批低吸", "内分批承接").replace("回踩 ", "买区 ").replace("回踩", "买区")
+
+
+def harmonize_stock_response(payload: dict[str, Any], *, now_dt: datetime | None = None) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return payload
+    d, r, sz = payload.get("diagnosis"), payload.get("reasoning"), payload.get("sizing")
+    if not isinstance(d, dict) or not isinstance(r, dict):
+        return payload
+    tp = d.get("trade_plan") if isinstance(d.get("trade_plan"), dict) else {}
+    mkt = str(d.get("market") or "CN").upper()
+    cur = "$" if mkt == "US" else "¥"
+    px = float(tp.get("price") or 0.0)
+    nd = 2 if (mkt == "US" or px >= 10.0) else 3
+    b_lo, b_hi, sl = float(tp.get("ideal_buy_low") or 0.0), float(tp.get("ideal_buy_high") or 0.0), float(tp.get("stop_loss") or 0.0)
+    tier = str(d.get("conviction_tier") or "C").upper()
+    cat = str(d.get("category") or "")
+    veto = d.get("veto") if isinstance(d.get("veto"), dict) else {}
+    net_rr = d.get("net_reward_risk")
+    ext_sess = payload.get("extended_session") if isinstance(payload.get("extended_session"), dict) else {}
+    ext_q = ext_sess.get("quote") if isinstance(ext_sess.get("quote"), dict) else {}
+    ext_g = ext_sess.get("guard") if isinstance(ext_sess.get("guard"), dict) else {}
+    eff_ext_g = ext_g if ext_q.get("is_live_extended_now") else {}
+    sz_dict = sz if isinstance(sz, dict) else {}
+
+    cn_ev_sev, _ = is_cn_event_severe_gated(d)
+    gated = bool(
+        veto.get("ice_veto")
+        or veto.get("blacklist_veto")
+        or is_overheat_gated(d, eff_ext_g)
+        or is_supply_fade_gated(d)
+        or is_sharp_drop_gated(d)
+        or is_single_day_chase_gated(d, mkt)
+        or is_multi_day_chase_gated(d, mkt)
+        or cn_ev_sev
+        or is_cn_tail_spike_gated(d)
+        or is_imminent_earnings_gate(d.get("event_risk"), max_days=2)
+        or (eff_ext_g.get("active") and eff_ext_g.get("action_override"))
+        or not bool(sz_dict.get("order_plan_valid", True))
+    )
+    in_buy_zone = bool(
+        not gated
+        and tier in {"A", "B"}
+        and cat in {"dip", "leader", "ignition", "hedge"}
+        and b_lo > 0
+        and b_hi > 0
+        and sl > 0
+        and px > sl
+        and b_lo * 0.998 <= px <= b_hi * 1.002
+        and (net_rr is None or float(net_rr) >= 1.05)
+    )
+    cur_now = now_dt if now_dt is not None else datetime.now(_SSOT_TZ_CN if mkt == "CN" else _SSOT_TZ_ET)
+    exec_sh = int(sz_dict.get("exec_shares", sz_dict.get("shares", d.get("exec_shares", 0))) or 0)
+    camp_pct = float(sz_dict.get("campaign_max_pct", d.get("campaign_max_pct", d.get("position_pct", 0.0))) or 0.0)
+
+    if in_buy_zone and str(d.get("action") or "") in {"WAIT_PULLBACK", "NO_BUY", "BUY_NOW"}:
+        from backend.engine import ACTION_LABELS, build_cio_reasoning
+
+        act_lbl, conv_lbl = resolve_sizing_aware_action_labels(
+            action_state="IN_BUY_ZONE",
+            conviction_tier=tier,
+            symbol=str(d.get("symbol") or ""),
+            market=mkt,
+            asset_class=str(d.get("asset_class") or "equity"),
+            exec_shares=exec_sh,
+            campaign_max_pct=camp_pct,
+            zero_share_reason_code=sz_dict.get("zero_share_reason_code"),
+            sizing_binding_constraint=str(sz_dict.get("sizing_binding_constraint") or ""),
+        )
+        conv_lbl = sanitize_intraday_tail_copy(conv_lbl, mkt, now_dt=cur_now)
+        was_wait = str(d.get("action") or "") != "BUY_NOW"
+        d["action"] = "BUY_NOW"
+        d["action_label"] = ACTION_LABELS.get("BUY_NOW", "BUY_NOW")
+        d["action_state"] = "IN_BUY_ZONE"
+        d["action_state_label"] = act_lbl
+        d["conviction_label"] = conv_lbl
+        d["conviction_cn"] = conv_lbl
+        if isinstance(d.get("decision_plan"), dict):
+            d["decision_plan"]["action_state"] = "IN_BUY_ZONE"
+            d["decision_plan"]["action_state_label"] = act_lbl
+            d["decision_plan"]["legacy_action"] = "BUY_NOW"
+            d["decision_plan"]["conviction_label"] = conv_lbl
+
+        pos_lbl = str(d.get("position_label") or sz_dict.get("position_label") or "")
+        if camp_pct > 0 and pos_lbl.startswith("回踩"):
+            new_pos = pos_lbl.replace("回踩分批", "买区分批", 1).replace("回踩观察", "买区试仓", 1)
+            new_tone = "sage" if exec_sh > 0 else "ochre"
+            d["position_label"] = new_pos
+            d["position_tone"] = new_tone
+            sz_dict["position_label"] = new_pos
+            sz_dict["position_tone"] = new_tone
+
+        if isinstance(d.get("catalyst_note"), str):
+            d["catalyst_note"] = sanitize_intraday_tail_copy(
+                _rewrite_in_zone_pullback_copy(d["catalyst_note"], b_lo, b_hi, cur, nd), mkt, now_dt=cur_now
+            )
+        if isinstance(d.get("entry_zone"), str) and "等回踩" in d["entry_zone"]:
+            d["entry_zone"] = f"分批承接 {cur}{b_lo:.{nd}f}–{cur}{b_hi:.{nd}f}"
+        if isinstance(d.get("action_plan"), str) and "等回踩" in d["action_plan"]:
+            d["action_plan"] = d["action_plan"].replace("忌追高 · 等回踩", "分批承接")
+
+        if was_wait or "好票等回踩" in str(r.get("action_short") or "") or "不在优势区" in str(r.get("key_conflict") or ""):
+            rebuilt_r = build_cio_reasoning(
+                d,
+                payload.get("profile") if isinstance(payload.get("profile"), dict) else {},
+                payload.get("news") if isinstance(payload.get("news"), dict) else {"items": []},
+                payload.get("extra_metrics") if isinstance(payload.get("extra_metrics"), dict) else {},
+                sz_dict,
+                ext_quote=ext_q,
+                ext_guard=ext_g,
+                news_signal=r.get("news_signal") if isinstance(r.get("news_signal"), dict) else None,
+                now_dt=cur_now,
+            )
+            r.update(rebuilt_r)
+
+        r["action_short"] = act_lbl
+        r["conviction_cn"] = conv_lbl
+        if exec_sh == 0 and camp_pct > 0:
+            r["short_call"] = (
+                f"现价位于买区 {cur}{b_lo:.{nd}f}~{cur}{b_hi:.{nd}f}，但最小申报一手止损额超当前账户风险预算，"
+                f"小账户观望不强开，破 {cur}{sl:.{nd}f} 止损"
+            )
+    elif d.get("action_state") in {"IN_BUY_ZONE", "BREAKOUT_ACTION"} and d.get("action_state_label"):
+        r["action_short"] = str(d["action_state_label"])
+        if d.get("conviction_label"):
+            d["conviction_cn"] = str(d["conviction_label"])
+            r["conviction_cn"] = str(d["conviction_label"])
+    return payload
+
+
+def harmonize_picks_response(payload: dict[str, Any], *, now_dt: datetime | None = None) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("snapshot"), dict):
+        return payload
+    snapshot = payload["snapshot"]
+    mkt = str(snapshot.get("market") or payload.get("market") or "CN").upper()
+    cur = "$" if mkt == "US" else "¥"
+    cur_now = now_dt if now_dt is not None else datetime.now(_SSOT_TZ_CN if mkt == "CN" else _SSOT_TZ_ET)
+    outside_tail = not is_tail_session_window(mkt, cur_now)
+
+    for list_key in _SSOT_LIST_KEYS:
+        arr = snapshot.get(list_key)
+        if not isinstance(arr, list):
+            continue
+        for it in arr:
+            if not isinstance(it, dict):
+                continue
+            tp = it.get("trade_plan") if isinstance(it.get("trade_plan"), dict) else {}
+            px = float(tp.get("price") or 0.0)
+            nd = 2 if (mkt == "US" or px >= 10.0) else 3
+            b_lo, b_hi, sl = float(tp.get("ideal_buy_low") or 0.0), float(tp.get("ideal_buy_high") or 0.0), float(tp.get("stop_loss") or 0.0)
+            tier = str(it.get("conviction_tier") or "C").upper()
+            cat = str(it.get("category") or "")
+            live_st = str(it.get("live_status") or "")
+            veto_obj = it.get("veto") if isinstance(it.get("veto"), dict) else {}
+            net_rr = it.get("net_reward_risk")
+            sz = it.get("sizing") if isinstance(it.get("sizing"), dict) else {}
+            exec_sh = int(it.get("exec_shares") if it.get("exec_shares") is not None else (sz.get("exec_shares", sz.get("shares", 0)) or 0))
+            camp_pct = float(it.get("campaign_max_pct") if it.get("campaign_max_pct") is not None else (it.get("target_position_pct", it.get("position_pct", 0.0)) or 0.0))
+            cn_ev_sev, _ = is_cn_event_severe_gated(it)
+            gated = bool(
+                it.get("veto_ice")
+                or veto_obj.get("ice_veto")
+                or veto_obj.get("blacklist_veto")
+                or veto_obj.get("overheat_brake")
+                or veto_obj.get("supply_fade_warn")
+                or it.get("chase_locked_in_place")
+                or live_st in {"OUT_OF_BUY_ZONE", "DOWNGRADED", "INVALIDATED"}
+                or is_single_day_chase_gated(it, mkt)
+                or is_multi_day_chase_gated(it, mkt)
+                or is_sharp_drop_gated(it)
+                or cn_ev_sev
+                or is_cn_tail_spike_gated(it)
+            )
+            if (
+                not gated
+                and tier in {"A", "B"}
+                and cat in {"dip", "leader", "ignition", "hedge"}
+                and b_lo > 0
+                and b_hi > 0
+                and (sl <= 0 or px > sl)
+                and b_lo * 0.998 <= px <= b_hi * 1.002
+                and (net_rr is None or float(net_rr) >= 1.05)
+                and str(it.get("action") or "") in {"WAIT_PULLBACK", "BUY_NOW"}
+            ):
+                act_lbl, conv_lbl = resolve_sizing_aware_action_labels(
+                    action_state="IN_BUY_ZONE",
+                    conviction_tier=tier,
+                    symbol=str(it.get("symbol") or ""),
+                    market=mkt,
+                    asset_class=str(it.get("asset_class") or "equity"),
+                    exec_shares=exec_sh,
+                    campaign_max_pct=camp_pct,
+                    zero_share_reason_code=sz.get("zero_share_reason_code"),
+                    sizing_binding_constraint=str(sz.get("sizing_binding_constraint") or ""),
+                )
+                conv_lbl = sanitize_intraday_tail_copy(conv_lbl, mkt, now_dt=cur_now)
+                it["action"] = "BUY_NOW"
+                it["regular_action"] = "BUY_NOW"
+                it["action_state"] = "IN_BUY_ZONE"
+                it["action_state_label"] = act_lbl
+                it["action_short"] = act_lbl
+                it["conviction_label"] = conv_lbl
+                it["conviction_cn"] = conv_lbl
+                if isinstance(it.get("decision_plan"), dict):
+                    it["decision_plan"]["action_state"] = "IN_BUY_ZONE"
+                    it["decision_plan"]["action_state_label"] = act_lbl
+                    it["decision_plan"]["legacy_action"] = "BUY_NOW"
+                    it["decision_plan"]["conviction_label"] = conv_lbl
+                pos_lbl = str(it.get("position_label") or "")
+                if camp_pct > 0 and pos_lbl.startswith("回踩分批"):
+                    new_pos = pos_lbl.replace("回踩分批", "买区分批", 1)
+                    it["position_label"] = new_pos
+                    it["position_tone"] = "sage" if exec_sh > 0 else "ochre"
+                    if isinstance(sz, dict):
+                        sz["position_label"] = new_pos
+                        sz["position_tone"] = it["position_tone"]
+                if isinstance(it.get("catalyst_note"), str):
+                    it["catalyst_note"] = _rewrite_in_zone_pullback_copy(it["catalyst_note"], b_lo, b_hi, cur, nd)
+                rg = it.get("reasoning")
+                if isinstance(rg, dict) and isinstance(rg.get("short_why"), str):
+                    rg["short_why"] = _rewrite_in_zone_pullback_copy(rg["short_why"], b_lo, b_hi, cur, nd)
+            elif str(it.get("action_state") or "") in {"IN_BUY_ZONE", "BREAKOUT_ACTION"} and it.get("action_state_label"):
+                it["action_short"] = str(it["action_state_label"])
+
+            if outside_tail:
+                if isinstance(it.get("catalyst_note"), str):
+                    it["catalyst_note"] = sanitize_intraday_tail_copy(it["catalyst_note"], mkt, now_dt=cur_now)
+                rg = it.get("reasoning")
+                if isinstance(rg, dict):
+                    for rk in ("short_why", "why_now", "one_liner", "execution"):
+                        if isinstance(rg.get(rk), str):
+                            rg[rk] = sanitize_intraday_tail_copy(rg[rk], mkt, now_dt=cur_now)
+    return payload
+
+
+def settle_cn_post_close_snapshot_if_needed() -> bool:
+    from backend.engine import is_market_live_intraday
+    from backend.picks_engine import _LIVE_INTEGRITY_CACHE, _PICKS_LOCK
+
+    if not _CN_EOD_SETTLE_LOCK.acquire(blocking=False):
+        return False
+    try:
+        if is_market_live_intraday("CN").get("is_intraday"):
+            return False
+        now_cn = datetime.now(_SSOT_TZ_CN)
+        latest_p = APP_ROOT / "data" / "daily_picks" / "latest_CN.json"
+        if not latest_p.is_file():
+            return False
+        snap = json.loads(latest_p.read_text(encoding="utf-8"))
+        if not isinstance(snap, dict) or snap.get("cn_post_close_settled"):
+            return False
+        snap_d = str(snap.get("date") or "")[:10]
+        gen_hhmm = str(snap.get("generated_at") or "")[11:16]
+        has_intra = any(bool((x.get("trade_plan") or {}).get("is_intraday_anchored")) for x in (snap.get("top_picks") or []) if isinstance(x, dict))
+        if not ((snap_d == now_cn.strftime("%Y-%m-%d") and now_cn.hour >= 15 and gen_hhmm < "15:00") or has_intra):
+            return False
+
+        syms: list[str] = []
+        for lk in ("top_picks", "tech_top_picks", "etf_top_picks", "bottom_ignition_picks", "pullback_watch"):
+            for it in (snap.get(lk) or []):
+                if isinstance(it, dict) and it.get("symbol"):
+                    s_u = str(it["symbol"]).upper()
+                    if s_u not in syms:
+                        syms.append(s_u)
+        eod_map: dict[str, dict[str, Any]] = {}
+        for s_u in syms[:24]:
+            try:
+                res = harmonize_stock_response(analyze_stock(s_u, force_refresh=False, now_dt=now_cn), now_dt=now_cn)
+                if res.get("ok") and isinstance(res.get("diagnosis"), dict):
+                    eod_map[s_u] = res
+            except Exception:
+                continue
+        if not eod_map:
+            return False
+
+        for lk in _SSOT_LIST_KEYS:
+            for it in (snap.get(lk) or []):
+                if not isinstance(it, dict) or not it.get("symbol"):
+                    continue
+                hit = eod_map.get(str(it["symbol"]).upper())
+                if not hit:
+                    continue
+                d_eod = hit["diagnosis"]
+                tp_eod = d_eod.get("trade_plan") or {}
+                if str(d_eod.get("as_of_date") or snap_d)[:10] != snap_d:
+                    continue
+                if isinstance(it.get("trade_plan"), dict) and tp_eod:
+                    for k_tp in ("price", "eod_close", "atr14", "atr14_eod", "is_intraday_anchored", "ideal_buy_low", "ideal_buy_high", "buy_zone_anchor_label", "breakout_trigger", "chase_limit", "chase_redline", "stop_loss", "stop_loss_anchor_label", "stop_pct_from_now", "target_1", "target_2", "net_rr_market", "net_rr_pullback", "effective_rr"):
+                        if k_tp in tp_eod:
+                            it["trade_plan"][k_tp] = tp_eod[k_tp]
+                if d_eod.get("invalidation_rule"):
+                    it["invalidation_rule"] = d_eod["invalidation_rule"]
+                    if isinstance(it.get("reasoning"), dict):
+                        it["reasoning"]["invalidation_rule"] = d_eod["invalidation_rule"]
+                        it["reasoning"]["risk_guard"] = d_eod["invalidation_rule"]
+                        it["reasoning"]["base_risk_guard"] = d_eod["invalidation_rule"]
+                if isinstance(d_eod.get("decision_plan"), dict):
+                    it["decision_plan"] = dict(d_eod["decision_plan"])
+
+        harmonize_picks_response({"market": "CN", "snapshot": snap}, now_dt=now_cn)
+        snap["cn_post_close_settled"] = True
+        tmp_p = latest_p.parent / ".latest_CN.eod_settle.tmp"
+        tmp_p.write_text(json.dumps(sanitize_json(snap), ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_p, latest_p)
+        with _PICKS_LOCK:
+            _LIVE_INTEGRITY_CACHE.pop("CN", None)
+        return True
+    except Exception:
+        return False
+    finally:
+        _CN_EOD_SETTLE_LOCK.release()
+
 from backend.picks_engine import (  # noqa: E402
     DailyPicksScheduler,
     compute_next_run_times,
@@ -555,7 +911,7 @@ class ScoutRequestHandler(BaseHTTPRequestHandler):
             refresh_ext = can_force_refresh and qs.get("refresh", ["0"])[0] == "1"
             self._send_json(
                 HTTPStatus.OK,
-                get_picks_payload(market=mkt, date_str=date_str, refresh_ext=refresh_ext),
+                harmonize_picks_response(get_picks_payload(market=mkt, date_str=date_str, refresh_ext=refresh_ext)),
                 head_only=head_only,
             )
             return
@@ -641,7 +997,7 @@ class ScoutRequestHandler(BaseHTTPRequestHandler):
                 return
             force = can_force_refresh and qs.get("refresh", ["0"])[0] == "1"
             try:
-                res = analyze_stock(raw_ticker, force_refresh=force)
+                res = harmonize_stock_response(analyze_stock(raw_ticker, force_refresh=force))
                 code = HTTPStatus.OK if res.get("ok") else HTTPStatus.NOT_FOUND
                 self._send_json(code, res, head_only=head_only)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -909,11 +1265,15 @@ def main() -> None:
     _wl_timer.daemon = True
     _wl_timer.name = "WatchlistStartupWarmup"
     _wl_timer.start()
-    _warm_timer = threading.Timer(18.0, lambda: get_cn_universe_cache().ensure_warm(force=False))
+    def _warm_cn_and_settle() -> None:
+        get_cn_universe_cache().ensure_warm(force=False)
+        settle_cn_post_close_snapshot_if_needed()
+
+    _warm_timer = threading.Timer(18.0, _warm_cn_and_settle)
     _warm_timer.daemon = True
     _warm_timer.name = "CNStartupWarmup"
     _warm_timer.start()
-    _us_warm_timer = threading.Timer(34.0, lambda: get_us_universe_cache().ensure_warm(force=False))
+    _us_warm_timer = threading.Timer(38.0, lambda: get_us_universe_cache().ensure_warm(force=False))
     _us_warm_timer.daemon = True
     _us_warm_timer.name = "USStartupWarmup"
     _us_warm_timer.start()
