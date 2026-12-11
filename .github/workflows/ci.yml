@@ -81,8 +81,8 @@ jobs:
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         run: |
           if [ -z "${VPS_HOST}" ] || [ -z "${VPS_SSH_KEY}" ] || [ -z "${VPS_KNOWN_HOSTS}" ]; then
-            echo "::notice::VPS_HOST / VPS_SSH_KEY / VPS_KNOWN_HOSTS secret not configured; skipping VPS auto-deploy."
-            exit 0
+            echo "::error::Missing required VPS deploy secrets (VPS_HOST / VPS_SSH_KEY / VPS_KNOWN_HOSTS); refusing silent exit-0 skip."
+            exit 1
           fi
 
           SSH_USER="${VPS_USER:-root}"
@@ -145,15 +145,15 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Deploy Cloudflare Worker & SPA bundle (if secrets configured)
+      - name: Deploy Cloudflare Worker & SPA bundle (fail-closed)
         if: steps.filter_worker.outputs.should_deploy_worker == 'true'
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: |
           if [ -z "${CF_ACCOUNT_ID}" ] || [ -z "${CF_API_TOKEN}" ]; then
-            echo "::notice::CF_ACCOUNT_ID / CF_API_TOKEN secret not configured; skipping Cloudflare Worker auto-deploy."
-            exit 0
+            echo "::error::Missing required Cloudflare Worker secrets (CF_ACCOUNT_ID / CF_API_TOKEN); refusing silent exit-0 skip."
+            exit 1
           fi
           pip install --disable-pip-version-check requests>=2.31
           python scripts/deploy_worker.py

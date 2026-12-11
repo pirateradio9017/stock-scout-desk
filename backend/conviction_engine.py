@@ -23,35 +23,24 @@ from statistics import median
 from typing import Any, Literal
 from urllib.parse import quote as url_quote
 
-import numpy as np
 import pandas as pd
 import requests
 
 from backend.decision_plan import (
-    ACTION_STATE_LABELS_CN,
     apply_five_pillar_hard_caps,
     compute_resistance_aware_rr,
     is_tail_session_window,
     resolve_action_consistent_conviction_label,
     resolve_sizing_aware_action_labels,
-    round_ashare_shares,
     round_market_shares,
     sanitize_intraday_tail_copy,
 )
 from backend.hrp_allocator import compute_hrp_portfolio_weights
 from backend.session_rotation import (
-    CN_ROTATION_THEMES,
-    CN_THEME_META,
     HIGH_VOL_SPECULATIVE_SYMBOLS,
-    THEMATIC_SYMBOL_META,
 )
 from backend.taxonomy import (
-    CN_SYMBOL_MAINLINE_OVERRIDES,
-    EXTRA_CLUSTER_TO_ETF,
     MAINLINE_SPECS,
-    US_SYMBOL_MAINLINE_OVERRIDES,
-    is_pure_hard_tech_equity,
-    normalize_symbol_cluster,
     resolve_symbol_mainline,
 )
 
@@ -1683,7 +1672,11 @@ def enforce_hard_risk_gates(
 
     # Track A right-side leader in RISK_ON below chase_redline (EMA10 + 2.5*ATR) exempts conventional extension brake
     dt_ctx = item.get("dual_track") if isinstance(item.get("dual_track"), dict) else {}
-    eff_chase_exempt = bool(chase_exemption_active or dt_ctx.get("chase_exemption_active", False))
+    eff_chase_exempt = bool(
+        (chase_exemption_active or dt_ctx.get("chase_exemption_active", False))
+        and not dt_ctx.get("exceeds_chase_redline")
+        and eg.get("code") != "EXT_GAP_CHASE_GUARD"
+    )
     tp_chk = item.get("trade_plan") or {}
     px_chk = _sf(tp_chk.get("price"))
     redline_chk = _sf(dt_ctx.get("chase_redline")) or _sf(tp_chk.get("chase_redline"))
@@ -2790,6 +2783,24 @@ def _compute_cppi_throttle_for_portfolio(
         return {"scale": round(scale, 4), "cushion_ratio": round(c_ratio, 4), "cash_lock": c_ratio < 0.03, "manual_review_required": c_ratio < 0.03}
 
 
+def _is_chase_overheat_exempt(item: dict[str, Any], market: str) -> bool:
+    """Native RISK_ON Track A right-side leader conventional MA-overheat exemption without mutating indicators."""
+    dt_i = item.get("dual_track") if isinstance(item.get("dual_track"), dict) else {}
+    eg_i = item.get("extended_guard") if isinstance(item.get("extended_guard"), dict) else {}
+    tp_i = item.get("trade_plan") if isinstance(item.get("trade_plan"), dict) else {}
+    px_i = _sf(tp_i.get("price"))
+    redline_i = _sf(dt_i.get("chase_redline")) or _sf(tp_i.get("chase_redline"))
+    if px_i is not None and redline_i is not None and px_i > redline_i:
+        return False
+    return bool(
+        dt_i.get("chase_exemption_active")
+        and not dt_i.get("exceeds_chase_redline")
+        and eg_i.get("code") != "EXT_GAP_CHASE_GUARD"
+        and not is_single_day_chase_gated(item, market)
+        and not is_multi_day_chase_gated(item, market)
+    )
+
+
 def allocate_portfolio_positions(
     items: list[dict[str, Any]],
     *,
@@ -2799,13 +2810,14 @@ def allocate_portfolio_positions(
     cfg: dict[str, Any],
     frames: dict[str, pd.DataFrame] | None = None,
     llm_hints: dict[str, dict[str, Any]] | None = None,
-    max_active_positions: int = 7,
+    max_active_positions: int | None = None,
     use_hrp: bool | None = None,
     use_vol_target: bool | None = None,
     account_drawdown_pct: float | None = None,
     macro_hard_cap_pct: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Allocate coherent top-down target weights AND separate exact executable account allocation."""
+    eff_max_active = min(10, len(items)) if max_active_positions is None else max(0, int(max_active_positions))
     hints = {k.upper(): v for k, v in (llm_hints or {}).items()}
     hrp_active = _is_registry_strategy_active("ql_55_hrp_allocator") if use_hrp is None else bool(use_hrp)
     vt_active = _is_registry_strategy_active("ql_51_vol_targeting") if use_vol_target is None else bool(use_vol_target)
@@ -2866,6 +2878,7 @@ def allocate_portfolio_positions(
             rr_missing = "交易计划价位不变量失效(" + ";".join(pchk["violations"][:2]) + ")"
         cat: SetupCategory = it.get("category", "watch")
         raw_sc = int(it.get("conviction_score") or 50)
+        chase_exempt = _is_chase_overheat_exempt(it, market)
         g_score, g_tier, g_label, g_reasons = enforce_hard_risk_gates(
             it,
             score=raw_sc,
@@ -2874,6 +2887,7 @@ def allocate_portfolio_positions(
             ext_guard=it.get("extended_guard"),
             rr_missing_reason=rr_missing,
             market=market,
+            chase_exemption_active=chase_exempt,
         )
         if not pchk["valid"]:
             for v_msg in pchk["violations"]:
@@ -2882,7 +2896,7 @@ def allocate_portfolio_positions(
         gated_overrides[idx] = (g_score, g_tier, g_label, g_reasons)
 
         vetoed = bool(it.get("veto_ice")) or bool((it.get("veto") or {}).get("blacklist_veto")) or bool((it.get("veto") or {}).get("ice_veto"))
-        overheat = is_overheat_gated(it)
+        overheat = False if chase_exempt else is_overheat_gated(it, it.get("extended_guard"))
         supply_fade = is_supply_fade_gated(it)
         sharp_drop = is_sharp_drop_gated(it)
         single_day_chase = is_single_day_chase_gated(it, market)
@@ -2899,7 +2913,7 @@ def allocate_portfolio_positions(
         min_alloc_rr = 0.55 if is_defensive_hedge_etf else 1.05
         if (
             desired_budget > 0
-            and max_active_positions > 0
+            and eff_max_active > 0
             and g_tier in ("A", "B")
             and cat != "avoid"
             and not vetoed
@@ -2915,7 +2929,7 @@ def allocate_portfolio_positions(
             and not it.get("leveraged")
             and net_rr is not None
             and net_rr >= min_alloc_rr
-            and len(eligible_indices) < max_active_positions
+            and len(eligible_indices) < eff_max_active
         ):
             sym_u = it["symbol"].upper()
             h = hints.get(sym_u) or {}
@@ -3097,7 +3111,8 @@ def allocate_portfolio_positions(
         h = hints.get(sym_u) or {}
         raw_role = re.sub(r"\s*[（(]\s*\d+%?\s*[)）]\s*$", "", str(h.get("role_label") or "").strip()).strip()
         ind = it.get("indicators") or {}
-        overheat = is_overheat_gated(it)
+        chase_exempt = _is_chase_overheat_exempt(it, market)
+        overheat = False if chase_exempt else is_overheat_gated(it, it.get("extended_guard"))
         supply_fade = is_supply_fade_gated(it)
         sharp_drop = is_sharp_drop_gated(it)
         single_day_chase = is_single_day_chase_gated(it, market)

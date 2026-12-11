@@ -84,14 +84,12 @@ from advisor.playbooks import (  # noqa: E402
 )
 from backend.conviction_engine import (  # noqa: E402
     CATEGORY_LABELS,
-    EXTRA_CLUSTER_TO_ETF,
     build_buyer_catalyst_and_plan,
     build_setup_valuation,
     build_valuation_tag_and_score,
     classify_setup_category,
     compute_five_pillar_conviction,
     compute_macro_risk_budget,
-    compute_net_reward_risk,
     compute_single_stock_position_guide,
     fetch_us_equity_valuation_one,
     is_cn_event_severe_gated,
@@ -104,9 +102,12 @@ from backend.conviction_engine import (  # noqa: E402
     is_single_day_chase_gated,
     is_supply_fade_gated,
     load_cn_cluster_pe_cache,
-    normalize_symbol_cluster,
     reconcile_action_with_conviction,
     resolve_symbol_mainline,
+)
+from backend.taxonomy import (  # noqa: E402
+    EXTRA_CLUSTER_TO_ETF,
+    normalize_symbol_cluster,
 )
 from backend.cn_market_intel import (  # noqa: E402
     fetch_cn_event_risk_batch,
@@ -115,7 +116,6 @@ from backend.cn_market_intel import (  # noqa: E402
 from backend.decision_plan import (  # noqa: E402
     build_decision_plan,
     compute_resistance_aware_rr,
-    is_tail_session_window,
     resolve_action_consistent_conviction_label,
     sanitize_intraday_tail_copy,
 )
@@ -142,7 +142,6 @@ from backend.session_rotation import (  # noqa: E402
 )
 from backend.trading_desk_bridge import (  # noqa: E402
     format_news_recency_tag,
-    load_trading_desk_breaking_news,
     load_trading_desk_brief,
     load_trading_desk_live_quotes,
 )

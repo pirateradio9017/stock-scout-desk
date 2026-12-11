@@ -18,7 +18,7 @@ import math
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -51,7 +51,6 @@ from advisor.advanced_signals import assess_market_regime, compute_rrg_quadrant 
 from advisor.data_loader import (  # noqa: E402
     CN_CLUSTER_FALLBACK_ETF,
     CN_CLUSTER_TO_ETF,
-    FundamentalsStore,
     _has_missing_weekdays,
     _merge_incremental,
     _overlay_cn_spot_bar,
@@ -62,16 +61,13 @@ from advisor.data_loader import (  # noqa: E402
     get_last_cn_trading_day,
     is_market_live_intraday,
     load_macro_snapshot,
-    resolve_cn_style_benchmark,
 )
-from advisor.playbooks import evaluate_stock_fusion, load_calibration_weights  # noqa: E402
 from backend.cn_market_intel import (  # noqa: E402
     _cn_elapsed_trading_minutes,
     _cn_expected_volume_share,
     fetch_cn_market_weather,
 )
-from backend.session_rotation import compute_cn_theme_rotation, fetch_cn_session_rotation  # noqa: E402
-from scripts.scan_picks import compute_pick_rank_score  # noqa: E402
+from backend.session_rotation import fetch_cn_session_rotation  # noqa: E402
 
 REGIME_SHORT_CN: dict[str, str] = {
     "RISK_ON": "顺风进攻",

@@ -23,20 +23,24 @@ import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import requests
 
 from backend.decision_plan import (
     CN_MAIN_GEM_MIN_AMT_20D_YI,
     CN_MAIN_GEM_MIN_CAP_YI,
     CN_STAR_MIN_AMT_20D_YI,
     CN_STAR_MIN_CAP_YI,
+    TZ_ET,
     classify_cn_board_regime,
 )
+from backend.taxonomy import normalize_symbol_cluster
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = APP_ROOT / "data"
@@ -444,8 +448,10 @@ def build_active_universe(
         core_etfs = US_CORE_ETFS
         core_leaders = US_CORE_LEADERS
 
-    eff_target = max(1, min(hi_cap, int(target_size or def_target)))
+    preserve_static_base = target_size is None
+    eff_target = max(1, min(hi_cap, int(target_size))) if target_size is not None else max(1, len(meta_map) + len(em_snapshot_rows or []))
     em_map = {str(r.get("symbol") or "").upper(): r for r in (em_snapshot_rows or []) if r.get("symbol")}
+    static_base_keys = {str(k).upper() for k in meta_map.keys()}
 
     # Merge any newly discovered high-liquidity Eastmoney dynamic candidates (metadata shell; no eager per-stock fetch)
     combined_meta: dict[str, dict[str, Any]] = {str(k).upper(): dict(v) for k, v in meta_map.items()}
@@ -562,9 +568,32 @@ def build_active_universe(
             break
         _add(sym, "DYNAMIC")
 
-    # 4. If eligible pool is below target floor (e.g. offline test/local subset without market-cap tags),
-    # backfill ONLY with highest-turnover non-ST, non-BSE-micro equities that still pass liquidity floor
-    if len(selected) < min(lo_cap, len(combined_meta)):
+    # 4. Static-base preservation vs explicit target_size compatibility:
+    #    - Default production path (`target_size is None`): preserve 100% of static base symbols
+    #      (NEVER shrink the 1,025 CN / 663 US static base pool down to 360/260!).
+    #    - Explicit `target_size` (unit-test budget-cap compatibility): backfill only non-ST/non-cold up to eff_target.
+    if preserve_static_base:
+        for sym in sorted(static_base_keys):
+            if sym in selected:
+                continue
+            vm = vis_map.get(sym) or {}
+            info = dict(combined_meta[sym])
+            tier_tag = str(vm.get("pool_tier") or "CORE")
+            info["pool_tier"] = tier_tag
+            info["visibility"] = vm
+            info["board_regime"] = vm.get("board_regime")
+            info["sub_board"] = vm.get("sub_board")
+            info["limit_pct"] = vm.get("limit_pct")
+            info["avg_amount_20d_yi"] = vm.get("avg_amount_20d_yi")
+            info["market_cap_yi"] = vm.get("market_cap_yi")
+            info["avg_dollar_vol_20d_m"] = vm.get("avg_dollar_vol_20d_m")
+            info["market_cap_b"] = vm.get("market_cap_b")
+            info["liquidity_pct_rank"] = vm.get("liquidity_pct_rank")
+            info["visibility_tier"] = vm.get("visibility_tier")
+            info["visibility_boost"] = vm.get("visibility_boost")
+            info["track_a_liquidity_ok"] = vm.get("track_a_liquidity_ok")
+            selected[sym] = info
+    elif len(selected) < min(lo_cap, len(combined_meta)):
         fallback_cands = [
             s for s in combined_meta
             if s not in selected
@@ -590,6 +619,7 @@ def build_active_universe(
         "generated_at": (now_dt or datetime.now(TZ_CN)).astimezone(TZ_CN).strftime("%Y-%m-%d %H:%M:%S UTC+8"),
         "source_universe_total": len(combined_meta),
         "active_total": len(selected),
+        "static_base_preserved": preserve_static_base,
         "core_count": core_count,
         "dynamic_count": dynamic_count,
         "watchlist_count": watchlist_count,
@@ -625,6 +655,7 @@ def load_or_refresh_active_universe_cache(
     spot_map: dict[str, dict[str, Any]] | None = None,
     allow_network: bool = False,
     force: bool = False,
+    target_size: int | None = None,
     cache_dir: Path | None = None,
     now_dt: datetime | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
@@ -671,6 +702,7 @@ def load_or_refresh_active_universe_cache(
         frames=frames,
         spot_map=spot_map,
         em_snapshot_rows=em_rows,
+        target_size=target_size,
         now_dt=now_dt,
     )
 
@@ -734,3 +766,536 @@ def _rehydrate_from_cache(
     summary["active_total"] = len(out)
     summary["from_cache"] = True
     return out, summary
+
+
+# ---------------------------------------------------------------------------
+# Additive Live Dynamic Universe Expansion (100% Static Base Union, 780MB RAM Safe)
+# ---------------------------------------------------------------------------
+
+_DYN_UNIV_LOCK = threading.RLock()
+_DYN_UNIV_MEM: dict[str, tuple[str, float, dict[str, Any]]] = {}
+_HYDRATE_LOCKS: dict[str, threading.RLock] = {
+    "CN": threading.RLock(),
+    "US": threading.RLock(),
+}
+_US_TICKER_CLEAN_RE = re.compile(r"^[A-Z]{1,5}$")
+_US_EXCLUDE_NAME_TOKENS: tuple[str, ...] = (
+    "warrant",
+    "preferred",
+    " right",
+    "rights",
+    " units",
+    " unit ",
+    "depositary shares representing a ",
+    "notes due",
+    "debenture",
+)
+_NASDAQ_SECTOR_TO_CLUSTER: dict[str, str] = {
+    "technology": "US_TECH",
+    "health care": "US_HEALTH",
+    "finance": "US_FIN",
+    "energy": "US_ENERGY",
+    "consumer discretionary": "US_CONS",
+    "consumer staples": "US_STAPLE",
+    "industrials": "US_IND",
+    "utilities": "US_UTIL",
+    "telecommunications": "US_COMM",
+    "basic materials": "US_MAT",
+    "real estate": "US_REIT",
+}
+_DISCOVERY_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
+
+
+def _parse_num_clean(val: Any) -> float:
+    if val is None:
+        return 0.0
+    s = str(val).replace("$", "").replace(",", "").replace("%", "").strip()
+    if not s or s in {"--", "N/A", "nan", "NaN"}:
+        return 0.0
+    try:
+        f = float(s)
+        return f if f == f else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _expansion_cache_file(mkt_u: str, cache_dir: Path | None = None) -> Path:
+    base = cache_dir if cache_dir is not None else DATA_DIR
+    return base / f"dynamic_universe_expansion_{mkt_u}.json"
+
+
+def _market_day_stamp(mkt_u: str, now_dt: datetime | None = None) -> str:
+    tz = TZ_CN if mkt_u == "CN" else TZ_ET
+    cur = now_dt if now_dt is not None else datetime.now(tz)
+    return cur.astimezone(tz).strftime("%Y-%m-%d") if cur.tzinfo is not None else cur.strftime("%Y-%m-%d")
+
+
+def _fetch_cn_sina_top_turnover_rows(
+    *,
+    max_pages: int = 10,
+    min_turnover_yi: float = 5.8,
+) -> list[dict[str, Any]]:
+    """Overseas-VPS-resilient A-share top-turnover snapshot via Sina Market_Center."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    sess = requests.Session()
+    sess.headers.update(_DISCOVERY_HEADERS)
+    try:
+        for pg in range(1, max_pages + 1):
+            arr: Any = None
+            try:
+                resp = sess.get(
+                    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData",
+                    params={
+                        "page": pg,
+                        "num": 100,
+                        "sort": "amount",
+                        "asc": 0,
+                        "node": "hs_a",
+                        "symbol": "",
+                        "_s_r_a": "page",
+                    },
+                    timeout=(3.0, 4.5),
+                )
+                if resp.status_code == 200:
+                    arr = resp.json()
+            except Exception:
+                break
+            if not isinstance(arr, list) or not arr:
+                break
+            last_amt_yi = 0.0
+            for row in arr:
+                if not isinstance(row, dict):
+                    continue
+                raw_sym = str(row.get("symbol") or "").strip().lower()
+                code = str(row.get("code") or "").strip()
+                name = str(row.get("name") or "").strip()
+                if not code or not name or is_st_or_delisting_name(name):
+                    continue
+                sym = ""
+                if raw_sym.startswith("sh"):
+                    sym = f"{code}.SH"
+                elif raw_sym.startswith("sz"):
+                    sym = f"{code}.SZ"
+                if not sym or sym in seen:
+                    continue
+                px = _parse_num_clean(row.get("trade"))
+                amt_yi = _parse_num_clean(row.get("amount")) / 1e8
+                cap_yi = _parse_num_clean(row.get("mktcap")) / 1e4
+                fcap_yi = _parse_num_clean(row.get("nmc")) / 1e4
+                last_amt_yi = amt_yi
+                if px <= 0 or amt_yi <= 0:
+                    continue
+                seen.add(sym)
+                out.append(
+                    {
+                        "symbol": sym,
+                        "name": name,
+                        "price": round(px, 3),
+                        "turnover_yi": round(amt_yi, 3),
+                        "total_cap_yi": round(cap_yi, 2) if cap_yi > 0 else None,
+                        "float_cap_yi": round(fcap_yi, 2) if fcap_yi > 0 else None,
+                        "pe_dyn": _parse_num_clean(row.get("per")) or None,
+                        "pb": _parse_num_clean(row.get("pb")) or None,
+                        "turnover_rate_pct": _parse_num_clean(row.get("turnoverratio")) or None,
+                        "source": "SINA_HS_A_SNAPSHOT",
+                    }
+                )
+            if last_amt_yi < min_turnover_yi:
+                break
+    finally:
+        sess.close()
+    return out
+
+
+def _fetch_us_nasdaq_liquid_rows(
+    *,
+    min_price: float = 15.0,
+    min_cap_b: float = 5.0,
+    min_dollar_vol_m: float = 150.0,
+) -> list[dict[str, Any]]:
+    """Single-request US full-market liquid equity discovery via Nasdaq Screener JSON."""
+    out: list[dict[str, Any]] = []
+    try:
+        resp = requests.get(
+            "https://api.nasdaq.com/api/screener/stocks",
+            params={"tableonly": "true", "limit": "6500", "download": "true"},
+            headers=_DISCOVERY_HEADERS,
+            timeout=(3.5, 7.5),
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        rows = ((payload.get("data") or {}).get("rows")) if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            return []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sym = str(r.get("symbol") or "").strip().upper()
+            if not sym or not _US_TICKER_CLEAN_RE.match(sym):
+                continue
+            name = str(r.get("name") or sym).strip()
+            low_nm = name.lower()
+            if any(tok in low_nm for tok in _US_EXCLUDE_NAME_TOKENS):
+                continue
+            px = _parse_num_clean(r.get("lastsale"))
+            cap_b = _parse_num_clean(r.get("marketCap")) / 1e9
+            vol = _parse_num_clean(r.get("volume"))
+            dvol_m = (px * vol) / 1e6
+            if px >= min_price and cap_b >= min_cap_b and dvol_m >= min_dollar_vol_m:
+                sec = str(r.get("sector") or "").strip().lower()
+                raw_cl = _NASDAQ_SECTOR_TO_CLUSTER.get(sec, "US_OTHER")
+                out.append(
+                    {
+                        "symbol": sym,
+                        "name": name,
+                        "price": round(px, 2),
+                        "market_cap_b": round(cap_b, 2),
+                        "avg_dollar_vol_20d_m": round(dvol_m, 1),
+                        "cluster": raw_cl,
+                        "source": "NASDAQ_SCREENER_SNAPSHOT",
+                    }
+                )
+        out.sort(key=lambda x: float(x.get("avg_dollar_vol_20d_m") or 0.0), reverse=True)
+    except Exception:
+        return []
+    return out
+
+
+def discover_additive_dynamic_universe(
+    market: str,
+    base_meta: dict[str, dict[str, Any]],
+    *,
+    allow_network: bool = True,
+    force: bool = False,
+    max_additions: int | None = None,
+    cache_dir: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Discover high-liquidity CN/US leaders missing from static manifests (100% additive union)."""
+    mkt_u = str(market or "CN").strip().upper()
+    day_key = _market_day_stamp(mkt_u)
+    base_keys = {str(k).upper() for k in base_meta.keys()}
+    cap_add = int(max_additions if max_additions is not None else (220 if mkt_u == "CN" else 200))
+    cache_p = _expansion_cache_file(mkt_u, cache_dir=cache_dir)
+    cached_payload: dict[str, Any] | None = None
+
+    if not force:
+        if cache_dir is None:
+            with _DYN_UNIV_LOCK:
+                mem_hit = _DYN_UNIV_MEM.get(mkt_u)
+                if mem_hit and mem_hit[0] == day_key and (time.monotonic() - mem_hit[1]) < 14400.0:
+                    cached_payload = mem_hit[2]
+        if cached_payload is None and cache_p.is_file():
+            try:
+                disk_obj = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(disk_obj, dict) and disk_obj.get("trade_date") == day_key and isinstance(disk_obj.get("items"), list):
+                    cached_payload = disk_obj
+                    if cache_dir is None:
+                        with _DYN_UNIV_LOCK:
+                            _DYN_UNIV_MEM[mkt_u] = (day_key, time.monotonic(), disk_obj)
+            except Exception:
+                cached_payload = None
+
+    raw_items: list[dict[str, Any]] = []
+    short_syms: set[str] = set()
+    if cached_payload is not None:
+        raw_items = [x for x in (cached_payload.get("items") or []) if isinstance(x, dict)]
+        short_syms = {str(s).upper() for s in (cached_payload.get("short_history_syms") or []) if s}
+    elif allow_network:
+        if mkt_u == "CN":
+            em_rows: list[dict[str, Any]] = []
+            try:
+                from backend.eastmoney_cn import fetch_cn_em_liquidity_snapshot
+
+                em_rows = fetch_cn_em_liquidity_snapshot(
+                    top_n=800,
+                    min_cap_yi=120.0,
+                    min_turnover_yi=6.0,
+                    force=force,
+                    allow_network=True,
+                )
+            except Exception:
+                em_rows = []
+            merged_cn: dict[str, dict[str, Any]] = {str(r["symbol"]).upper(): r for r in em_rows if r.get("symbol")}
+            if len(merged_cn) < 60:
+                for sr in _fetch_cn_sina_top_turnover_rows(max_pages=10, min_turnover_yi=5.8):
+                    su = str(sr.get("symbol") or "").upper()
+                    if su and su not in merged_cn:
+                        merged_cn[su] = sr
+            cn_cands: list[dict[str, Any]] = []
+            for su, row in merged_cn.items():
+                nm = str(row.get("name") or su).strip()
+                if is_st_or_delisting_name(nm):
+                    continue
+                b_info = classify_cn_board_regime(su, "CN", "equity")
+                if b_info["sub_board"] == "BSE_30":
+                    continue
+                min_cap = 150.0 if b_info["sub_board"] == "STAR_20" else 120.0
+                min_amt = 8.0 if b_info["sub_board"] == "STAR_20" else 6.0
+                cap_v = float(row.get("total_cap_yi") or 0.0)
+                amt_v = float(row.get("turnover_yi") or 0.0)
+                if cap_v >= min_cap and amt_v >= min_amt:
+                    cn_cands.append({**row, "symbol": su, "name": nm})
+            cn_cands.sort(key=lambda x: float(x.get("turnover_yi") or 0.0), reverse=True)
+            raw_items = cn_cands
+        else:
+            raw_items = _fetch_us_nasdaq_liquid_rows(
+                min_price=15.0,
+                min_cap_b=5.0,
+                min_dollar_vol_m=150.0,
+            )
+
+        if not raw_items and cache_p.is_file():
+            try:
+                fb_obj = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(fb_obj, dict) and isinstance(fb_obj.get("items"), list):
+                    raw_items = [x for x in fb_obj["items"] if isinstance(x, dict)]
+                    short_syms = {str(s).upper() for s in (fb_obj.get("short_history_syms") or []) if s}
+            except Exception:
+                raw_items = []
+        elif raw_items:
+            save_obj = {
+                "market": mkt_u,
+                "trade_date": day_key,
+                "updated_at": datetime.now(TZ_CN).strftime("%Y-%m-%d %H:%M:%S UTC+8"),
+                "items": raw_items,
+                "short_history_syms": sorted(short_syms),
+            }
+            if cache_dir is None:
+                with _DYN_UNIV_LOCK:
+                    _DYN_UNIV_MEM[mkt_u] = (day_key, time.monotonic(), save_obj)
+            if cache_dir is not None or os.environ.get("SCOUT_NO_CACHE_WRITE") != "1":
+                try:
+                    cache_p.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_c = cache_p.with_suffix(".tmp")
+                    tmp_c.write_text(json.dumps(save_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp_c, cache_p)
+                except Exception:
+                    pass
+
+    added: dict[str, dict[str, Any]] = {}
+    for row in raw_items:
+        su = str(row.get("symbol") or "").strip().upper()
+        if not su or su in base_keys or su in short_syms or su in added:
+            continue
+        nm = str(row.get("name") or su).strip()
+        if mkt_u == "CN":
+            cl_norm = normalize_symbol_cluster("CN", su, "CN_OTHER", name=nm)
+            added[su] = {
+                "symbol": su,
+                "name": nm,
+                "market": "CN",
+                "asset_class": "equity",
+                "cluster": cl_norm,
+                "is_delisted": False,
+                "discovered_dynamic": True,
+                "pool_tier": "DYNAMIC",
+                "avg_amount_20d_yi": row.get("turnover_yi"),
+                "market_cap_yi": row.get("total_cap_yi"),
+                "cn_spot_valuation": {
+                    "pe_dyn": row.get("pe_dyn"),
+                    "pb": row.get("pb"),
+                    "total_cap_yi": row.get("total_cap_yi"),
+                    "float_cap_yi": row.get("float_cap_yi"),
+                    "turnover_pct": row.get("turnover_rate_pct"),
+                },
+            }
+        else:
+            raw_cl = str(row.get("cluster") or "US_OTHER")
+            cl_norm = normalize_symbol_cluster("US", su, raw_cl, name=nm)
+            added[su] = {
+                "symbol": su,
+                "name": nm,
+                "market": "US",
+                "asset_class": "equity",
+                "cluster": cl_norm,
+                "leveraged": False,
+                "is_otc": False,
+                "is_delisted": False,
+                "discovered_dynamic": True,
+                "pool_tier": "DYNAMIC",
+                "price": row.get("price"),
+                "market_cap_b": row.get("market_cap_b"),
+                "avg_dollar_vol_20d_m": row.get("avg_dollar_vol_20d_m"),
+            }
+        if len(added) >= cap_add:
+            break
+    return added, short_syms
+
+
+def _record_short_history_symbols(
+    mkt_u: str,
+    new_short_syms: set[str],
+    *,
+    cache_dir: Path | None = None,
+) -> None:
+    if not new_short_syms:
+        return
+    day_key = _market_day_stamp(mkt_u)
+    cache_p = _expansion_cache_file(mkt_u, cache_dir=cache_dir)
+    with _DYN_UNIV_LOCK:
+        mem_hit = _DYN_UNIV_MEM.get(mkt_u) if cache_dir is None else None
+        payload: dict[str, Any] | None = None
+        if mem_hit and mem_hit[0] == day_key:
+            payload = dict(mem_hit[2])
+        elif cache_p.is_file():
+            try:
+                disk_obj = json.loads(cache_p.read_text(encoding="utf-8"))
+                if isinstance(disk_obj, dict) and disk_obj.get("trade_date") == day_key:
+                    payload = dict(disk_obj)
+            except Exception:
+                payload = None
+        if payload is not None:
+            merged_s = sorted(set(payload.get("short_history_syms") or []) | {s.upper() for s in new_short_syms})
+            payload["short_history_syms"] = merged_s
+            if cache_dir is None:
+                _DYN_UNIV_MEM[mkt_u] = (day_key, time.monotonic(), payload)
+            if cache_dir is not None or os.environ.get("SCOUT_NO_CACHE_WRITE") != "1":
+                try:
+                    cache_p.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_c = cache_p.with_suffix(".tmp")
+                    tmp_c.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                    os.replace(tmp_c, cache_p)
+                except Exception:
+                    pass
+
+
+def expand_warm_universe_cache(
+    market: str,
+    *,
+    allow_network: bool = True,
+    hydrate_missing_frames: bool = True,
+    on_progress: Any = None,
+) -> int:
+    """Merge live additive dynamic leaders into warm UniverseCache safely under 780MB RAM."""
+    from backend import picks_engine as _pe_mod
+    from backend.cn_realtime_engine import get_cn_universe_cache
+    from backend.us_realtime_engine import get_us_universe_cache
+
+    mkt_u = str(market or "CN").strip().upper()
+    cache = get_us_universe_cache() if mkt_u == "US" else get_cn_universe_cache()
+    cache.ensure_warm(force=False)
+    with cache._lock:
+        base_len = len(cache.meta_map)
+    # Only expand full production universes (>=400 static base symbols); leave synthetic unit-test micro-caches untouched
+    if base_len < 400:
+        return base_len
+
+    h_lock = _HYDRATE_LOCKS.get(mkt_u) or _DYN_UNIV_LOCK
+    with h_lock:
+        with cache._lock:
+            snap_meta = dict(cache.meta_map)
+        added_meta, short_known = discover_additive_dynamic_universe(
+            mkt_u, snap_meta, allow_network=allow_network, force=False
+        )
+        if short_known:
+            with cache._lock:
+                for sk in short_known:
+                    if cache.meta_map.get(sk, {}).get("discovered_dynamic"):
+                        cache.meta_map.pop(sk, None)
+                        cache.frames.pop(sk, None)
+                        if hasattr(cache, "base_stats"):
+                            cache.base_stats.pop(sk, None)
+        if not added_meta:
+            with cache._lock:
+                return len(cache.meta_map)
+
+        missing_net_syms: list[str] = []
+        disk_loaded: dict[str, Any] = {}
+        for dsym in list(added_meta.keys()):
+            with cache._lock:
+                existing_df = cache.frames.get(dsym)
+            if existing_df is not None and len(existing_df) >= 60:
+                continue
+            hot_df = _pe_mod._read_live_cache(mkt_u, dsym)
+            if hot_df is not None and not hot_df.empty:
+                if len(hot_df) >= 60:
+                    disk_loaded[dsym] = hot_df.tail(320).reset_index(drop=True)
+                else:
+                    added_meta.pop(dsym, None)
+                continue
+            missing_net_syms.append(dsym)
+
+        with cache._lock:
+            for dsym, df_d in disk_loaded.items():
+                cache.frames[dsym] = df_d
+                st_d = cache._compute_symbol_base_stats(df_d)
+                if st_d is not None and hasattr(cache, "base_stats"):
+                    cache.base_stats[dsym] = st_d
+            for dsym, dinfo in added_meta.items():
+                if dsym not in missing_net_syms or not hydrate_missing_frames:
+                    if dsym in cache.frames and len(cache.frames[dsym]) >= 60:
+                        cache.meta_map[dsym] = dinfo
+
+        if hydrate_missing_frames and allow_network and missing_net_syms:
+            est_tot = base_len + len(disk_loaded) + len(missing_net_syms)
+            if callable(on_progress):
+                on_progress("loading_cache", base_len + len(disk_loaded), est_tot)
+            fetched_ok: dict[str, Any] = {}
+            newly_short: set[str] = set()
+            disk_to_save: list[tuple[str, Any]] = []
+
+            if mkt_u == "US":
+                us_chunks: list[list[str]] = [
+                    missing_net_syms[i : i + 25] for i in range(0, len(missing_net_syms), 25)
+                ]
+
+                def _dl_us_chunk(chk: list[str]) -> tuple[list[str], dict[str, Any]]:
+                    return chk, _pe_mod.fetch_us_live_batch(chk, period="1y")
+
+                done_cnt = 0
+                with ThreadPoolExecutor(max_workers=min(2, max(1, len(us_chunks))), thread_name_prefix="us_dyn_hyd") as pool:
+                    for fut in as_completed([pool.submit(_dl_us_chunk, c) for c in us_chunks]):
+                        chk_s, got_map = fut.result()
+                        for s_u in chk_s:
+                            df_g = (got_map or {}).get(s_u)
+                            if df_g is not None and len(df_g) >= 60:
+                                trimmed = df_g.tail(320).reset_index(drop=True)
+                                fetched_ok[s_u] = trimmed
+                                disk_to_save.append((s_u, trimmed))
+                            elif df_g is not None and 0 < len(df_g) < 60:
+                                newly_short.add(s_u)
+                        done_cnt += len(chk_s)
+                        if callable(on_progress):
+                            on_progress("loading_cache", min(est_tot, base_len + len(disk_loaded) + done_cnt), est_tot)
+            else:
+                def _dl_cn_one(sym_c: str) -> tuple[str, Any]:
+                    return sym_c, _pe_mod.fetch_cn_live_one(sym_c, days=300)
+
+                done_cnt_cn = 0
+                with ThreadPoolExecutor(max_workers=8, thread_name_prefix="cn_dyn_hyd") as pool:
+                    for fut in as_completed([pool.submit(_dl_cn_one, s) for s in missing_net_syms]):
+                        s_c, df_c = fut.result()
+                        if df_c is not None and len(df_c) >= 60:
+                            trimmed_c = df_c.tail(320).reset_index(drop=True)
+                            fetched_ok[s_c] = trimmed_c
+                            disk_to_save.append((s_c, trimmed_c))
+                        elif df_c is not None and 0 < len(df_c) < 60:
+                            newly_short.add(s_c)
+                        done_cnt_cn += 1
+                        if callable(on_progress) and (done_cnt_cn % 16 == 0 or done_cnt_cn == len(missing_net_syms)):
+                            on_progress("loading_cache", min(est_tot, base_len + len(disk_loaded) + done_cnt_cn), est_tot)
+
+            if newly_short:
+                _record_short_history_symbols(mkt_u, newly_short)
+            if disk_to_save:
+                _pe_mod._persist_live_cache_async(mkt_u, disk_to_save)
+
+            with cache._lock:
+                for dsym, df_f in fetched_ok.items():
+                    if dsym in added_meta:
+                        cache.frames[dsym] = df_f
+                        cache.meta_map[dsym] = added_meta[dsym]
+                        st_f = cache._compute_symbol_base_stats(df_f)
+                        if st_f is not None and hasattr(cache, "base_stats"):
+                            cache.base_stats[dsym] = st_f
+
+        with cache._lock:
+            return len(cache.meta_map)

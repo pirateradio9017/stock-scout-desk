@@ -483,8 +483,9 @@ def test_two_tier_active_universe_pool_cn_and_us(tmp_path: Path) -> None:
                 "market_cap_yi": 180.0 + i * 2.0,
                 "avg_amount_20d_yi": 8.0 + (i % 30) * 0.12,
             }
+    # Explicit target_size=360 verifies legacy budget-cap + ST/micro/STAR/BSE exclusion compatibility
     active_cn, sum_cn = load_or_refresh_active_universe_cache(
-        "CN", cn_meta, allow_network=False, force=True, cache_dir=tmp_path
+        "CN", cn_meta, allow_network=False, force=True, target_size=360, cache_dir=tmp_path
     )
     assert 300 <= sum_cn["active_total"] <= 400
     assert "300750.SZ" in active_cn and active_cn["300750.SZ"]["track_a_liquidity_ok"] is True
@@ -502,12 +503,17 @@ def test_two_tier_active_universe_pool_cn_and_us(tmp_path: Path) -> None:
     assert sum_cn["thresholds"]["star_min_avg_amount_20d_yi"] == pytest.approx(10.0)
     # Verify disk cache hit
     active_cn_2, sum_cn_2 = load_or_refresh_active_universe_cache(
-        "CN", cn_meta, allow_network=False, force=False, cache_dir=tmp_path
+        "CN", cn_meta, allow_network=False, force=False, target_size=360, cache_dir=tmp_path
     )
     assert sum_cn_2.get("from_cache") is True
     assert len(active_cn_2) == len(active_cn)
 
-    # US pool: Price >= $15, Cap >= $5B, 20D Avg Dollar Vol >= $150M, capped 200~300
+    # Default production mode (`target_size=None`) preserves 100% of static base pool (never shrinks to 360!)
+    active_cn_full, sum_cn_full = build_active_universe("CN", cn_meta)
+    assert sum_cn_full["static_base_preserved"] is True
+    assert len(active_cn_full) == len(cn_meta) and len(active_cn_full) > 400
+
+    # US pool: Price >= $15, Cap >= $5B, 20D Avg Dollar Vol >= $150M, explicit target_size=260 compatibility
     us_meta: dict[str, dict[str, Any]] = {
         "SPY": {"symbol": "SPY", "name": "SPDR S&P 500", "asset_class": "etf"},
         "NVDA": {"symbol": "NVDA", "name": "NVIDIA", "asset_class": "equity", "price": 140.0, "market_cap_b": 3400.0, "avg_dollar_vol_20d_m": 28000.0},
@@ -524,11 +530,16 @@ def test_two_tier_active_universe_pool_cn_and_us(tmp_path: Path) -> None:
             "market_cap_b": 8.0 + i * 0.4,
             "avg_dollar_vol_20d_m": 160.0 + (i % 40) * 15.0,
         }
-    active_us, sum_us = build_active_universe("US", us_meta)
+    active_us, sum_us = build_active_universe("US", us_meta, target_size=260)
     assert 200 <= sum_us["active_total"] <= 300
     assert "NVDA" in active_us
     assert "PENNY" not in active_us  # Price < $15
     assert "TINY" not in active_us   # Cap < $5B & DV < $150M
+
+    # Default US mode (`target_size=None`) preserves 100% of static base pool (never shrinks to 260!)
+    active_us_full, sum_us_full = build_active_universe("US", us_meta)
+    assert sum_us_full["static_base_preserved"] is True
+    assert len(active_us_full) == len(us_meta) and len(active_us_full) > 300
 
 
 # ---------------------------------------------------------------------------

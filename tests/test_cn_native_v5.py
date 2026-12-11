@@ -164,8 +164,8 @@ def test_cn_dual_track_selector_and_decoupled_incumbent_tracking() -> None:
         "score": 32.0,
         "details": {"cn_track_mode": "DEFENSIVE_SHELTER", "cn_sentiment_freeze": True, "cn_amt_ratio": 0.84},
     }
-    picks_def, _, meta_def = pe._select_cn_dual_track_portfolio(
-        [off1, off2, def1, def2], regime_info=freeze_regime, max_picks=6, macro_budget_pct=32
+    picks_def, _, meta_def = pe._route_production_dual_track_portfolio(
+        [off1, off2, def1, def2], market="CN", regime_info=freeze_regime, max_picks=6, macro_budget_pct=32
     )
     assert meta_def["offense_count"] == 0
     assert meta_def["defense_count"] == 2
@@ -177,8 +177,8 @@ def test_cn_dual_track_selector_and_decoupled_incumbent_tracking() -> None:
         "score": 76.0,
         "details": {"cn_track_mode": "OFFENSE_MAINLINE", "cn_sentiment_freeze": False, "cn_amt_ratio": 1.12},
     }
-    picks_off, _, meta_off = pe._select_cn_dual_track_portfolio(
-        [off1, off2, def1], regime_info=offense_regime, max_picks=6, macro_budget_pct=85
+    picks_off, _, meta_off = pe._route_production_dual_track_portfolio(
+        [off1, off2, def1], market="CN", regime_info=offense_regime, max_picks=6, macro_budget_pct=85
     )
     assert meta_off["offense_count"] == 2
     assert meta_off["defense_count"] == 1

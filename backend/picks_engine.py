@@ -74,7 +74,6 @@ from advisor.playbooks import (  # noqa: E402
 )
 from backend.conviction_engine import (  # noqa: E402
     CATEGORY_LABELS,
-    EXTRA_CLUSTER_TO_ETF,
     allocate_portfolio_positions,
     apply_session_rotation_to_mainlines,
     build_buyer_catalyst_and_plan,
@@ -86,7 +85,6 @@ from backend.conviction_engine import (  # noqa: E402
     compute_five_pillar_conviction,
     compute_macro_risk_budget,
     compute_market_mainlines,
-    compute_net_reward_risk,
     compute_net_reward_risk_detail,
     enforce_hard_risk_gates,
     fetch_us_valuations_batch,
@@ -96,17 +94,19 @@ from backend.conviction_engine import (  # noqa: E402
     is_imminent_earnings_gate,
     is_multi_day_chase_gated,
     is_overheat_gated,
-    is_pure_hard_tech_equity,
     is_sharp_drop_gated,
     is_single_day_chase_gated,
     is_supply_fade_gated,
     load_cn_cluster_pe_cache,
-    normalize_symbol_cluster,
     reconcile_action_with_conviction,
     resolve_symbol_mainline,
     resolve_us_event_risk_from_val,
     save_cn_cluster_pe_cache,
     synthesize_portfolio_with_llm,
+)
+from backend.taxonomy import (  # noqa: E402
+    is_pure_hard_tech_equity,
+    normalize_symbol_cluster,
 )
 from backend.cn_market_intel import (  # noqa: E402
     compute_cn_turnover_delta,
@@ -122,13 +122,16 @@ from backend.decision_plan import (  # noqa: E402
     sanitize_intraday_tail_copy,
 )
 from backend.regime_router import (  # noqa: E402
+    REGIME_QUOTAS,
     MarketRegimeDetector,
+    compute_cross_section_rs_ranks,
     compute_pool_ema20_breadth_and_highs,
     evaluate_dual_track_profile,
+    route_dual_track_portfolio,
 )
 from backend.universe_pool import (  # noqa: E402
     compute_liquidity_visibility_metrics,
-    load_or_refresh_active_universe_cache,
+    expand_warm_universe_cache,
 )
 from backend.cn_realtime_engine import (  # noqa: E402
     CN_PULSE_INTERVAL_SEC,
@@ -173,7 +176,6 @@ from backend.extended_session import (  # noqa: E402
     TZ_ET,
     classify_us_session,
     evaluate_extended_guard,
-    fetch_overseas_chip_snapshot,
     fetch_us_extended_quotes_batch,
     fetch_us_futures_overnight,
     get_us_trade_date,
@@ -197,7 +199,7 @@ from backend.session_rotation import (  # noqa: E402
     fetch_us_session_rotation,
     lookup_symbol_theme_context,
 )
-from scripts.scan_picks import compute_pick_rank_score, is_hard_tech_equity, scan_single_market  # noqa: E402
+from scripts.scan_picks import compute_pick_rank_score, scan_single_market  # noqa: E402
 
 ETF_SHORT_CN: dict[str, str] = {
     "SPY": "SPY 标普",
@@ -380,7 +382,7 @@ DEFAULT_SCHEDULE_CONFIG: dict[str, Any] = {
     "weekdays_only": True,
     "cn_times": ["10:15", "14:45"],
     "us_times": ["22:00", "23:15"],
-    "top_n": 6,
+    "top_n": 10,
     "us_equity": 500_000.0,
     "cn_equity": 1_000_000.0,
     "risk_pct": 0.5,
@@ -542,7 +544,7 @@ def load_schedule_config() -> dict[str, Any]:
     cfg["us_times"] = _parse_hhmm_list(cfg.get("us_times"), DEFAULT_SCHEDULE_CONFIG["us_times"])
     cfg["enabled"] = bool(cfg.get("enabled", True))
     cfg["weekdays_only"] = bool(cfg.get("weekdays_only", True))
-    cfg["top_n"] = max(1, min(12, int(cfg.get("top_n", 6) or 6)))
+    cfg["top_n"] = max(1, min(12, int(cfg.get("top_n", 10) or 10)))
     cfg["us_equity"] = max(1000.0, float(cfg.get("us_equity", 500_000.0) or 500_000.0))
     cfg["cn_equity"] = max(1000.0, float(cfg.get("cn_equity", 1_000_000.0) or 1_000_000.0))
     cfg["risk_pct"] = max(0.1, min(5.0, float(cfg.get("risk_pct", 0.5) or 0.5)))
@@ -993,10 +995,16 @@ def _enrich_pick_item(
         reg_router.get("regime_state")
         or ("RISK_ON" if str(regime.get("regime") or "").upper() == "RISK_ON" else ("RISK_OFF" if str(regime.get("regime") or "").upper() == "DEFENSIVE" else "NEUTRAL"))
     ).upper()
+    pre_rs_rank = (
+        item.get("full_universe_rs_pct_rank")
+        if item.get("full_universe_rs_pct_rank") is not None
+        else item.get("rs_pct_rank")
+    )
     dual_track = evaluate_dual_track_profile(
         {**item, "valuation": valuation, "category": category, "mainline_score": ml_score},
         market=market,
         regime_state=reg_state,  # type: ignore[arg-type]
+        rs_pct_rank=pre_rs_rank,
     )
     item = {**item, "dual_track": dual_track, "signal_track": dual_track["assigned_track"], "signal_track_label": dual_track["assigned_track_label"]}
     conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(
@@ -1131,7 +1139,7 @@ def _enrich_pick_item(
             else "尾盘急拉警惕 · 等确认 (0%)"
         )
         init_tone = "ochre"
-    elif single_day_chase_flag or multi_day_chase_flag or overheat_flag:
+    elif (not dual_track.get("chase_exemption_active")) and (single_day_chase_flag or multi_day_chase_flag or overheat_flag):
         init_lbl = "急涨忌追 · 等回踩 (0%)" if (single_day_chase_flag or multi_day_chase_flag) else "过热忌追 · 等回踩 (0%)"
         init_tone = "ochre"
     elif imminent_2d:
@@ -1285,6 +1293,9 @@ def _enrich_pick_item(
         "avg_amount_20d_yi": item.get("avg_amount_20d_yi"),
         "avg_dollar_vol_20d_m": item.get("avg_dollar_vol_20d_m"),
         "liquidity_pct_rank": item.get("liquidity_pct_rank"),
+        "rs_pct_rank": item.get("rs_pct_rank"),
+        "full_universe_rs_pct_rank": item.get("full_universe_rs_pct_rank"),
+        "track_a_liquidity_ok": item.get("track_a_liquidity_ok"),
         "decision_plan": dp_dict,
         "action_state": dp_dict["action_state"],
         "action_state_label": dp_dict["action_state_label"],
@@ -1424,293 +1435,338 @@ def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, int, float, float, flo
     return (-tier_ord, unexec_pen, -c_score, -raw_total, -rs_rank, -net_rr, -r_score, x["symbol"])
 
 
-def _select_multi_archetype_portfolio(
-    enriched_pool: list[dict[str, Any]],
-    *,
-    max_picks: int,
+_DEFENSIVE_HEDGE_ETFS: frozenset[str] = frozenset({
+    "510880.SH", "512890.SH", "515080.SH", "515180.SH", "518880.SH", "517520.SH",
+    "511010.SH", "511260.SH", "511090.SH", "511360.SH",
+    "GLD", "IAU", "TLT", "IEF", "SHY", "SGOV", "BIL",
+})
+
+
+def _resolve_production_regime_router(
+    mkt_u: str,
+    regime_info: dict[str, Any],
     macro_budget_pct: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Select diverse, high-conviction Trading-Desk portfolio (leader + dip + ignition + hedge) + negative risk warnings."""
-    non_avoid = [
-        x for x in enriched_pool
-        if x.get("category") != "avoid"
-        and x.get("conviction_tier") != "D"
-        and not x.get("leveraged", False)
-        and not (x.get("veto") or {}).get("blacklist_veto")
-    ]
-    non_avoid.sort(key=_setup_sort_key)
+) -> dict[str, Any]:
+    det = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
+    freeze = bool(mkt_u == "CN" and det.get("cn_sentiment_freeze"))
+    existing = regime_info.get("regime_router")
+    if isinstance(existing, dict) and existing.get("regime_state") in {"RISK_ON", "NEUTRAL", "RISK_OFF"}:
+        if freeze and existing.get("regime_state") != "RISK_OFF":
+            return {
+                **existing,
+                "regime_state": "RISK_OFF",
+                "track_a_ratio": 0.0,
+                "track_b_ratio": 1.0,
+                "allow_chase_exemption": False,
+            }
+        return existing
 
-    selected: list[dict[str, Any]] = []
-    picked_syms: set[str] = set()
-    cluster_cnt: dict[str, int] = {}
-    mainline_cnt: dict[str, int] = {}
+    reg_raw = str(regime_info.get("regime") or "").upper()
+    if freeze or reg_raw == "DEFENSIVE" or macro_budget_pct <= 45:
+        state = "RISK_OFF"
+    elif reg_raw in {"RISK_ON", "OFFENSE"} and macro_budget_pct >= 72:
+        state = "RISK_ON"
+    else:
+        state = "NEUTRAL"
+    q = REGIME_QUOTAS[state]
+    return {
+        "market": mkt_u,
+        "regime_state": state,
+        "track_a_ratio": q["track_a_ratio"],
+        "track_b_ratio": q["track_b_ratio"],
+        "allow_chase_exemption": q["allow_chase_exemption"],
+    }
 
-    def _try_add(cand: dict[str, Any], max_per_cluster: int = 2, max_per_ml: int = 2) -> bool:
-        sym = cand["symbol"]
-        if sym in picked_syms or len(selected) >= max_picks:
-            return False
-        cl = cand.get("cluster", "")
-        ml = cand.get("mainline", "")
-        if cluster_cnt.get(cl, 0) >= max_per_cluster:
-            return False
-        if ml and mainline_cnt.get(ml, 0) >= max_per_ml:
-            return False
-        selected.append(cand)
-        picked_syms.add(sym)
-        cluster_cnt[cl] = cluster_cnt.get(cl, 0) + 1
-        if ml:
-            mainline_cnt[ml] = mainline_cnt.get(ml, 0) + 1
-        return True
 
-    # 0. Guarantee #1 highest-conviction A/B non-hedge representative from each of the Top 3 Leading Mainlines (score >= 62)
-    top_ml_ids = list(
-        dict.fromkeys(
-            s.get("mainline", "")
-            for s in sorted(non_avoid, key=lambda z: (-int(z.get("mainline_score") or 0), _setup_sort_key(z)))
-            if int(s.get("mainline_score") or 0) >= 62 and s.get("category") != "hedge"
+def _select_production_avoids(
+    mkt_u: str,
+    enriched_pool: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if mkt_u == "CN":
+        avoids = [
+            x for x in enriched_pool
+            if (x.get("category") == "avoid" or x.get("conviction_tier") == "D" or is_cn_event_severe_gated(x)[0])
+            and not x.get("leveraged", False)
+            and x.get("asset_class") == "equity"
+        ]
+        avoids.sort(
+            key=lambda x: (
+                not x.get("is_watchlist", False),
+                not is_cn_event_severe_gated(x)[0],
+                not x.get("veto_ice", False),
+                -abs(float((x.get("indicators") or {}).get("ret_5d_pct") or 0.0)),
+            )
         )
-    )[:3]
-    for ml_id in top_ml_ids:
-        best_in_ml = next(
-            (
-                s for s in non_avoid
-                if s.get("mainline") == ml_id
-                and s.get("category") != "hedge"
-                and s.get("conviction_tier") in ("A", "B")
-            ),
-            None,
+    else:
+        avoids = [
+            x for x in enriched_pool
+            if (x.get("category") == "avoid" or x.get("conviction_tier") == "D")
+            and not x.get("leveraged", False)
+            and x.get("asset_class") == "equity"
+        ]
+        avoids.sort(
+            key=lambda x: (
+                not x.get("is_watchlist", False),
+                -abs(float((x.get("extended_quote") or {}).get("chg_pct") or 0.0)),
+                not x.get("veto_ice", False),
+                -abs(float((x.get("indicators") or {}).get("ret_5d_pct") or 0.0)),
+            )
         )
-        if best_in_ml is not None:
-            _try_add(best_in_ml)
-
-    # 1. Core right-side leaders ("leader") in leading/improving mainlines
-    for s in non_avoid:
-        if s.get("category") == "leader" and s.get("conviction_tier") in ("A", "B"):
-            _try_add(s)
-            if sum(1 for k in selected if k.get("category") == "leader") >= 3:
-                break
-
-    # 2. Quality valuation-cushion pullbacks ("dip" - 错杀回撤，如 AVGO/MU/VST 型机会)
-    for s in non_avoid:
-        if s.get("category") == "dip" and s.get("conviction_tier") in ("A", "B"):
-            _try_add(s)
-            if sum(1 for k in selected if k.get("category") == "dip") >= 2:
-                break
-
-    # 3. Bottom volume / Spring reversals ("ignition")
-    for s in non_avoid:
-        if s.get("category") == "ignition" and s.get("conviction_tier") in ("A", "B"):
-            _try_add(s)
-            if sum(1 for k in selected if k.get("category") == "ignition") >= 1:
-                break
-
-    # 4. Low-correlation defensive hedge anchor ("hedge" - max 1 in normal tape, max 2 in defensive tape)
-    hedge_quota = 2 if macro_budget_pct <= 45 else 1
-    for s in non_avoid:
-        if s.get("category") == "hedge" and s.get("conviction_tier") in ("A", "B"):
-            _try_add(s, max_per_cluster=1)
-            if sum(1 for k in selected if k.get("category") == "hedge") >= hedge_quota:
-                break
-
-    # 5. Fill remaining slots purely by highest Real-Money Conviction Score (relaxing mainline cap to 3 if needed)
-    for s in non_avoid:
-        if len(selected) >= max_picks:
-            break
-        if s.get("category") == "hedge" and sum(1 for k in selected if k.get("category") == "hedge") >= hedge_quota:
-            continue
-        if s.get("conviction_tier") in ("A", "B") or len(selected) < 4:
-            _try_add(s, max_per_cluster=2, max_per_ml=3)
-
-    selected.sort(key=_setup_sort_key)
-
-    # 6. Select 2 high-visibility Risk-Veto Contrast Warnings ("0% 规避 / 严禁接刀")
-    avoids = [
-        x for x in enriched_pool
-        if (x.get("category") == "avoid" or x.get("conviction_tier") == "D")
-        and not x.get("leveraged", False)
-        and x.get("asset_class") == "equity"
-    ]
-    avoids.sort(
-        key=lambda x: (
-            not x.get("is_watchlist", False),
-            -abs(float((x.get("extended_quote") or {}).get("chg_pct") or 0.0)),
-            not x.get("veto_ice", False),
-            abs(float((x.get("indicators") or {}).get("ret_5d_pct") or 0.0)) * -1.0,
-        )
-    )
-    return selected[:max_picks], avoids[:2]
+    return avoids[:2]
 
 
-def _select_cn_dual_track_portfolio(
+def _route_production_dual_track_portfolio(
     enriched_pool: list[dict[str, Any]],
     *,
+    market: str,
     regime_info: dict[str, Any],
     max_picks: int,
     macro_budget_pct: int,
     latest_market_date: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Empirically validated CN-Native Dual-Track Selector (Track A Mainline Offense + Track B Defensive Shelter).
+    """Canonical Production Orthogonal Dual-Track Portfolio Router for both CN & US.
 
-    Sparse high-bar: NEVER pads with weak C-tier or chased fillers when liquidity shrinks or sentiment freezes.
-    Also enforces strict bar freshness so stale/suspended quotes never enter live top_picks.
+    Replaces legacy archetype/CN-only selectors with `route_dual_track_portfolio`:
+      - Keeps non-hedge broad/sector ETFs on the dedicated `etf_top_picks` board.
+      - Enforces CN `cn_sentiment_freeze` zero-offense protection, bar freshness & hard risk gates.
     """
-    det = regime_info.get("details") or {}
+    mkt_u = str(market or "CN").strip().upper()
+    det = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
     track_mode = str(det.get("cn_track_mode") or "BALANCED_SELECTIVE")
-    sentiment_freeze = bool(det.get("cn_sentiment_freeze"))
+    sentiment_freeze = bool(mkt_u == "CN" and det.get("cn_sentiment_freeze"))
     amt_ratio = det.get("cn_amt_ratio")
-    liq_shrink = amt_ratio is not None and float(amt_ratio) < 0.90
+    liq_shrink = bool(mkt_u == "CN" and amt_ratio is not None and float(amt_ratio) < 0.90)
     req_date = str(latest_market_date or "")[:10]
 
-    def _is_fresh_bar(x: dict[str, Any]) -> bool:
+    def _is_fresh(x: dict[str, Any]) -> bool:
         if not req_date or len(req_date) != 10:
             return True
         ad = str(x.get("as_of_date") or "")[:10]
         return bool(ad and ad >= req_date)
 
-    non_avoid = [
-        x for x in enriched_pool
-        if _is_fresh_bar(x)
-        and x.get("category") != "avoid"
-        and x.get("conviction_tier") != "D"
-        and not x.get("leveraged", False)
-        and not (x.get("veto") or {}).get("blacklist_veto")
-    ]
-    non_avoid.sort(key=_setup_sort_key)
+    reg_res = _resolve_production_regime_router(mkt_u, regime_info, macro_budget_pct)
+    reg_state = str(reg_res.get("regime_state") or "NEUTRAL").upper()
 
-    selected: list[dict[str, Any]] = []
-    picked_syms: set[str] = set()
-    cluster_cnt: dict[str, int] = {}
-    mainline_cnt: dict[str, int] = {}
-
-    def _is_track_b(c: dict[str, Any]) -> bool:
-        return bool(
-            c.get("category") == "hedge"
-            or c.get("symbol") in {"510880.SH", "512890.SH", "515080.SH", "518880.SH", "511010.SH", "511260.SH", "511090.SH"}
-        )
-
-    def _is_clean_track_a(c: dict[str, Any]) -> bool:
-        if _is_track_b(c) or c.get("conviction_tier") not in ("A", "B"):
-            return False
-        dt_c = c.get("dual_track") if isinstance(c.get("dual_track"), dict) else {}
-        # Phase 2/3 Guards: turnaround/heavy-overhang or cold illiquid stocks MUST NEVER occupy Track A seats!
-        if dt_c.get("turnaround_watch_only"):
-            return False
-        if str(c.get("visibility_tier") or dt_c.get("visibility_tier") or "") in {"COLD_ILLIQUID", "ST_EXCLUDED"}:
-            return False
-        chase_exempt = bool(dt_c.get("chase_exemption_active") and track_mode == "OFFENSE_MAINLINE")
-        if not chase_exempt and (is_single_day_chase_gated(c, "CN") or is_multi_day_chase_gated(c, "CN") or is_overheat_gated(c)):
-            return False
-        if dt_c.get("exceeds_chase_redline"):
-            return False
-        if is_sharp_drop_gated(c) or is_supply_fade_gated(c) or is_cn_tail_spike_gated(c):
-            return False
-        sev, _ = is_cn_event_severe_gated(c)
-        if sev:
-            return False
-        crowd = c.get("sector_crowding_pct")
-        if crowd is not None and float(crowd) >= 88.0 and c.get("conviction_tier") != "A":
-            return False
-        vh = (c.get("indicators") or {}).get("vol_heat_20_120")
-        if not chase_exempt and vh is not None and float(vh) >= 1.95:
-            return False
-        net_rr = c.get("net_reward_risk")
-        return net_rr is not None and float(net_rr) >= 1.15
-
-    def _try_add(cand: dict[str, Any], track: str, max_per_cluster: int = 2, max_per_ml: int = 2) -> bool:
-        sym = cand["symbol"]
-        if sym in picked_syms or len(selected) >= max_picks:
-            return False
-        cl = cand.get("cluster", "")
-        ml = cand.get("mainline", "")
-        if cluster_cnt.get(cl, 0) >= max_per_cluster:
-            return False
-        if track == "OFFENSE" and ml and mainline_cnt.get(ml, 0) >= max_per_ml:
-            return False
-        cp = dict(cand)
-        cp["cn_track"] = track
-        cp["cn_track_label"] = "防守底仓轨" if track == "DEFENSE" else "主线进攻轨"
-        selected.append(cp)
-        picked_syms.add(sym)
-        cluster_cnt[cl] = cluster_cnt.get(cl, 0) + 1
-        if track == "OFFENSE" and ml:
-            mainline_cnt[ml] = mainline_cnt.get(ml, 0) + 1
-        return True
-
-    track_b_pool = [x for x in non_avoid if _is_track_b(x) and x.get("conviction_tier") in ("A", "B")]
-    track_a_pool = [x for x in non_avoid if _is_clean_track_a(x)]
-
-    if track_mode == "DEFENSIVE_SHELTER" or sentiment_freeze or liq_shrink:
-        # Track B leads (up to 3 defensive/dividend/gold/bond ETFs); Track A frozen on sentiment freeze or capped <=1 ultra-clean A-tier
-        for b_cand in track_b_pool:
-            _try_add(b_cand, "DEFENSE", max_per_cluster=1)
-            if sum(1 for k in selected if k["cn_track"] == "DEFENSE") >= 3:
-                break
-        if not sentiment_freeze:
-            for a_cand in track_a_pool:
-                vh = float((a_cand.get("indicators") or {}).get("vol_heat_20_120") or 1.0)
-                crowd = float(a_cand.get("sector_crowding_pct") or 50.0)
-                if a_cand.get("conviction_tier") == "A" and int(a_cand.get("conviction_score") or 0) >= 78 and vh <= 1.30 and crowd <= 80.0:
-                    _try_add(a_cand, "OFFENSE", max_per_cluster=1, max_per_ml=1)
-                    if sum(1 for k in selected if k["cn_track"] == "OFFENSE") >= 1:
-                        break
-    elif track_mode == "OFFENSE_MAINLINE":
-        # Track A leads: Top uncrowded leading mainlines first (up to 5), plus 1 optional Track B ballast
-        off_cap = min(max_picks - 1, 5) if track_b_pool else min(max_picks, 5)
-        top_ml_ids = list(
-            dict.fromkeys(
-                s.get("mainline", "")
-                for s in sorted(track_a_pool, key=lambda z: (-int(z.get("mainline_score") or 0), _setup_sort_key(z)))
-                if int(s.get("mainline_score") or 0) >= 58
+    clean_pool: list[dict[str, Any]] = []
+    for cand in enriched_pool:
+        if not _is_fresh(cand):
+            continue
+        if cand.get("category") == "avoid" or cand.get("conviction_tier") == "D":
+            continue
+        if cand.get("leveraged", False) or (cand.get("veto") or {}).get("blacklist_veto") or cand.get("veto_ice"):
+            continue
+        sym_cu = str(cand.get("symbol") or "").upper()
+        # Keep non-hedge broad/sector ETFs on dedicated `etf_top_picks` board; main `top_picks` holds equities + defensive hedges
+        is_etf_cand = str(cand.get("asset_class") or "equity").lower() == "etf"
+        is_def_etf = bool(
+            is_etf_cand
+            and (
+                cand.get("category") == "hedge"
+                or cand.get("signal_track") == "DEFENSIVE_HEDGE"
+                or sym_cu in _DEFENSIVE_HEDGE_ETFS
             )
-        )[:3]
-        for ml_id in top_ml_ids:
-            best_ml = next((s for s in track_a_pool if s.get("mainline") == ml_id), None)
-            if best_ml is not None and sum(1 for k in selected if k["cn_track"] == "OFFENSE") < off_cap:
-                _try_add(best_ml, "OFFENSE")
-        for a_cand in track_a_pool:
-            if sum(1 for k in selected if k["cn_track"] == "OFFENSE") >= off_cap:
-                break
-            _try_add(a_cand, "OFFENSE")
-        for b_cand in track_b_pool[:1]:
-            _try_add(b_cand, "DEFENSE", max_per_cluster=1)
-    else:
-        # BALANCED_SELECTIVE: up to 3-4 clean Track A + up to 2 Track B ballast
-        for a_cand in track_a_pool:
-            if sum(1 for k in selected if k["cn_track"] == "OFFENSE") >= min(4, max_picks - 1):
-                break
-            _try_add(a_cand, "OFFENSE")
-        for b_cand in track_b_pool:
-            if sum(1 for k in selected if k["cn_track"] == "DEFENSE") >= 2:
-                break
-            _try_add(b_cand, "DEFENSE", max_per_cluster=1)
-
-    selected.sort(key=_setup_sort_key)
-
-    avoids = [
-        x for x in enriched_pool
-        if (x.get("category") == "avoid" or x.get("conviction_tier") == "D" or is_cn_event_severe_gated(x)[0])
-        and not x.get("leveraged", False)
-        and x.get("asset_class") == "equity"
-    ]
-    avoids.sort(
-        key=lambda x: (
-            not x.get("is_watchlist", False),
-            not is_cn_event_severe_gated(x)[0],
-            not x.get("veto_ice", False),
-            -abs(float((x.get("indicators") or {}).get("ret_5d_pct") or 0.0)),
         )
+        if is_etf_cand and not is_def_etf:
+            continue
+        # Align router eligibility with allocate_portfolio_positions' min_alloc_rr so 0%-revoked seats never squat Top-N
+        min_rr_req = 0.55 if is_def_etf else 1.05
+        cand_act = str(cand.get("action") or "").upper()
+        cand_rr = (
+            cand.get("net_rr_pullback")
+            if (cand_act == "WAIT_PULLBACK" and cand.get("net_rr_pullback") is not None)
+            else (cand.get("net_rr_market") if cand.get("net_rr_market") is not None else cand.get("net_reward_risk"))
+        )
+        if cand_rr is not None and float(cand_rr) < min_rr_req:
+            continue
+        if is_sharp_drop_gated(cand) or is_supply_fade_gated(cand):
+            continue
+        if mkt_u == "CN" and (is_cn_event_severe_gated(cand)[0] or is_cn_tail_spike_gated(cand)):
+            continue
+        if is_imminent_earnings_gate(cand.get("event_risk"), max_days=2):
+            continue
+        dt_c = cand.get("dual_track") if isinstance(cand.get("dual_track"), dict) else {}
+        chase_exempt = bool(reg_state == "RISK_ON" and dt_c.get("chase_exemption_active") and not dt_c.get("exceeds_chase_redline"))
+        if not chase_exempt and (is_single_day_chase_gated(cand, mkt_u) or is_multi_day_chase_gated(cand, mkt_u)):
+            continue
+        if sentiment_freeze:
+            is_def = bool(cand.get("category") == "hedge" or sym_cu in _DEFENSIVE_HEDGE_ETFS)
+            if not is_def:
+                continue
+        clean_pool.append(cand)
+
+    routed_picks, router_meta = route_dual_track_portfolio(
+        clean_pool,
+        market=mkt_u,
+        regime_result=reg_res,
+        max_picks=max_picks,
     )
-    off_cnt = sum(1 for x in selected if x.get("cn_track") == "OFFENSE")
-    def_cnt = sum(1 for x in selected if x.get("cn_track") == "DEFENSE")
+
+    synced_picks: list[dict[str, Any]] = []
+    for it in routed_picks:
+        cp = dict(it)
+        if isinstance(cp.get("decision_plan"), dict):
+            dp_cp = dict(cp["decision_plan"])
+            dp_cp["signal_track"] = cp.get("signal_track")
+            dp_cp["signal_track_label"] = cp.get("signal_track_label")
+            cp["decision_plan"] = dp_cp
+        synced_picks.append(cp)
+
+    off_cnt = sum(1 for x in synced_picks if x.get("cn_track") == "OFFENSE")
+    def_cnt = sum(1 for x in synced_picks if x.get("cn_track") == "DEFENSE")
+    eff_track_mode = (
+        "DEFENSIVE_SHELTER"
+        if (sentiment_freeze or reg_state == "RISK_OFF")
+        else ("OFFENSE_MAINLINE" if reg_state == "RISK_ON" else track_mode)
+    )
     dual_meta = {
-        "track_mode": track_mode,
+        **router_meta,
+        "track_mode": eff_track_mode,
         "sentiment_freeze": sentiment_freeze,
         "liquidity_shrink": liq_shrink,
         "offense_count": off_cnt,
         "defense_count": def_cnt,
         "sparse_empty_offense": off_cnt == 0,
     }
-    return selected[:max_picks], avoids[:2], dual_meta
+    avoids = _select_production_avoids(mkt_u, enriched_pool)
+    return synced_picks[:max_picks], avoids, dual_meta
+
+
+def _apply_pre_shortlist_regime_and_dual_track(
+    market: str,
+    raw: dict[str, Any],
+    all_evaluated: list[dict[str, Any]],
+    frames: dict[str, pd.DataFrame],
+) -> dict[str, Any] | None:
+    """First-class pre-shortlist pipeline stage run BEFORE `compute_pick_rank_score` & `shortlist_map` truncation.
+
+    Executes in strict causal order:
+      1. `MarketRegimeDetector.detect` (with CN `cn_sentiment_freeze` -> `RISK_OFF` override)
+      2. `compute_liquidity_visibility_metrics` across the full universe
+      3. Full-universe `compute_cross_section_rs_ranks` (persisted as `full_universe_rs_pct_rank` when pool >= 40)
+      4. `evaluate_dual_track_profile` so right-side leaders receive Track A turnover bonus before `compute_pick_rank_score`
+      5. Re-rank & prepend Track A leaders + Track B pullbacks into `raw["top_picks"]` / `raw["pullback_watch"]`
+    """
+    if not all_evaluated:
+        return None
+    mkt_u = str(market or "CN").strip().upper()
+    frames_d = frames if isinstance(frames, dict) else {}
+    reg_d = raw.get("regime") if isinstance(raw.get("regime"), dict) else {}
+    reg_det = reg_d.get("details") if isinstance(reg_d.get("details"), dict) else {}
+    sent_d = reg_det.get("cn_sentiment") if isinstance(reg_det.get("cn_sentiment"), dict) else {}
+
+    pool_breadth = compute_pool_ema20_breadth_and_highs(frames_d, exclude_syms={"510300.SH", "SPY"})
+    router_res = MarketRegimeDetector.detect(
+        mkt_u,
+        index_frames=frames_d,
+        pct_above_ema20=pool_breadth.get("pct_above_ema20"),
+        zt_count=sent_d.get("zt_count") if sent_d.get("available") else None,
+        dt_count=sent_d.get("dt_count") if sent_d.get("available") else None,
+        new_high_ratio=pool_breadth.get("new_high_ratio"),
+        cn_amt_ratio=reg_det.get("cn_amt_ratio"),
+        vix=reg_det.get("vix"),
+    )
+    if mkt_u == "CN" and reg_det.get("cn_sentiment_freeze"):
+        router_res = {
+            **router_res,
+            "regime_state": "RISK_OFF",
+            "track_a_ratio": 0.0,
+            "track_b_ratio": 1.0,
+            "allow_chase_exemption": False,
+        }
+    if isinstance(raw.get("regime"), dict):
+        raw["regime"]["regime_router"] = router_res
+        raw["regime"]["regime_state"] = router_res["regime_state"]
+
+    vis_map_all = compute_liquidity_visibility_metrics(mkt_u, all_evaluated, frames=frames_d)
+    rs_ranks_all = compute_cross_section_rs_ranks(all_evaluated)
+    pool_sz = len(all_evaluated)
+    reg_state_now = str(router_res.get("regime_state") or "NEUTRAL").upper()
+
+    track_a_cands: list[dict[str, Any]] = []
+    track_b_cands: list[dict[str, Any]] = []
+    for ev in all_evaluated:
+        su = str(ev.get("symbol") or "").upper()
+        vm = vis_map_all.get(su)
+        if vm:
+            ev["visibility"] = vm
+            ev["visibility_tier"] = vm.get("visibility_tier")
+            ev["visibility_boost"] = vm.get("visibility_boost")
+            ev["liquidity_pct_rank"] = vm.get("liquidity_pct_rank")
+            ev["track_a_liquidity_ok"] = vm.get("track_a_liquidity_ok")
+            ev["avg_amount_20d_yi"] = vm.get("avg_amount_20d_yi")
+            ev["avg_dollar_vol_20d_m"] = vm.get("avg_dollar_vol_20d_m")
+        rk_val = rs_ranks_all.get(su)
+        if rk_val is not None:
+            ev["rs_pct_rank"] = rk_val
+            if pool_sz >= 40:
+                ev["full_universe_rs_pct_rank"] = rk_val
+
+        dt_pre = evaluate_dual_track_profile(
+            ev,
+            market=mkt_u,
+            regime_state=reg_state_now,  # type: ignore[arg-type]
+            rs_pct_rank=rk_val,
+            pool_size=pool_sz,
+        )
+        ev["dual_track"] = dt_pre
+        ev["signal_track"] = dt_pre["assigned_track"]
+        ev["signal_track_label"] = dt_pre["assigned_track_label"]
+        ev["rank_score"] = compute_pick_rank_score(ev)
+
+        veto_e = ev.get("veto") if isinstance(ev.get("veto"), dict) else {}
+        is_eq = str(ev.get("asset_class") or "equity").lower() == "equity"
+        if is_eq and not ev.get("leveraged", False) and not veto_e.get("blacklist_veto") and not veto_e.get("ice_veto"):
+            if dt_pre.get("track_a_eligible") and not dt_pre.get("exceeds_chase_redline") and not dt_pre.get("turnaround_watch_only"):
+                track_a_cands.append(ev)
+            elif dt_pre.get("track_b_eligible") and not dt_pre.get("turnaround_watch_only"):
+                track_b_cands.append(ev)
+
+    track_a_cands.sort(
+        key=lambda x: (
+            float((x.get("dual_track") or {}).get("track_a_score") or 0.0),
+            float(x.get("rank_score") or 0.0),
+        ),
+        reverse=True,
+    )
+    track_b_cands.sort(
+        key=lambda x: (
+            float((x.get("dual_track") or {}).get("track_b_score") or 0.0),
+            float(x.get("rank_score") or 0.0),
+        ),
+        reverse=True,
+    )
+    existing_tp = list(raw.get("top_picks") or [])
+    seen_tp: set[str] = set()
+    merged_tp: list[dict[str, Any]] = []
+    cl_a_cnt: dict[str, int] = {}
+    for cand_a in track_a_cands:
+        s_a = str(cand_a.get("symbol") or "").upper()
+        cl_a = str(cand_a.get("cluster") or "")
+        if not s_a or s_a in seen_tp or (cl_a and cl_a_cnt.get(cl_a, 0) >= 4):
+            continue
+        merged_tp.append(cand_a)
+        seen_tp.add(s_a)
+        if cl_a:
+            cl_a_cnt[cl_a] = cl_a_cnt.get(cl_a, 0) + 1
+        if len(merged_tp) >= 16:
+            break
+    for old_p in existing_tp:
+        s_o = str(old_p.get("symbol") or "").upper()
+        if s_o and s_o not in seen_tp:
+            merged_tp.append(old_p)
+            seen_tp.add(s_o)
+    raw["top_picks"] = merged_tp
+
+    existing_pb = list(raw.get("pullback_watch") or [])
+    seen_pb: set[str] = set()
+    merged_pb: list[dict[str, Any]] = []
+    for cand_b in track_b_cands[:14] + existing_pb:
+        s_b = str(cand_b.get("symbol") or "").upper()
+        if s_b and s_b not in seen_pb:
+            merged_pb.append(cand_b)
+            seen_pb.add(s_b)
+    raw["pullback_watch"] = merged_pb
+    return router_res
 
 
 def _build_cn_incumbent_tracking(
@@ -3160,7 +3216,14 @@ def _load_universe_fast_for_rebalance(
         return None
     mkt_u = mkt.upper()
     cache = get_us_universe_cache() if mkt_u == "US" else get_cn_universe_cache()
-    on_progress("loading_cache", 0, 663 if mkt_u == "US" else 1025)
+    expanded_tot = expand_warm_universe_cache(
+        mkt_u,
+        allow_network=True,
+        hydrate_missing_frames=True,
+        on_progress=on_progress,
+    )
+    init_tot = max(int(expanded_tot or 0), 663 if mkt_u == "US" else 1025)
+    on_progress("loading_cache", 0, init_tot)
     cache.ensure_warm(force=False)
     with cache._lock:
         frames: dict[str, pd.DataFrame] = dict(cache.frames)
@@ -3387,6 +3450,7 @@ def _load_universe_fast_for_rebalance(
         "live_failed": live_failed,
         "latest_date": latest_date,
         "fast_ram_loader": True,
+        "dynamic_universe_expanded": True,
         "gap_refetched": len(need_hist_syms),
     }
     return frames, meta_map, coverage
@@ -3488,41 +3552,9 @@ def _run_daily_picks_locked(
                     name=str(_m_info.get("name") or ""),
                 )
 
-        # Phase 2 & 3: Attach Two-Tier High-Visibility Liquidity Metrics + Three-State MarketRegimeDetector
+        # First-class Pre-Shortlist Stage: MarketRegimeDetector -> Liquidity/Visibility -> Full-Universe RS -> Dual-Track -> Rank Score
         try:
-            vis_map_all = compute_liquidity_visibility_metrics(
-                mkt,
-                all_evaluated,
-                frames=frames,
-            )
-            for _ev in all_evaluated:
-                _s_u = str(_ev.get("symbol") or "").upper()
-                _vm = vis_map_all.get(_s_u)
-                if _vm:
-                    _ev["visibility"] = _vm
-                    _ev["visibility_tier"] = _vm.get("visibility_tier")
-                    _ev["visibility_boost"] = _vm.get("visibility_boost")
-                    _ev["liquidity_pct_rank"] = _vm.get("liquidity_pct_rank")
-                    _ev["track_a_liquidity_ok"] = _vm.get("track_a_liquidity_ok")
-                    _ev["avg_amount_20d_yi"] = _vm.get("avg_amount_20d_yi")
-                    _ev["avg_dollar_vol_20d_m"] = _vm.get("avg_dollar_vol_20d_m")
-                    _ev["rank_score"] = compute_pick_rank_score(_ev)
-            pool_breadth = compute_pool_ema20_breadth_and_highs(frames, exclude_syms={"510300.SH", "SPY"})
-            reg_det_now = (raw.get("regime") or {}).get("details") or {}
-            sent_now = reg_det_now.get("cn_sentiment") if isinstance(reg_det_now.get("cn_sentiment"), dict) else {}
-            router_res = MarketRegimeDetector.detect(
-                mkt,
-                index_frames=frames,
-                pct_above_ema20=pool_breadth.get("pct_above_ema20"),
-                zt_count=sent_now.get("zt_count") if sent_now.get("available") else None,
-                dt_count=sent_now.get("dt_count") if sent_now.get("available") else None,
-                new_high_ratio=pool_breadth.get("new_high_ratio"),
-                cn_amt_ratio=reg_det_now.get("cn_amt_ratio"),
-                vix=reg_det_now.get("vix"),
-            )
-            if isinstance(raw.get("regime"), dict):
-                raw["regime"]["regime_router"] = router_res
-                raw["regime"]["regime_state"] = router_res["regime_state"]
+            _apply_pre_shortlist_regime_and_dual_track(mkt, raw, all_evaluated, frames)
         except Exception:
             pass
 
@@ -3697,6 +3729,29 @@ def _run_daily_picks_locked(
                         if old_it.get("sector_crowding_pct") is not None:
                             re_eval["sector_crowding_pct"] = old_it["sector_crowding_pct"]
                             re_eval["sector_turnover_share_pct"] = old_it.get("sector_turnover_share_pct")
+                        for _vk in (
+                            "visibility",
+                            "visibility_tier",
+                            "visibility_boost",
+                            "liquidity_pct_rank",
+                            "track_a_liquidity_ok",
+                            "avg_amount_20d_yi",
+                            "rs_pct_rank",
+                            "full_universe_rs_pct_rank",
+                        ):
+                            if old_it.get(_vk) is not None:
+                                re_eval[_vk] = old_it[_vk]
+                        reg_st_r = str((raw.get("regime") or {}).get("regime_state") or "NEUTRAL").upper()
+                        dt_re = evaluate_dual_track_profile(
+                            re_eval,
+                            market="CN",
+                            regime_state=reg_st_r,  # type: ignore[arg-type]
+                            rs_pct_rank=re_eval.get("full_universe_rs_pct_rank") or re_eval.get("rs_pct_rank"),
+                            pool_size=len(all_evaluated),
+                        )
+                        re_eval["dual_track"] = dt_re
+                        re_eval["signal_track"] = dt_re["assigned_track"]
+                        re_eval["signal_track_label"] = dt_re["assigned_track_label"]
                         re_eval["rank_score"] = compute_pick_rank_score(re_eval)
                         return norm_s, df_1d, re_eval
                     except Exception:
@@ -3838,18 +3893,22 @@ def _run_daily_picks_locked(
 
         cn_dual_meta: dict[str, Any] = {}
         if mkt == "CN":
-            prelim_picks, prelim_avoids, cn_dual_meta = _select_cn_dual_track_portfolio(
+            prelim_picks, prelim_avoids, cn_dual_meta = _route_production_dual_track_portfolio(
                 list(prelim_map.values()),
+                market="CN",
                 regime_info=raw["regime"],
                 max_picks=n,
                 macro_budget_pct=macro_budget_pct,
                 latest_market_date=latest_mkt_date if live else None,
             )
         else:
-            prelim_picks, prelim_avoids = _select_multi_archetype_portfolio(
+            prelim_picks, prelim_avoids, _ = _route_production_dual_track_portfolio(
                 list(prelim_map.values()),
+                market="US",
+                regime_info=raw["regime"],
                 max_picks=n,
                 macro_budget_pct=macro_budget_pct,
+                latest_market_date=None,
             )
             if apply_hysteresis and prev_snapshot is not None:
                 prelim_picks, _ = _apply_anchor_hysteresis_lock(
@@ -3935,8 +3994,9 @@ def _run_daily_picks_locked(
                             cn_flow_map=cn_flow_map,
                             cn_event_map=cn_event_map,
                         )
-                prelim_picks, prelim_avoids, cn_dual_meta = _select_cn_dual_track_portfolio(
+                prelim_picks, prelim_avoids, cn_dual_meta = _route_production_dual_track_portfolio(
                     list(prelim_map.values()),
+                    market="CN",
                     regime_info=raw["regime"],
                     max_picks=n,
                     macro_budget_pct=macro_budget_pct,
@@ -4042,8 +4102,9 @@ def _run_daily_picks_locked(
 
         incumbent_tracking: list[dict[str, Any]] = []
         if mkt == "CN":
-            selected_picks, risk_warnings, cn_dual_meta = _select_cn_dual_track_portfolio(
+            selected_picks, risk_warnings, cn_dual_meta = _route_production_dual_track_portfolio(
                 list(enriched_map.values()),
+                market="CN",
                 regime_info=raw["regime"],
                 max_picks=n,
                 macro_budget_pct=macro_budget_pct,
@@ -4057,10 +4118,13 @@ def _run_daily_picks_locked(
                 it["anchor_retained"] = False
                 it["anchor_badge"] = it.get("cn_track_label") or "本批精选"
         else:
-            selected_picks_raw, risk_warnings = _select_multi_archetype_portfolio(
+            selected_picks_raw, risk_warnings, _ = _route_production_dual_track_portfolio(
                 list(enriched_map.values()),
+                market="US",
+                regime_info=raw["regime"],
                 max_picks=n,
                 macro_budget_pct=macro_budget_pct,
+                latest_market_date=None,
             )
             selected_picks, anchor_stability = _apply_anchor_hysteresis_lock(
                 prev_snapshot if apply_hysteresis else None,
@@ -4093,7 +4157,7 @@ def _run_daily_picks_locked(
             cfg=cfg,
             frames=frames,
             llm_hints=llm_hints,
-            max_active_positions=min(7, n),
+            max_active_positions=min(10, n),
             account_drawdown_pct=acct_dd_raw,
         )
         portfolio_meta["macro_label"] = macro_budget_label
@@ -4448,8 +4512,12 @@ def _run_cn_fast_radar_v2(
 ) -> dict[str, Any] | None:
     """CN 2.0 Fast L2 Opportunity Radar (~8-15s, 0 DeepSeek calls) using in-memory warm universe + 2-stage funnel."""
     t0 = time.monotonic()
+    if live:
+        expand_warm_universe_cache("CN", allow_network=True, hydrate_missing_frames=False)
     cache = get_cn_universe_cache()
-    on_progress("fetching_live", 0, 1025)
+    with cache._lock:
+        dyn_init_tot = max(1025, len(cache.meta_map))
+    on_progress("fetching_live", 0, dyn_init_tot)
     pulse = refresh_cn_live_pulse(force=live, block_for_warm=True)
     spot_map = cache.get_spot_map_snapshot()
     if not spot_map or not pulse.get("regime"):
@@ -4709,8 +4777,12 @@ def _run_us_fast_radar_v2(
 ) -> dict[str, Any] | None:
     """US 2.0 Fast L2 Opportunity Radar (~8-15s, 0 DeepSeek calls) using in-memory warm universe + 2-stage funnel."""
     t0 = time.monotonic()
+    if live:
+        expand_warm_universe_cache("US", allow_network=True, hydrate_missing_frames=False)
     cache = get_us_universe_cache()
-    on_progress("fetching_live", 0, 660)
+    with cache._lock:
+        dyn_init_tot = max(663, len(cache.meta_map))
+    on_progress("fetching_live", 0, dyn_init_tot)
     pulse = refresh_us_live_pulse(force=live, block_for_warm=True)
     spot_map = cache.get_spot_map_snapshot()
     if not spot_map or not pulse.get("regime"):
@@ -5032,41 +5104,9 @@ def _run_intraday_radar_scan_locked(
                     name=str(_m_info.get("name") or ""),
                 )
 
-        # Phase 2 & 3: Attach Two-Tier High-Visibility Liquidity Metrics + Three-State MarketRegimeDetector
+        # First-class Pre-Shortlist Stage: MarketRegimeDetector -> Liquidity/Visibility -> Full-Universe RS -> Dual-Track -> Rank Score
         try:
-            vis_map_all = compute_liquidity_visibility_metrics(
-                mkt,
-                all_evaluated,
-                frames=frames,
-            )
-            for _ev in all_evaluated:
-                _s_u = str(_ev.get("symbol") or "").upper()
-                _vm = vis_map_all.get(_s_u)
-                if _vm:
-                    _ev["visibility"] = _vm
-                    _ev["visibility_tier"] = _vm.get("visibility_tier")
-                    _ev["visibility_boost"] = _vm.get("visibility_boost")
-                    _ev["liquidity_pct_rank"] = _vm.get("liquidity_pct_rank")
-                    _ev["track_a_liquidity_ok"] = _vm.get("track_a_liquidity_ok")
-                    _ev["avg_amount_20d_yi"] = _vm.get("avg_amount_20d_yi")
-                    _ev["avg_dollar_vol_20d_m"] = _vm.get("avg_dollar_vol_20d_m")
-                    _ev["rank_score"] = compute_pick_rank_score(_ev)
-            pool_breadth = compute_pool_ema20_breadth_and_highs(frames, exclude_syms={"510300.SH", "SPY"})
-            reg_det_now = (raw.get("regime") or {}).get("details") or {}
-            sent_now = reg_det_now.get("cn_sentiment") if isinstance(reg_det_now.get("cn_sentiment"), dict) else {}
-            router_res = MarketRegimeDetector.detect(
-                mkt,
-                index_frames=frames,
-                pct_above_ema20=pool_breadth.get("pct_above_ema20"),
-                zt_count=sent_now.get("zt_count") if sent_now.get("available") else None,
-                dt_count=sent_now.get("dt_count") if sent_now.get("available") else None,
-                new_high_ratio=pool_breadth.get("new_high_ratio"),
-                cn_amt_ratio=reg_det_now.get("cn_amt_ratio"),
-                vix=reg_det_now.get("vix"),
-            )
-            if isinstance(raw.get("regime"), dict):
-                raw["regime"]["regime_router"] = router_res
-                raw["regime"]["regime_state"] = router_res["regime_state"]
+            _apply_pre_shortlist_regime_and_dual_track(mkt, raw, all_evaluated, frames)
         except Exception:
             pass
 

@@ -377,13 +377,20 @@ def compute_cross_section_rs_ranks(candidates: list[dict[str, Any]]) -> dict[str
         if has_any:
             scored.append((sym, comp))
     if not scored:
-        return {}
-    vals = np.array(sorted(v for _, v in scored), dtype=float)
-    n = len(vals)
-    out: dict[str, float] = {}
-    for sym, comp in scored:
-        pos = int(np.searchsorted(vals, comp, side="right"))
-        out[sym] = round(max(0.0, min(1.0, pos / float(n))), 4)
+        out = {}
+    else:
+        vals = np.array(sorted(v for _, v in scored), dtype=float)
+        n = len(vals)
+        out = {}
+        for sym, comp in scored:
+            pos = int(np.searchsorted(vals, comp, side="right"))
+            out[sym] = round(max(0.0, min(1.0, pos / float(n))), 4)
+    # Preserve pre-computed full-universe RS percentile ranks so elite shortlists (50~70 names) never self-cannibalize
+    for it in candidates:
+        sym = str(it.get("symbol") or "").upper()
+        full_rk = _sf(it.get("full_universe_rs_pct_rank"))
+        if sym and full_rk is not None:
+            out[sym] = round(max(0.0, min(1.0, full_rk)), 4)
     return out
 
 
@@ -441,6 +448,8 @@ def evaluate_dual_track_profile(
     # Effective RS rank (full-universe batches >=40 strictly enforce cross-section top 25%;
     # small curated slices <40 or single-stock evaluation floor elite absolute RS to prevent leader self-cannibalization)
     eff_rs_rank = _sf(rs_pct_rank)
+    if eff_rs_rank is None:
+        eff_rs_rank = _sf(item.get("full_universe_rs_pct_rank"))
     if eff_rs_rank is None:
         eff_rs_rank = _sf(item.get("rs_pct_rank"))
     ir60 = _sf(ind.get("resid_ir60"))
@@ -661,8 +670,13 @@ def route_dual_track_portfolio(
     annotated: list[dict[str, Any]] = []
     for raw in candidates:
         sym = str(raw.get("symbol") or "").upper()
+        full_rs = _sf(raw.get("full_universe_rs_pct_rank"))
         pre_rs = _sf(raw.get("rs_pct_rank"))
-        eff_rank_in = pre_rs if (pool_sz < 40 and pre_rs is not None) else rs_ranks.get(sym)
+        eff_rank_in = (
+            full_rs
+            if full_rs is not None
+            else (pre_rs if (pool_sz < 40 and pre_rs is not None) else rs_ranks.get(sym))
+        )
         prof = evaluate_dual_track_profile(
             raw,
             market=mkt,
