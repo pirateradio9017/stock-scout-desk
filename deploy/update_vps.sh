@@ -107,6 +107,13 @@ fix_data_permissions() {
     chmod 640 "${SHARED_JOURNAL}"
   fi
   if [[ -f "${ENV_FILE}" ]]; then
+    sed -i 's/^DEEPSEEK_PORTFOLIO_MODEL=deepseek-v4-pro[[:space:]]*$/DEEPSEEK_PORTFOLIO_MODEL=deepseek-flash/' "${ENV_FILE}"
+    sed -i 's/^DEEPSEEK_REASON_MODEL=deepseek-v4-pro[[:space:]]*$/DEEPSEEK_REASON_MODEL=deepseek-flash/' "${ENV_FILE}"
+    grep -qE '^DEEPSEEK_PORTFOLIO_MODEL=' "${ENV_FILE}" || echo 'DEEPSEEK_PORTFOLIO_MODEL=deepseek-flash' >> "${ENV_FILE}"
+    grep -qE '^DEEPSEEK_REASON_MODEL=' "${ENV_FILE}" || echo 'DEEPSEEK_REASON_MODEL=deepseek-flash' >> "${ENV_FILE}"
+    grep -qE '^DEEPSEEK_FLASH_THINKING=' "${ENV_FILE}" || echo 'DEEPSEEK_FLASH_THINKING=disabled' >> "${ENV_FILE}"
+    grep -qE '^DEEPSEEK_REASONING_EFFORT=' "${ENV_FILE}" || echo 'DEEPSEEK_REASONING_EFFORT=low' >> "${ENV_FILE}"
+    grep -qE '^SCOUT_NEWS_USE_LLM=' "${ENV_FILE}" || echo 'SCOUT_NEWS_USE_LLM=0' >> "${ENV_FILE}"
     chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
     chmod 640 "${ENV_FILE}"
   fi

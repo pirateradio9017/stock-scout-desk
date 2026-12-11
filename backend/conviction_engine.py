@@ -3886,7 +3886,8 @@ def synthesize_portfolio_with_llm(
         for m_idx, model in enumerate(ds_chain):
             if raw_txt:
                 break
-            thinking_modes = (True, False) if "flash" in model.lower() else (False,)
+            flash_think_on = os.environ.get("DEEPSEEK_FLASH_THINKING", "disabled").strip().lower() in {"1", "true", "yes", "on", "enabled"}
+            thinking_modes = ((False,) if flash_think_on else (True,)) if "flash" in model.lower() else (False,)
             is_pro_model = "pro" in model.lower() or "reasoner" in model.lower()
             for attempt_thinking_off in thinking_modes:
                 req_json: dict[str, Any] = {

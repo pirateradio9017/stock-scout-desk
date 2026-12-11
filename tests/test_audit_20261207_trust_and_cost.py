@@ -216,3 +216,52 @@ def test_single_stock_deepseek_flash_disables_thinking_by_default(monkeypatch: p
     captured.clear()
     eng._call_deepseek_reason("sk-fake", "deepseek-flash", "test prompt", 15.0, deep_thinking=True)
     assert "thinking" not in captured["json"]
+
+
+def test_portfolio_deepseek_flash_skips_thinking_retry_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When DEEPSEEK_FLASH_THINKING=disabled (default), transient failure must NOT fire a 2nd 8192-token thinking request."""
+    from backend import conviction_engine as ce
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-fake-economy-test")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("SCOUT_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_PORTFOLIO_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DEEPSEEK_NEWS_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DEEPSEEK_FLASH_THINKING", "disabled")
+
+    seen_payloads: list[dict] = []
+
+    def _fake_timeout(url, headers=None, json=None, timeout=None):
+        seen_payloads.append(dict(json or {}))
+        raise ce.requests.Timeout("simulated transient timeout")
+
+    monkeypatch.setattr(ce.requests, "post", _fake_timeout)
+    cands = [
+        {
+            "symbol": "NVDA",
+            "name": "NVIDIA",
+            "conviction_tier": "A",
+            "conviction_score": 82,
+            "category": "leader",
+            "action": "BUY",
+            "trade_plan": {
+                "price": 140.0,
+                "stop_loss": 132.0,
+                "ideal_buy_low": 138.0,
+                "ideal_buy_high": 141.0,
+                "target_2": 165.0,
+            },
+        }
+    ]
+    res = ce.synthesize_portfolio_with_llm(
+        "US",
+        {"regime": "RISK_ON", "score": 68},
+        {},
+        cands,
+        default_portfolio_pct=50,
+        use_cache=False,
+        allow_in_pytest=True,
+    )
+    assert res["llm_meta"]["provider"] == "deterministic"
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0].get("thinking") == {"type": "disabled"}
