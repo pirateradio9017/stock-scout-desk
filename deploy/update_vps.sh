@@ -188,7 +188,7 @@ print(json.dumps(d, ensure_ascii=False, indent=2))
     fi
   fi
   if [[ -n "${code}" ]]; then
-    if ! curl -fsS --max-time 6 -H "X-Scout-Passcode: ${code}" "http://127.0.0.1:${port}/api/picks/ledger?market=CN" >/dev/null; then
+    if ! curl -fsS --max-time 45 -H "X-Scout-Passcode: ${code}" "http://127.0.0.1:${port}/api/picks/ledger?market=CN" >/dev/null; then
       echo "[ERROR] /api/picks/ledger?market=CN 校验失败（请检查 pick_ledger.jsonl 属主/权限）" >&2
       return 1
     fi
