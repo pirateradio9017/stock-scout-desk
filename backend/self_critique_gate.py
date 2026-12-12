@@ -27,7 +27,10 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from backend.decision_plan import resolve_action_consistent_conviction_label
+from backend.decision_plan import (
+    resolve_action_consistent_conviction_label,
+    resolve_sizing_aware_action_labels,
+)
 from backend.holding_lifecycle import classify_asset_track
 
 OSR_MIN_BARS = 30
@@ -587,7 +590,29 @@ def _sync_card_conviction_labels(card: dict[str, Any]) -> None:
     else:
         act_st = act_raw
     trk = str(card.get("signal_track") or "").strip().upper()
-    lbl = resolve_action_consistent_conviction_label(tier, act_st, signal_track=trk)
+    dp_in = card.get("decision_plan") if isinstance(card.get("decision_plan"), Mapping) else {}
+    sz_in = card.get("sizing") if isinstance(card.get("sizing"), Mapping) else {}
+    exec_sh_raw = card.get("exec_shares") if card.get("exec_shares") is not None else dp_in.get("exec_shares")
+    if exec_sh_raw is not None:
+        camp_pct = float(
+            card.get("campaign_max_pct")
+            if card.get("campaign_max_pct") is not None
+            else (dp_in.get("campaign_max_pct") or card.get("position_pct") or 0.0)
+        )
+        _, lbl = resolve_sizing_aware_action_labels(
+            action_state=act_st,
+            conviction_tier=tier,
+            symbol=str(card.get("symbol") or ""),
+            market=str(card.get("market") or "CN"),
+            asset_class=str(card.get("asset_class") or "equity"),
+            exec_shares=int(exec_sh_raw),
+            campaign_max_pct=camp_pct,
+            zero_share_reason_code=sz_in.get("zero_share_reason_code"),
+            sizing_binding_constraint=str(dp_in.get("sizing_binding_constraint") or sz_in.get("sizing_binding_constraint") or ""),
+            signal_track=trk,
+        )
+    else:
+        lbl = resolve_action_consistent_conviction_label(tier, act_st, signal_track=trk)
     card["conviction_label"] = lbl
     card["conviction_cn"] = lbl
     card["conviction"] = "HIGH" if tier == "A" else ("VETOED" if tier == "D" else ("MEDIUM" if tier == "B" else "LOW"))
@@ -1181,6 +1206,8 @@ def enforce_card_consistency(
                 out.setdefault("tactic", base_lbl)
                 out.setdefault("tactical_tag", base_lbl)
 
+    if str(out.get("signal_track") or "").strip().upper() == "PULLBACK_DIP" and "右侧试错观察" in str(out.get("conviction_label") or ""):
+        _sync_card_conviction_labels(out)
     if pct_from_52w_high is not None:
         out["pct_from_52w_high"] = round(float(pct_from_52w_high), 4)
     out["critique_passed"] = bool(critique_passed)

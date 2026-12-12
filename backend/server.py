@@ -171,6 +171,7 @@ def harmonize_stock_response(payload: dict[str, Any], *, now_dt: datetime | None
             campaign_max_pct=camp_pct,
             zero_share_reason_code=sz_dict.get("zero_share_reason_code"),
             sizing_binding_constraint=str(sz_dict.get("sizing_binding_constraint") or ""),
+            signal_track=str(d.get("signal_track") or ""),
         )
         conv_lbl = sanitize_intraday_tail_copy(conv_lbl, mkt, now_dt=cur_now)
         was_wait = str(d.get("action") or "") != "BUY_NOW"
@@ -297,6 +298,7 @@ def harmonize_picks_response(payload: dict[str, Any], *, now_dt: datetime | None
                     campaign_max_pct=camp_pct,
                     zero_share_reason_code=sz.get("zero_share_reason_code"),
                     sizing_binding_constraint=str(sz.get("sizing_binding_constraint") or ""),
+                    signal_track=str(it.get("signal_track") or ""),
                 )
                 conv_lbl = sanitize_intraday_tail_copy(conv_lbl, mkt, now_dt=cur_now)
                 it["action"] = "BUY_NOW"

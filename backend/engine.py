@@ -13,6 +13,8 @@ Adds:
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import hashlib
 import html
 import json
@@ -345,6 +347,8 @@ _INFLIGHT: dict[str, threading.Event] = {}
 _DISK_CACHE_LOADED = False
 _PREWARM_ACTIVE = False
 _FUND_STORE: FundamentalsStore | None = None
+_FUND_SNAP_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+FUND_SNAP_TTL_SEC = 1800.0
 _CALIBRATION: dict[str, Any] | None = None
 _IO_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="scout_io")
 _SUB_IO_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scout_sub_io")
@@ -515,12 +519,62 @@ def sanitize_json(obj: Any) -> Any:
     return str(obj)
 
 
+def _trim_linux_heap() -> None:
+    """Run cyclic GC and return idle glibc malloc arenas to the OS on Linux."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
 def _get_fund_store(force_reload: bool = False) -> FundamentalsStore:
     global _FUND_STORE
     with _CACHE_LOCK:
         if _FUND_STORE is None or force_reload:
             _FUND_STORE = FundamentalsStore()
         return _FUND_STORE
+
+
+_DEFAULT_GET_FUND_STORE = _get_fund_store
+
+
+def _get_symbol_fund_snapshot(
+    market: str,
+    sym: str,
+    as_of_date: str | None = None,
+    *,
+    force_reload: bool = False,
+) -> dict[str, Any]:
+    """Fetch a single symbol's PIT fundamentals snapshot without pinning 25MB FundamentalsStore in RAM."""
+    if _get_fund_store is not _DEFAULT_GET_FUND_STORE:
+        return dict(_get_fund_store().get_snapshot(market, sym, as_of_date=as_of_date))
+    with _CACHE_LOCK:
+        resident_store = _FUND_STORE
+    if resident_store is not None and not force_reload:
+        return dict(resident_store.get_snapshot(market, sym, as_of_date=as_of_date))
+
+    cache_k = f"{str(market).upper()}:{str(sym).upper()}:{str(as_of_date or '')[:10]}"
+    now_m = time.monotonic()
+    if not force_reload:
+        with _CACHE_LOCK:
+            hit = _FUND_SNAP_CACHE.get(cache_k)
+            if hit and (now_m - hit[0]) < FUND_SNAP_TTL_SEC:
+                return dict(hit[1])
+
+    temp_store = FundamentalsStore()
+    try:
+        snap = dict(temp_store.get_snapshot(market, sym, as_of_date=as_of_date))
+    finally:
+        del temp_store
+    with _CACHE_LOCK:
+        if len(_FUND_SNAP_CACHE) >= 96 and cache_k not in _FUND_SNAP_CACHE:
+            for old_k in list(_FUND_SNAP_CACHE.keys())[:-95]:
+                _FUND_SNAP_CACHE.pop(old_k, None)
+        _FUND_SNAP_CACHE[cache_k] = (time.monotonic(), dict(snap))
+    _trim_linux_heap()
+    return snap
 
 
 def _get_calibration() -> dict[str, Any]:
@@ -540,8 +594,8 @@ def _get_cached_series(symbol: str, force: bool = False) -> pd.DataFrame:
     _, _, df, _, _ = fetch_single_stock_live(symbol)
     if df is not None and not df.empty:
         with _CACHE_LOCK:
-            if len(_BENCH_CACHE) >= 12 and symbol not in _BENCH_CACHE:
-                for old_k in list(_BENCH_CACHE.keys())[:-11]:
+            if len(_BENCH_CACHE) >= 6 and symbol not in _BENCH_CACHE:
+                for old_k in list(_BENCH_CACHE.keys())[:-5]:
                     _BENCH_CACHE.pop(old_k, None)
             _BENCH_CACHE[symbol] = (time.monotonic(), df)
         return df
@@ -573,8 +627,8 @@ def _get_cached_profile(market: str, sym: str, asset_class: str, force: bool = F
             return hit[1]
     prof = fetch_market_profile_and_ownership(market, sym, asset_class)
     with _CACHE_LOCK:
-        if len(_PROFILE_CACHE) >= 48 and key not in _PROFILE_CACHE:
-            for old_k in list(_PROFILE_CACHE.keys())[:-47]:
+        if len(_PROFILE_CACHE) >= 16 and key not in _PROFILE_CACHE:
+            for old_k in list(_PROFILE_CACHE.keys())[:-15]:
                 _PROFILE_CACHE.pop(old_k, None)
         _PROFILE_CACHE[key] = (time.monotonic(), prof)
     return prof
@@ -589,8 +643,8 @@ def _get_cached_news(market: str, sym: str, name: str, force: bool = False) -> d
             return hit[1]
     news = fetch_stock_news(market, sym, name)
     with _CACHE_LOCK:
-        if len(_NEWS_CACHE) >= 48 and key not in _NEWS_CACHE:
-            for old_k in list(_NEWS_CACHE.keys())[:-47]:
+        if len(_NEWS_CACHE) >= 16 and key not in _NEWS_CACHE:
+            for old_k in list(_NEWS_CACHE.keys())[:-15]:
                 _NEWS_CACHE.pop(old_k, None)
         _NEWS_CACHE[key] = (time.monotonic(), news)
     return news
@@ -603,16 +657,19 @@ def trim_engine_transient_caches(*, drop_fund_store: bool = False) -> None:
         if drop_fund_store:
             _FUND_STORE = None
         for bucket, cap in (
-            (_STOCK_CACHE, 12),
-            (_NEWS_CACHE, 24),
-            (_PROFILE_CACHE, 24),
-            (_BENCH_CACHE, 8),
-            (_AI_REASON_CACHE, 24),
-            (_NEWS_ZH_CACHE, 200),
+            (_STOCK_CACHE, 8),
+            (_NEWS_CACHE, 16),
+            (_PROFILE_CACHE, 16),
+            (_BENCH_CACHE, 6),
+            (_AI_REASON_CACHE, 16),
+            (_FUND_SNAP_CACHE, 96),
+            (_NEWS_ZH_CACHE, 160),
         ):
             if len(bucket) > cap:
                 for old_k in list(bucket.keys())[:-cap]:
                     bucket.pop(old_k, None)
+    if drop_fund_store:
+        _trim_linux_heap()
 
 
 def _load_disk_watchlist_cache() -> None:
@@ -3066,7 +3123,6 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         known_etf_proxy = etf_map.get(known_cluster) or fallback_etf_map.get(known_cluster)
 
         # Fire all independent network & cold-disk legs in parallel (no serial front/tail stalls!)
-        fut_fund = _IO_POOL.submit(_get_fund_store)
         fut_cal = _IO_POOL.submit(_get_calibration)
         fut_live = _IO_POOL.submit(fetch_single_stock_live, sym)
         fut_prof = _IO_POOL.submit(_get_cached_profile, market, sym, known_asset, force_refresh)
@@ -3236,9 +3292,8 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         signal_as_of_date = str(df_1d["date_str"].iloc[-1])[:10] if ("date_str" in df_1d.columns and len(df_1d) > 0) else None
         is_intraday_live_bar = bool(sess_live["is_intraday"] and signal_as_of_date == sess_live["trade_date"])
         regime_info["is_intraday_bar"] = is_intraday_live_bar
-        fund_store = fut_fund.result()
         calibration = fut_cal.result()
-        fund = dict(fund_store.get_snapshot(market, sym, as_of_date=signal_as_of_date))
+        fund = _get_symbol_fund_snapshot(market, sym, as_of_date=signal_as_of_date)
         # Merge real-time yfinance fallback fundamentals & fresher earnings date for US equities
         if market == "US" and meta.get("asset_class", "equity") != "etf":
             live_f = profile.get("live_fundamentals") or {}
@@ -3952,8 +4007,8 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         )
 
         with _CACHE_LOCK:
-            if len(_STOCK_CACHE) >= 32 and cache_key not in _STOCK_CACHE:
-                for old_k in list(_STOCK_CACHE.keys())[:-31]:
+            if len(_STOCK_CACHE) >= 8 and cache_key not in _STOCK_CACHE:
+                for old_k in list(_STOCK_CACHE.keys())[:-7]:
                     _STOCK_CACHE.pop(old_k, None)
             _STOCK_CACHE[cache_key] = (time.monotonic(), payload)
         if diag["is_watchlist"]:
@@ -3964,6 +4019,7 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
             ev_done = _INFLIGHT.pop(cache_key, None)
             if ev_done is not None:
                 ev_done.set()
+        _trim_linux_heap()
 
 
 def _call_deepseek_reason(

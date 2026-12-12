@@ -7107,7 +7107,7 @@ def refresh_snapshot_live_integrity(
         diag["action"] = act
         act_lbl_li = "BREAKOUT_ACTION" if act == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if act == "BUY_NOW" else act)
         conv_label = sanitize_intraday_tail_copy(
-            resolve_action_consistent_conviction_label(conv_tier, act_lbl_li), mkt, now_dt=now_li_dt
+            resolve_action_consistent_conviction_label(conv_tier, act_lbl_li, signal_track=sig_track_li), mkt, now_dt=now_li_dt
         )
         cat_note, entry_zone, action_plan = build_buyer_catalyst_and_plan(
             mkt,
@@ -7636,6 +7636,7 @@ def refresh_snapshot_live_integrity(
                 campaign_max_pct=it["campaign_max_pct"],
                 zero_share_reason_code=sz.get("zero_share_reason_code"),
                 sizing_binding_constraint=str(sz.get("sizing_binding_constraint") or ""),
+                signal_track=str(it.get("signal_track") or dp_li.get("signal_track") or ""),
             )
             li_conv_lbl = sanitize_intraday_tail_copy(li_conv_lbl, mkt, now_dt=now_li_dt)
             it["action_state_label"] = li_act_lbl

@@ -1624,4 +1624,87 @@ def test_frontend_incumbent_default_collapsed_badge_dedup_and_pod_playbook_sync(
     assert "function resolveEffectivePlaybooks(" in spa
 
 
+def test_pullback_dip_label_preserved_through_allocator_and_server_harmonizer_and_fund_snap_cache() -> None:
+    """Verify PULLBACK_DIP B-tier in-buy-zone picks never revert to '右侧试错观察' in allocator/server and single-stock fund cache doesn't pin _FUND_STORE."""
+    import backend.engine as eng
+    from backend.conviction_engine import allocate_portfolio_positions
+    from backend.server import harmonize_picks_response, harmonize_stock_response
+
+    pb_item: dict[str, Any] = {
+        "symbol": "000100.SZ",
+        "name": "TCL科技",
+        "market": "CN",
+        "asset_class": "equity",
+        "is_etf": False,
+        "cluster": "CN_SEMI",
+        "category": "dip",
+        "category_label": "强势回踩",
+        "signal_track": "PULLBACK_DIP",
+        "signal_track_label": "好票回踩潜伏轨",
+        "action": "BUY_NOW",
+        "action_state": "IN_BUY_ZONE",
+        "conviction_score": 66,
+        "raw_total_score": 66,
+        "conviction_tier": "B",
+        "conviction_label": "B级 · 回踩买区试仓",
+        "net_reward_risk": 1.65,
+        "osr": 0.74,
+        "high_osr_tier_capped": True,
+        "overhead_supply_pct": 52.0,
+        "regime_sizing_mult": 1.0,
+        "indicators": {"atr_ratio": 1.0, "ret_1d_pct": 0.6},
+        "trade_plan": {
+            "price": 4.50,
+            "ideal_buy_low": 4.42,
+            "ideal_buy_high": 4.55,
+            "stop_loss": 4.22,
+            "target_1": 4.88,
+            "target_2": 5.10,
+            "chase_limit": 4.78,
+        },
+        "decision_plan": {
+            "signal_track": "PULLBACK_DIP",
+            "signal_track_label": "好票回踩潜伏轨",
+            "action_state": "IN_BUY_ZONE",
+            "conviction_tier": "B",
+            "conviction_score": 66,
+            "conviction_label": "B级 · 回踩买区试仓",
+        },
+        "veto": {},
+    }
+    allocated, _ = allocate_portfolio_positions(
+        [pb_item],
+        market="CN",
+        macro_budget_pct=60,
+        target_portfolio_pct=45,
+        cfg={"cn_equity": 1_000_000.0, "us_equity": 500_000.0, "risk_pct": 0.5},
+    )
+    assert len(allocated) == 1
+    assert allocated[0]["conviction_tier"] == "B"
+    assert "右侧试错观察" not in allocated[0]["conviction_label"]
+    assert allocated[0]["conviction_label"] == "B级 · 回踩买区试仓"
+
+    picks_resp = harmonize_picks_response({"market": "CN", "snapshot": {"market": "CN", "top_picks": [dict(allocated[0])]}})
+    card_after = picks_resp["snapshot"]["top_picks"][0]
+    assert card_after["conviction_label"] == "B级 · 回踩买区试仓"
+
+    stock_resp = harmonize_stock_response(
+        {
+            "ok": True,
+            "diagnosis": dict(allocated[0]),
+            "sizing": {"exec_shares": allocated[0]["exec_shares"], "campaign_max_pct": allocated[0]["campaign_max_pct"]},
+            "reasoning": {"action_short": "已入买区", "conviction_cn": "B级 · 右侧试错观察"},
+        }
+    )
+    assert stock_resp["diagnosis"]["conviction_label"] == "B级 · 回踩买区试仓"
+    assert stock_resp["reasoning"]["conviction_cn"] == "B级 · 回踩买区试仓"
+
+    eng.trim_engine_transient_caches(drop_fund_store=True)
+    assert eng._FUND_STORE is None
+    snap_fund = eng._get_symbol_fund_snapshot("CN", "000100.SZ", as_of_date="2026-12-12")
+    assert isinstance(snap_fund, dict)
+    assert eng._FUND_STORE is None
+
+
+
 

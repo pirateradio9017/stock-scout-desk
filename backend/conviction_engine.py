@@ -1853,10 +1853,15 @@ def enforce_hard_risk_gates(
         action_u == "WAIT_PULLBACK"
         or (px_chk is not None and buy_hi_chk is not None and buy_hi_chk > 0 and px_chk > buy_hi_chk * 1.01 and action_u != "BUY_BREAKOUT")
     )
+    eff_trk_lbl = str(item.get("signal_track") or "").upper()
     if is_wait_pb:
-        tier_label = resolve_action_consistent_conviction_label(tier, "WAIT_PULLBACK")
+        tier_label = resolve_action_consistent_conviction_label(tier, "WAIT_PULLBACK", signal_track=eff_trk_lbl)
     elif action_u == "BUY_BREAKOUT":
-        tier_label = resolve_action_consistent_conviction_label(tier, "BREAKOUT_ACTION")
+        tier_label = resolve_action_consistent_conviction_label(tier, "BREAKOUT_ACTION", signal_track=eff_trk_lbl)
+    elif action_u == "BUY_NOW":
+        tier_label = resolve_action_consistent_conviction_label(tier, "IN_BUY_ZONE", signal_track=eff_trk_lbl)
+    elif eff_trk_lbl == "PULLBACK_DIP":
+        tier_label = resolve_action_consistent_conviction_label(tier, action_u, signal_track=eff_trk_lbl)
     else:
         tier_label = CONVICTION_TIER_LABELS[tier]
 
@@ -3366,13 +3371,18 @@ def allocate_portfolio_positions(
         upd["conviction_score"] = g_score
         upd["conviction_tier"] = g_tier
         final_act_u = str(upd.get("action") or "").strip().upper()
+        upd_sig_trk = str(upd.get("signal_track") or "").strip().upper()
         harmonized_lbl = (
-            resolve_action_consistent_conviction_label(g_tier, "WAIT_PULLBACK")
+            resolve_action_consistent_conviction_label(g_tier, "WAIT_PULLBACK", signal_track=upd_sig_trk)
             if final_act_u == "WAIT_PULLBACK"
             else (
-                resolve_action_consistent_conviction_label(g_tier, "BREAKOUT_ACTION")
+                resolve_action_consistent_conviction_label(g_tier, "BREAKOUT_ACTION", signal_track=upd_sig_trk)
                 if final_act_u == "BUY_BREAKOUT"
-                else g_label
+                else (
+                    resolve_action_consistent_conviction_label(g_tier, "IN_BUY_ZONE", signal_track=upd_sig_trk)
+                    if final_act_u == "BUY_NOW"
+                    else g_label
+                )
             )
         )
         upd["conviction_label"] = harmonized_lbl
@@ -3441,6 +3451,7 @@ def allocate_portfolio_positions(
             campaign_max_pct=float(sizing["campaign_max_pct"]),
             zero_share_reason_code=sizing.get("zero_share_reason_code"),
             sizing_binding_constraint=str(sizing.get("sizing_binding_constraint") or ""),
+            signal_track=upd_sig_trk,
         )
         upd["action_state"] = act_st_u
         upd["action_state_label"] = act_st_lbl
