@@ -2272,6 +2272,8 @@ def expand_warm_universe_cache(
     mkt_u = str(market or "CN").strip().upper()
     cache = get_us_universe_cache() if mkt_u == "US" else get_cn_universe_cache()
     cache.ensure_warm(force=False)
+    if hydrate_missing_frames and hasattr(cache, "hydrate_missing_disk_frames"):
+        cache.hydrate_missing_disk_frames()
     with cache._lock:
         base_len = len(cache.meta_map)
     # Only expand full production universes (>=400 static base symbols) unless explicit l0_rows are passed

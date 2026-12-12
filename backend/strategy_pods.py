@@ -774,7 +774,7 @@ def eval_us_vcp_pivot(
 
     rs_lead = compute_rs_line_lead_metrics(close, benchmark_close, lookback=60)
     if rs_lead["available"]:
-        if (not rs_lead["rs_new_high_60d"]) and float(rs_lead["rs_60_pct_rank"]) < 97.0:
+        if (not rs_lead["rs_new_high_60d"]) and float(rs_lead["rs_60_pct_rank"]) < 88.0:
             return None
 
     # Reject heavy-volume long bearish breakdown bars in trailing 10 days
@@ -843,7 +843,15 @@ def eval_us_vcp_pivot(
         return None
 
     vol_ratio20 = float(volume[-1]) / max(vol_ma20, EPS)
-    if vol_ratio20 < 1.15:
+    prior_3d_vol = float(np.mean(volume[-4:-1])) if n >= 5 else vol_ma20
+    vcp_dryup_inflection = bool(
+        atr5_to_atr20 <= 0.82
+        and in_60d_pivot_band
+        and prior_3d_vol <= 0.92 * vol_ma20
+        and float(volume[-1]) >= prior_3d_vol * 1.02
+        and vol_ratio20 >= 0.72
+    )
+    if vol_ratio20 < 1.05 and not vcp_dryup_inflection:
         return None
 
     prior_closes = close[-12:-1]
@@ -851,12 +859,12 @@ def eval_us_vcp_pivot(
     down_mask = np.diff(prior_closes) < 0.0
     if np.any(down_mask):
         max_down_vol = float(np.max(prior_vols[down_mask]))
-        if float(volume[-1]) <= max_down_vol:
+        if float(volume[-1]) <= max_down_vol and not vcp_dryup_inflection:
             return None
-        vol_ratio = float(volume[-1]) / max(max_down_vol, EPS)
+        vol_ratio = max(float(volume[-1]) / max(max_down_vol, EPS), float(volume[-1]) / max(prior_3d_vol, EPS))
     else:
         avg_vol10 = float(np.mean(prior_vols))
-        if float(volume[-1]) <= 1.20 * avg_vol10:
+        if float(volume[-1]) <= 1.15 * avg_vol10 and not vcp_dryup_inflection:
             return None
         vol_ratio = float(volume[-1]) / max(avg_vol10, EPS)
 
@@ -874,7 +882,7 @@ def eval_us_vcp_pivot(
         is_etf=False,
         pod_id="US_VCP_PIVOT",
         pod_ids=("US_VCP_PIVOT",),
-        tactical_tag="RS领先·VCP支点" if (rs_lead["rs_leads_price_60d"] or rs_lead["rs_60_pct_rank"] >= 97.0) else "VCP口袋支点",
+        tactical_tag="RS领先·VCP支点" if (rs_lead["rs_leads_price_60d"] or rs_lead["rs_60_pct_rank"] >= 95.0) else "VCP口袋支点",
         track="OFFENSIVE",
         pod_score=score,
         last_close=round(last_c, 4),

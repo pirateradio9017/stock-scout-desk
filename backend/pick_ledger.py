@@ -987,3 +987,9 @@ def settle_pick_ledger(
             _SETTLE_CACHE[cache_key] = (time.monotonic(), file_sig[0], file_sig[1], trade_day_fp, copy.deepcopy(result))
             _save_disk_settle_cache(ledger_path, disk_subkey, file_sig, trade_day_fp, result)
     return result
+
+
+def trim_pick_ledger_memory() -> None:
+    """Clear in-memory pick ledger settlement cache (disk `.settle_cache.json` remains intact)."""
+    with _LEDGER_LOCK:
+        _SETTLE_CACHE.clear()

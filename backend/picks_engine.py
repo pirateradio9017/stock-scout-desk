@@ -189,7 +189,7 @@ from backend.cn_national_team import (  # noqa: E402
     fetch_cn_stock_national_team_holders_batch,
     load_cached_national_team_overview,
 )
-from backend.pick_ledger import record_daily_picks_to_ledger  # noqa: E402
+from backend.pick_ledger import record_daily_picks_to_ledger, trim_pick_ledger_memory  # noqa: E402
 from backend.engine import (  # noqa: E402
     ACTION_SHORT_CN,
     PLAYBOOK_SHORT_CN,
@@ -434,10 +434,11 @@ _LIVE_CALIBRATION: dict[str, Any] | None = None
 
 
 def release_rebalance_memory(market: str | None = None) -> dict[str, Any]:
-    """Release transient rebalance dicts/DataFrames, run GC, and trim glibc arenas back to OS."""
+    """Release transient rebalance dicts/DataFrames, compact idle equity frames, run GC, and trim glibc arenas."""
+    global _LIVE_FUND_STORE
     mkt_arg = (market or "ALL").strip().upper()
-    target_mkts = ("US", "CN") if mkt_arg not in {"US", "CN"} else (mkt_arg,)
     with _PICKS_LOCK:
+        _LIVE_FUND_STORE = None
         if mkt_arg in {"US", "CN"}:
             _META_MAP_CACHE.pop(mkt_arg, None)
         else:
@@ -463,20 +464,28 @@ def release_rebalance_memory(market: str | None = None) -> dict[str, Any]:
     except Exception:
         pass
     try:
-        trim_engine_transient_caches()
+        trim_engine_transient_caches(drop_fund_store=True)
     except Exception:
         pass
     try:
         trim_conviction_memory_caches()
     except Exception:
         pass
-    for tm in target_mkts:
+    try:
+        trim_pick_ledger_memory()
+    except Exception:
+        pass
+    evicted_frames = 0
+    for tm in ("US", "CN"):
         try:
             cache_obj = get_us_universe_cache() if tm == "US" else get_cn_universe_cache()
-            cache_obj.trim_transient_buffers(drop_spots=True)
+            evicted_frames += int(
+                cache_obj.trim_transient_buffers(drop_spots=(tm == mkt_arg or mkt_arg == "ALL"), compact_equity_frames=True)
+                or 0
+            )
         except Exception:
             pass
-    collected = gc.collect()
+    collected = gc.collect() + gc.collect()
     trimmed = False
     if sys.platform.startswith("linux"):
         try:
@@ -486,6 +495,7 @@ def release_rebalance_memory(market: str | None = None) -> dict[str, Any]:
             trimmed = False
     return {
         "market": mkt_arg,
+        "evicted_equity_frames": int(evicted_frames),
         "gc_collected": int(collected),
         "malloc_trimmed": bool(trimmed),
     }
@@ -1034,7 +1044,14 @@ def _build_pod_hit_counts(
         }
 
     core_pods = _PHASE3B_EQUITY_CORE_PODS[mkt_u]
-    return {
+    regime_gated: dict[str, str] = {}
+    if mkt_u == "CN" and isinstance(routing_aud, dict):
+        if routing_aud.get("sentiment_freeze"):
+            regime_gated["CN_LEADER_FIRST_YIN"] = "SENTIMENT_FREEZE_CIRCUIT_BREAKER"
+            regime_gated["CN_20CM_HTF"] = "SENTIMENT_FREEZE_CIRCUIT_BREAKER"
+        elif routing_aud.get("sentiment_crowded") or str(routing_aud.get("sentiment_level") or "").upper() == "OVERHEAT":
+            regime_gated["CN_LEADER_FIRST_YIN"] = "OVERHEAT_CIRCUIT_BREAKER"
+    res_counts: dict[str, Any] = {
         "market": mkt_u,
         "phase3b_core_pods": {pid: by_pod[pid]["universe_hits"] for pid in core_pods if pid in by_pod},
         "total_universe_pod_hits": sum(v["universe_hits"] for v in by_pod.values()),
@@ -1047,6 +1064,9 @@ def _build_pod_hit_counts(
         "etf_top_picks_pod_hits": sum(1 for c in etf_list if _extract_card_pod_ids(c)),
         "by_pod": by_pod,
     }
+    if regime_gated:
+        res_counts["regime_gated_pods"] = regime_gated
+    return res_counts
 
 
 def _build_quant_strategy_summary(
@@ -3856,6 +3876,8 @@ def _load_universe_fast_for_rebalance(
     init_tot = max(int(expanded_tot or 0), 663 if mkt_u == "US" else 1025)
     on_progress("loading_cache", 0, init_tot)
     cache.ensure_warm(force=False)
+    if hasattr(cache, "hydrate_missing_disk_frames"):
+        cache.hydrate_missing_disk_frames()
     with cache._lock:
         frames: dict[str, pd.DataFrame] = dict(cache.frames)
         meta_map: dict[str, dict[str, Any]] = {k: dict(v) for k, v in cache.meta_map.items()}

@@ -53,6 +53,7 @@ _ensure_paths()
 from advisor.advanced_signals import assess_market_regime  # noqa: E402
 from backend.strategy_pods import build_sector_rrg_map_from_frames  # noqa: E402
 from advisor.data_loader import (  # noqa: E402
+    LIVE_CACHE_DIR,
     US_CLUSTER_FALLBACK_ETF,
     US_CLUSTER_TO_ETF,
     _has_missing_weekdays,
@@ -598,11 +599,70 @@ class USUniverseWarmCache:
 
     def is_warm(self, today_str: str | None = None) -> bool:
         with self._lock:
-            if not self.frames or not self.meta_map:
+            if (not self.frames and not self.base_stats) or not self.meta_map:
                 return False
             if today_str and self.loaded_trade_day != today_str:
                 return False
             return (time.monotonic() - self.warmed_at) < 14400.0
+
+    @staticmethod
+    def _load_symbol_frame_from_disk(sym: str, info: dict[str, Any]) -> pd.DataFrame:
+        df = pd.DataFrame()
+        p = info.get("csv_path")
+        if p and Path(p).exists():
+            try:
+                df = _read_local_ohlcv(Path(p), "US", sym)
+            except Exception:
+                df = pd.DataFrame()
+        hot = _read_live_cache("US", sym)
+        if not hot.empty:
+            df = _merge_incremental(df, hot, market="US") if not df.empty else hot
+        if not df.empty and len(df) > US_CACHE_TAIL_BARS:
+            df = df.tail(US_CACHE_TAIL_BARS).reset_index(drop=True)
+        return df
+
+    @staticmethod
+    def _has_disk_backing(sym: str, info: dict[str, Any]) -> bool:
+        p = info.get("csv_path")
+        if p and Path(p).exists():
+            return True
+        return (LIVE_CACHE_DIR / "US" / f"{sym}.csv").is_file()
+
+    @staticmethod
+    def _is_pinned_frame_symbol(sym: str, info: dict[str, Any]) -> bool:
+        if str(info.get("asset_class") or "").lower() == "etf":
+            return True
+        if sym in {"SPY", "QQQ", "IWM", "DIA", "TLT", "GLD"}:
+            return True
+        return sym in set(US_CLUSTER_TO_ETF.values()) or sym in set(US_CLUSTER_FALLBACK_ETF.values())
+
+    def hydrate_missing_disk_frames(self) -> int:
+        """Reload disk-backed US equity frames evicted during idle compaction prior to full rebalance."""
+        with self._lock:
+            missing_pairs = [
+                (sym, dict(info))
+                for sym, info in self.meta_map.items()
+                if sym not in self.frames and isinstance(info, dict) and self._has_disk_backing(sym, info)
+            ]
+            today_td = self.loaded_trade_day
+        if not missing_pairs:
+            with self._lock:
+                return len(self.frames)
+
+        loaded_map: dict[str, pd.DataFrame] = {}
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="us_rehyd") as pool:
+            for sym, df in pool.map(lambda pair: (pair[0], self._load_symbol_frame_from_disk(pair[0], pair[1])), missing_pairs):
+                if not df.empty:
+                    loaded_map[sym] = df
+        with self._lock:
+            for sym, df in loaded_map.items():
+                if sym in self.meta_map and sym not in self.frames:
+                    self.frames[sym] = df
+                    if sym not in self.base_stats:
+                        st = self._compute_symbol_base_stats(df, spot_date=today_td or None)
+                        if st is not None:
+                            self.base_stats[sym] = st
+            return len(self.frames)
 
     @staticmethod
     def _compute_symbol_base_stats(df: pd.DataFrame, spot_date: str | None = None) -> dict[str, float | str] | None:
@@ -807,10 +867,13 @@ class USUniverseWarmCache:
         *,
         now_et: datetime | None = None,
     ) -> pd.DataFrame | None:
-        """Return in-memory US daily frame with live regular-session bar overlaid (zero disk I/O)."""
+        """Return US daily frame with live regular-session bar overlaid (on-demand disk fallback when idle-compacted)."""
         with self._lock:
             df = self.frames.get(sym)
+            meta_info = dict(self.meta_map.get(sym) or {}) if df is None and sym in self.meta_map else None
             fallback_sp = self.last_spot_map.get(sym) if spot_map is None else None
+        if (df is None or df.empty) and meta_info:
+            df = self._load_symbol_frame_from_disk(sym, meta_info)
         if df is None or df.empty:
             return None
         sp = spot_map.get(sym) if spot_map is not None else fallback_sp
@@ -844,14 +907,29 @@ class USUniverseWarmCache:
             self.rrg_ts = time.monotonic()
         return rrg_map
 
-    def trim_transient_buffers(self, *, drop_spots: bool = False) -> None:
-        """Trim excess OHLCV tail rows (>265 bars) and optional stale spot maps to curb Anon RSS."""
+    def trim_transient_buffers(self, *, drop_spots: bool = False, compact_equity_frames: bool = False) -> int:
+        """Trim excess OHLCV tail rows (>265 bars), stale spot maps, and optionally idle disk-backed equity DataFrames."""
+        evicted = 0
         with self._lock:
+            today_td = self.loaded_trade_day or None
             for sym_k, df_k in list(self.frames.items()):
-                if isinstance(df_k, pd.DataFrame) and len(df_k) > US_CACHE_TAIL_BARS:
-                    self.frames[sym_k] = df_k.tail(US_CACHE_TAIL_BARS).reset_index(drop=True)
+                if not isinstance(df_k, pd.DataFrame) or df_k.empty:
+                    continue
+                if len(df_k) > US_CACHE_TAIL_BARS:
+                    df_k = df_k.tail(US_CACHE_TAIL_BARS).reset_index(drop=True)
+                    self.frames[sym_k] = df_k
+                if sym_k not in self.base_stats:
+                    st_k = self._compute_symbol_base_stats(df_k, spot_date=today_td)
+                    if st_k is not None:
+                        self.base_stats[sym_k] = st_k
+                if compact_equity_frames:
+                    info_k = self.meta_map.get(sym_k) or {}
+                    if not self._is_pinned_frame_symbol(sym_k, info_k) and self._has_disk_backing(sym_k, info_k):
+                        self.frames.pop(sym_k, None)
+                        evicted += 1
             if drop_spots or (self.last_spot_map and (time.monotonic() - self.last_spot_ts) > 120.0):
                 self.last_spot_map.clear()
+        return evicted
 
 
 _US_CACHE = USUniverseWarmCache()

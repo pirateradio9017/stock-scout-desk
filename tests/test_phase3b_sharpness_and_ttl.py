@@ -1138,30 +1138,86 @@ def test_pod_hit_counts_telemetry_and_rebalance_memory_release() -> None:
         "CN",
         orthogonal_pod_routing={
             "routing_audit": {
+                "sentiment_freeze": True,
                 "pod_trigger_counts": {
-                    "CN_LEADER_FIRST_YIN": 5,
+                    "CN_LEADER_FIRST_YIN": 0,
                     "CN_FREEZE_SURVIVOR": 7,
-                    "CN_20CM_HTF": 6,
+                    "CN_20CM_HTF": 0,
                     "CN_LOCK_LEFT_PEAK": 2,
                     "etf_momentum": 11,
-                }
+                },
             }
         },
         top_picks=[
-            {"symbol": "688692.SH", "strategy_pod": {"pod_id": "CN_20CM_HTF", "pod_ids": ["CN_20CM_HTF"]}},
+            {"symbol": "300454.SZ", "strategy_pod": {"pod_id": "CN_FREEZE_SURVIVOR", "pod_ids": ["CN_FREEZE_SURVIVOR"]}},
         ],
         etf_top_picks=[],
     )
     assert cn_counts["phase3b_core_pods"] == {
-        "CN_LEADER_FIRST_YIN": 5,
+        "CN_LEADER_FIRST_YIN": 0,
         "CN_FREEZE_SURVIVOR": 7,
-        "CN_20CM_HTF": 6,
+        "CN_20CM_HTF": 0,
     }
-    assert cn_counts["equity_universe_pod_hits"] == 20
-    assert cn_counts["by_pod"]["CN_20CM_HTF"]["top_picks_hits"] == 1
+    assert cn_counts["regime_gated_pods"] == {
+        "CN_LEADER_FIRST_YIN": "SENTIMENT_FREEZE_CIRCUIT_BREAKER",
+        "CN_20CM_HTF": "SENTIMENT_FREEZE_CIRCUIT_BREAKER",
+    }
+    assert cn_counts["equity_universe_pod_hits"] == 9
+    assert cn_counts["by_pod"]["CN_FREEZE_SURVIVOR"]["top_picks_hits"] == 1
 
+    # Verify disk-backed equity frame compaction preserves base_stats, ETF frames, is_warm(), lazy reload & full re-hydration
+    import tempfile
+    import time as _time
+    from backend.cn_realtime_engine import CNUniverseWarmCache
+
+    with tempfile.TemporaryDirectory() as tmp_d:
+        csv_eq = Path(tmp_d) / "300760.SZ.csv"
+        dates = pd.date_range("2026-07-01", periods=80, freq="B", tz="UTC")
+        df_disk = pd.DataFrame(
+            {
+                "timestamp": dates.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "open": np.linspace(200.0, 240.0, 80),
+                "high": np.linspace(202.0, 242.0, 80),
+                "low": np.linspace(198.0, 238.0, 80),
+                "close": np.linspace(201.0, 241.0, 80),
+                "volume": np.full(80, 3_000_000.0),
+            }
+        )
+        df_disk.to_csv(csv_eq, index=False)
+
+        c_test = CNUniverseWarmCache()
+        df_loaded = c_test._load_symbol_frame_from_disk("300760.SZ", {"csv_path": str(csv_eq)})
+        assert len(df_loaded) == 80
+        c_test.frames = {"510300.SH": df_loaded.copy(), "300760.SZ": df_loaded.copy(), "INMEM.SZ": df_loaded.copy()}
+        c_test.meta_map = {
+            "510300.SH": {"asset_class": "etf"},
+            "300760.SZ": {"asset_class": "equity", "csv_path": str(csv_eq)},
+            "INMEM.SZ": {"asset_class": "equity"},
+        }
+        c_test.loaded_trade_day = "2026-12-11"
+        c_test.warmed_at = _time.monotonic()
+
+        evicted_cnt = c_test.trim_transient_buffers(drop_spots=True, compact_equity_frames=True)
+        assert evicted_cnt == 1
+        assert "300760.SZ" not in c_test.frames
+        assert "510300.SH" in c_test.frames
+        assert "INMEM.SZ" in c_test.frames  # in-memory-only frame without disk backing is never lost
+        assert "300760.SZ" in c_test.base_stats
+        assert c_test.is_warm("2026-12-11") is True
+
+        # Lazy on-demand disk reload in get_overlaid_frame
+        lazy_df = c_test.get_overlaid_frame("300760.SZ")
+        assert lazy_df is not None and len(lazy_df) == 80
+
+        # Pre-rebalance hydration restores disk-backed equity frames
+        assert c_test.hydrate_missing_disk_frames() == 3
+        assert "300760.SZ" in c_test.frames
+
+    pe._LIVE_FUND_STORE = object()  # type: ignore[assignment]
     mem_res = pe.release_rebalance_memory("ALL")
+    assert pe._LIVE_FUND_STORE is None
     assert mem_res["market"] == "ALL"
+    assert isinstance(mem_res["evicted_equity_frames"], int)
     assert isinstance(mem_res["gc_collected"], int)
     assert isinstance(mem_res["malloc_trimmed"], bool)
 

@@ -570,14 +570,19 @@ def _get_cached_news(market: str, sym: str, name: str, force: bool = False) -> d
     return news
 
 
-def trim_engine_transient_caches() -> None:
-    """Bound single-stock/news/profile/benchmark caches after full-market rebalance runs."""
+def trim_engine_transient_caches(*, drop_fund_store: bool = False) -> None:
+    """Bound single-stock/news/profile/benchmark caches (and optionally PIT FundamentalsStore) after rebalance runs."""
+    global _FUND_STORE
     with _CACHE_LOCK:
+        if drop_fund_store:
+            _FUND_STORE = None
         for bucket, cap in (
-            (_STOCK_CACHE, 24),
-            (_NEWS_CACHE, 36),
-            (_PROFILE_CACHE, 36),
-            (_BENCH_CACHE, 10),
+            (_STOCK_CACHE, 12),
+            (_NEWS_CACHE, 24),
+            (_PROFILE_CACHE, 24),
+            (_BENCH_CACHE, 8),
+            (_AI_REASON_CACHE, 24),
+            (_NEWS_ZH_CACHE, 200),
         ):
             if len(bucket) > cap:
                 for old_k in list(bucket.keys())[:-cap]:
