@@ -917,6 +917,35 @@ class ScoutRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/state":
+            raw_mkt = qs.get("market", [""])[0].strip().upper()
+            date_str = qs.get("date", [""])[0].strip() or None
+            refresh_ext = can_force_refresh and qs.get("refresh", ["0"])[0] == "1"
+            build_sha = _compute_build_sha()
+            spa_sha256 = _compute_spa_sha256()
+            if raw_mkt in {"US", "CN"}:
+                st_payload = harmonize_picks_response(
+                    get_picks_payload(market=raw_mkt, date_str=date_str, refresh_ext=refresh_ext)
+                )
+                st_payload["build_sha"] = build_sha
+                st_payload["spa_sha256"] = spa_sha256
+                self._send_json(HTTPStatus.OK, st_payload, head_only=head_only)
+            else:
+                us_st = harmonize_picks_response(get_picks_payload(market="US", refresh_ext=refresh_ext))
+                cn_st = harmonize_picks_response(get_picks_payload(market="CN", refresh_ext=refresh_ext))
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "build_sha": build_sha,
+                        "spa_sha256": spa_sha256,
+                        "US": us_st,
+                        "CN": cn_st,
+                    },
+                    head_only=head_only,
+                )
+            return
+
         if path == "/api/picks/status":
             mkt = qs.get("market", [""])[0].strip().upper() or None
             prog = get_picks_run_status()

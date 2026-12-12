@@ -176,6 +176,7 @@ function loadWorkerModule(sampleHtml = '<!doctype html><html><body>Scout Desk Te
   // 6b. Timeout tiers for slow read endpoints (/api/picks, /api/cn/national_team, /api/picks/ledger >= 45s)
   const timeoutFn = vm.runInContext('timeoutMsForPath', ctx);
   assert.equal(timeoutFn('/api/picks'), 45_000);
+  assert.equal(timeoutFn('/api/state'), 45_000);
   assert.equal(timeoutFn('/api/cn/national_team'), 45_000);
   assert.equal(timeoutFn('/api/picks/ledger'), 45_000);
   assert.equal(timeoutFn('/api/picks/run'), 120_000);
@@ -205,6 +206,10 @@ function loadWorkerModule(sampleHtml = '<!doctype html><html><body>Scout Desk Te
   assert.ok(!spaHtml.includes('reg.regime === "OFFENSE"'), 'Contract C-02: must not check OFFENSE');
   assert.ok(spaHtml.includes('STATE.picksData.intraday_radar.elapsed_sec'), 'Contract C-01: top-level intraday_radar.elapsed_sec');
   assert.ok(!spaHtml.includes('<span class="ek-meta mono">LEADING</span>'), 'Contract C-08: no raw LEADING enum in UI');
+  assert.ok(spaHtml.includes('id="picksEtfRotationSec"'), 'Phase 3A UI: dedicated etf_top_picks rotation section must exist');
+  assert.ok(spaHtml.includes('etf-track-pill'), 'Phase 3A UI: explicit ETF track pill must exist');
+  assert.ok(spaHtml.includes('套牢压制 OSR '), 'Phase 3A UI: explicit equity OSR display must exist');
+  assert.ok(spaHtml.includes('function formatCritiqueAdjustmentsCn('), 'Phase 3A UI: critique adjustments translator must exist');
   const mHumanize = spaHtml.match(/function humanizeText\(raw\) \{[\s\S]*?\n      \}/);
   assert.ok(mHumanize, 'Expected humanizeText(raw) in frontend/index.html');
   const feCtx = vm.createContext({ RRG_CN: { LEADING: '领涨', IMPROVING: '改善', WEAKENING: '转弱', LAGGING: '滞后', NEUTRAL: '中性' } });

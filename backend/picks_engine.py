@@ -3184,6 +3184,8 @@ def _is_incumbent_still_healthy(
         return False, "临近财报窗口(<=2天)"
     if tier not in ("A", "B"):
         return False, f"信念分降级({tier}级 {cand.get('conviction_score', '-')})"
+    if cand.get("critique_passed") is False:
+        return False, f"反事实自检否决({cand.get('veto_reason') or 'self_critique_veto'})"
     net_rr = cand.get("net_reward_risk")
     if net_rr is None or float(net_rr) < 1.0:
         return False, "扣费净盈亏比不足1.0"
@@ -3199,8 +3201,16 @@ def _apply_anchor_hysteresis_lock(
     max_picks: int,
     max_voluntary_swaps: int = 2,
     upgrade_margin: int = 8,
+    max_etf_seats: int = 2,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Stabilize daily top picks via hysteresis lock: keep healthy incumbents & cap voluntary swaps <= 2."""
+    def _is_etf_item(item: dict[str, Any]) -> bool:
+        if "is_etf" in item:
+            return bool(item.get("is_etf"))
+        if str(item.get("asset_class") or "").lower() == "etf":
+            return True
+        return bool(classify_asset_track(str(item.get("symbol") or ""), market, item).get("is_etf"))
+
     prev_top = [
         x for x in ((prev_snapshot or {}).get("top_picks") or [])
         if isinstance(x, dict) and x.get("symbol")
@@ -3260,7 +3270,18 @@ def _apply_anchor_hysteresis_lock(
             )
 
     healthy_incumbents.sort(key=_setup_sort_key)
-    final_list: list[dict[str, Any]] = list(healthy_incumbents[:max_picks])
+    final_list: list[dict[str, Any]] = []
+    deferred_etf_pool: list[tuple[dict[str, Any], bool]] = []
+    etf_in_final = 0
+    for inc_it in healthy_incumbents:
+        if len(final_list) >= max_picks:
+            break
+        if _is_etf_item(inc_it):
+            if etf_in_final >= max_etf_seats:
+                deferred_etf_pool.append((inc_it, True))
+                continue
+            etf_in_final += 1
+        final_list.append(inc_it)
     final_syms = {str(x["symbol"]).upper() for x in final_list}
 
     challengers = [
@@ -3268,24 +3289,60 @@ def _apply_anchor_hysteresis_lock(
         if str(x["symbol"]).upper() not in final_syms
         and x.get("conviction_tier") in ("A", "B")
         and x.get("category") != "avoid"
+        and x.get("critique_passed") is not False
     ]
     challengers.sort(key=_setup_sort_key)
 
-    # 1) First fill vacant slots left by risk evictions (does NOT consume voluntary swap quota)
+    # 1) First fill vacant slots left by risk evictions (respecting max_etf_seats <= 2 first)
     promoted_syms: list[str] = []
     used_challengers: set[str] = set()
     for ch in challengers:
         if len(final_list) >= max_picks:
             break
         csym = str(ch["symbol"]).upper()
+        if csym in final_syms:
+            continue
+        if _is_etf_item(ch):
+            if etf_in_final >= max_etf_seats:
+                deferred_etf_pool.append((ch, False))
+                continue
+            etf_in_final += 1
         final_list.append(ch)
         final_syms.add(csym)
         used_challengers.add(csym)
         promoted_syms.append(csym)
 
+    # Backfill deferred ETFs ONLY when qualified equities cannot fill remaining seats
+    if len(final_list) < max_picks and deferred_etf_pool:
+        for def_it, from_inc in deferred_etf_pool:
+            if len(final_list) >= max_picks:
+                break
+            dsym = str(def_it["symbol"]).upper()
+            if dsym in final_syms:
+                continue
+            final_list.append(def_it)
+            final_syms.add(dsym)
+            etf_in_final += 1
+            if not from_inc:
+                used_challengers.add(dsym)
+                promoted_syms.append(dsym)
+
+    for def_it, from_inc in deferred_etf_pool:
+        dsym = str(def_it["symbol"]).upper()
+        if from_inc and dsym not in final_syms:
+            evicted_risk.append(
+                {
+                    "symbol": dsym,
+                    "name": def_it.get("name") or dsym,
+                    "reason": f"ETF主榜席位限额(<= {max_etf_seats}席)，转入ETF动量轮动独立轨",
+                    "prev_score": def_it.get("conviction_score"),
+                    "new_score": def_it.get("conviction_score"),
+                }
+            )
+
     # 2) Voluntary upgrades: at most `max_voluntary_swaps` healthy incumbents may be replaced, and ONLY if challenger clearly outperforms
     voluntary_swaps: list[dict[str, Any]] = []
-    remaining_challengers = [ch for ch in challengers if str(ch["symbol"]).upper() not in used_challengers]
+    remaining_challengers = [ch for ch in challengers if str(ch["symbol"]).upper() not in used_challengers and str(ch["symbol"]).upper() not in final_syms]
     for ch in remaining_challengers:
         if len(voluntary_swaps) >= max_voluntary_swaps:
             break
@@ -3294,6 +3351,10 @@ def _apply_anchor_hysteresis_lock(
         if not inc_in_final:
             break
         weakest = max(inc_in_final, key=_setup_sort_key)  # highest sort tuple = weakest
+        ch_is_etf = _is_etf_item(ch)
+        wk_is_etf = _is_etf_item(weakest)
+        if ch_is_etf and not wk_is_etf and etf_in_final >= max_etf_seats:
+            continue
         ch_sc = int(ch.get("conviction_score") or 0)
         wk_sc = int(weakest.get("conviction_score") or 0)
         ch_tier = str(ch.get("conviction_tier") or "B")
@@ -3305,6 +3366,10 @@ def _apply_anchor_hysteresis_lock(
         ch_sym = str(ch["symbol"]).upper()
         final_list = [x for x in final_list if str(x["symbol"]).upper() != wk_sym]
         final_list.append(ch)
+        if wk_is_etf and not ch_is_etf:
+            etf_in_final = max(0, etf_in_final - 1)
+        elif ch_is_etf and not wk_is_etf:
+            etf_in_final += 1
         final_syms.discard(wk_sym)
         final_syms.add(ch_sym)
         promoted_syms.append(ch_sym)
@@ -4852,6 +4917,8 @@ def _run_daily_picks_locked(
                 "etf_top_picks": etf_top_picks,
                 "etf_pullback_watch": etf_pullback_watch,
                 "bottom_ignition_picks": bottom_ignition_picks,
+                "schema_version": "phase3a",
+                "legacy_schema_needs_rebalance": False,
             }
         )
 
@@ -8331,6 +8398,83 @@ def _trigger_picks_bg_refresh_async(mkt: str, snapshot: dict[str, Any]) -> None:
     ).start()
 
 
+def _is_legacy_pre_phase3a_snapshot(snapshot: dict[str, Any] | None, market: str = "US") -> bool:
+    """Detect snapshots persisted prior to Phase 3A schema (missing asset track / OSR / critique audit fields)."""
+    if not isinstance(snapshot, dict):
+        return False
+    if snapshot.get("schema_version") == "phase3a":
+        return False
+    for lk in ("top_picks", "etf_top_picks", "pullback_watch"):
+        arr = snapshot.get(lk)
+        if not isinstance(arr, list) or not arr:
+            continue
+        for it in arr:
+            if not isinstance(it, dict) or not it.get("symbol"):
+                continue
+            if "is_etf" not in it or "osr" not in it or "critique_passed" not in it:
+                return True
+    return snapshot.get("schema_version") not in {"phase3a", "phase3a_upgraded"}
+
+
+def _upgrade_legacy_snapshot_in_place(snapshot: dict[str, Any], market: str) -> bool:
+    """ deterministically backfill Phase 3A fields onto legacy cached cards and flag if seat routing needs rebalance."""
+    mkt = str(market or snapshot.get("market") or "US").upper()
+    list_keys = (
+        "top_picks",
+        "etf_top_picks",
+        "tech_top_picks",
+        "pullback_watch",
+        "tech_pullback_watch",
+        "etf_pullback_watch",
+        "watchlist_snapshot",
+        "risk_warnings",
+        "bottom_ignition_picks",
+    )
+    ohlcv_memo: dict[str, pd.DataFrame | None] = {}
+
+    def _get_local_df(sym_s: str) -> pd.DataFrame | None:
+        if sym_s in ohlcv_memo:
+            return ohlcv_memo[sym_s]
+        df_res: pd.DataFrame | None = None
+        try:
+            df_loc = _read_local_ohlcv(mkt, sym_s)
+            if isinstance(df_loc, pd.DataFrame) and not df_loc.empty:
+                df_res = df_loc
+        except Exception:
+            df_res = None
+        ohlcv_memo[sym_s] = df_res
+        return df_res
+
+    for lk in list_keys:
+        arr = snapshot.get(lk)
+        if not isinstance(arr, list):
+            continue
+        for it in arr:
+            if not isinstance(it, dict) or not it.get("symbol"):
+                continue
+            sym = str(it.get("symbol") or "").strip().upper()
+            track = classify_asset_track(sym, mkt, it)
+            is_etf_flag = bool(track["is_etf"])
+            it["is_etf"] = is_etf_flag
+            it["is_intraday_t0"] = bool(track["is_intraday_t0"])
+            it["etf_settlement_label"] = str(track["etf_settlement_label"] or "")
+            it["settlement_cycle"] = str(track["settlement_cycle"] or "")
+            it["asset_track"] = str(track["asset_track"] or ("ETF" if is_etf_flag else "EQUITY"))
+            if is_etf_flag:
+                it["asset_class"] = "etf"
+            df_ohlcv = None if is_etf_flag else _get_local_df(sym)
+            if "critique_passed" not in it or "osr" not in it:
+                it.update(apply_self_critique_gate(it, ohlcv_df=df_ohlcv, market=mkt))
+
+    top_arr = [x for x in (snapshot.get("top_picks") or []) if isinstance(x, dict) and x.get("symbol")]
+    etf_in_top = sum(1 for x in top_arr if x.get("is_etf"))
+    vetoed_in_top = sum(1 for x in top_arr if x.get("critique_passed") is False)
+    needs_rebalance = bool(etf_in_top > 2 or vetoed_in_top > 0)
+    snapshot["schema_version"] = "phase3a_upgraded"
+    snapshot["legacy_schema_needs_rebalance"] = needs_rebalance
+    return needs_rebalance
+
+
 def get_picks_payload(
     market: str = "US",
     date_str: str | None = None,
@@ -8358,6 +8502,18 @@ def get_picks_payload(
     cn_live_pulse: dict[str, Any] | None = None
     us_live_pulse: dict[str, Any] | None = None
     us_futures_prefetched: list[dict[str, Any]] | None = None
+    if isinstance(snapshot, dict) and _is_legacy_pre_phase3a_snapshot(snapshot, mkt):
+        _upgrade_legacy_snapshot_in_place(snapshot, mkt)
+        if date_str is None and refresh_ext:
+            try:
+                with _PICKS_LOCK:
+                    _atomic_write_text(
+                        PICKS_DIR / f"latest_{mkt}.json",
+                        json.dumps(snapshot, ensure_ascii=False, indent=2, allow_nan=False),
+                    )
+                    _LIVE_INTEGRITY_CACHE.pop(mkt, None)
+            except Exception:
+                pass
     if date_str is None and isinstance(snapshot, dict):
         if mkt == "US":
             # Backfill prior-trading-day US incumbent_tracking on legacy snapshots (network spot fetch only when refresh_ext=True)

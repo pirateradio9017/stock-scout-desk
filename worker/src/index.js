@@ -59,7 +59,7 @@ function jsonError(status, error) {
 function timeoutMsForPath(pathname) {
   if (pathname === "/api/picks/run") return 120_000;
   if (pathname === "/api/ai_reason") return 105_000;
-  if (pathname === "/api/picks" || pathname === "/api/cn/national_team" || pathname === "/api/picks/ledger") return 45_000;
+  if (pathname === "/api/picks" || pathname === "/api/state" || pathname === "/api/cn/national_team" || pathname === "/api/picks/ledger") return 45_000;
   if (pathname === "/api/news/translate") return 45_000;
   if (pathname.startsWith("/api/stock/")) return 40_000;
   return 25_000;

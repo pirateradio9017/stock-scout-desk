@@ -1076,6 +1076,66 @@
     }
     .pod-c-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; color: var(--ink-2); }
     .pod-c-stop { color: var(--terra); font-weight: 700; font-family: var(--mono); }
+    .etf-track-pill {
+      font-weight: 700 !important; letter-spacing: 0.01em;
+      border: 1px solid rgba(46, 111, 94, 0.38) !important;
+    }
+    .etf-track-pill.is-t1 {
+      border-color: rgba(71, 98, 122, 0.36) !important;
+    }
+    .osr-warn-pill {
+      font-weight: 700 !important;
+      border: 1px solid rgba(184, 74, 57, 0.38) !important;
+    }
+    .critique-cal-pill {
+      font-weight: 700 !important;
+      border: 1px solid rgba(184, 125, 43, 0.36) !important;
+    }
+    .critique-cal-note {
+      margin-top: 3px; padding: 3.5px 7px; border-radius: 6px;
+      background: rgba(184, 125, 43, 0.10); border: 1px solid rgba(184, 125, 43, 0.24);
+      color: #7A5012; font-size: 11.2px; font-weight: 600; line-height: 1.42;
+    }
+    .critique-cal-note.is-terra {
+      background: rgba(184, 74, 57, 0.09); border-color: rgba(184, 74, 57, 0.26);
+      color: var(--terra);
+    }
+    .sk-sub-osr { font-family: var(--mono); font-weight: 600; color: var(--ink-2); }
+    .sk-sub-osr.is-mid { color: #8A5B14; font-weight: 700; }
+    .sk-sub-osr.is-heavy { color: var(--terra); font-weight: 700; }
+    .etf-rot-grid {
+      margin-top: 10px;
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px;
+    }
+    @media (max-width: 720px) {
+      .etf-rot-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+    .etf-rot-card {
+      padding: 10px 12px; border-radius: 12px;
+      background: var(--sub); border: 1px solid rgba(30, 35, 32, 0.08);
+      display: grid; gap: 5px; min-width: 0;
+    }
+    .etf-rot-card.is-in-main {
+      background: linear-gradient(180deg, #F5FAF8 0%, #FAF8F4 100%);
+      border-color: rgba(46, 111, 94, 0.25);
+    }
+    .etf-rot-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+    }
+    .etf-rot-id {
+      display: flex; align-items: baseline; gap: 6px; min-width: 0; flex-wrap: wrap;
+    }
+    .etf-rot-badges {
+      display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    }
+    .etf-rot-nums {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+      font-family: var(--mono); font-size: 11.6px; color: var(--ink-2);
+    }
+    .etf-rot-note {
+      font-size: 11.2px; color: var(--muted); line-height: 1.4;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
     .single-pod-bar {
       grid-column: 1 / -1; padding: 9px 12px; border-radius: 10px;
       background: linear-gradient(90deg, #EAF3F0 0%, #F7FAF8 100%);
@@ -3448,6 +3508,37 @@
         return FUND_GRADE_CN[g] || `${g}级`;
       }
 
+      function formatCritiqueAdjustmentsCn(adjs) {
+        if (!Array.isArray(adjs) || !adjs.length) return [];
+        const out = [];
+        const seen = new Set();
+        const pushUniq = (badge, detail, tone = "ochre") => {
+          if (!badge || seen.has(badge)) return;
+          seen.add(badge);
+          out.push({ badge, detail, tone });
+        };
+        for (const raw of adjs) {
+          const s = String(raw || "").trim();
+          if (!s) continue;
+          if (s.startsWith("overhead_supply_veto") || s.startsWith("overhead_supply_")) {
+            const m = s.match(/osr=([0-9.]+),thrust=([0-9.]+)/);
+            const metricTxt = m ? `（OSR ${m[1]} · 量能解放比 ${m[2]}x）` : "";
+            pushUniq("上方筹码压制", `上方筹码密集压制${metricTxt}，已禁入右侧主升突破轨`, "terra");
+          } else if (s.startsWith("rule2_high_pos_aligned")) {
+            const m = s.match(/\(([^)]+)\)/);
+            const tag = (m && m[1]) ? m[1] : "趋势中继";
+            pushUniq(`校准 · ${tag}`, `60日高位区间自检：已剔除底部启动措辞，战术定位校准为「${tag}」`, "ochre");
+          } else if (s.startsWith("rule1_")) {
+            pushUniq("校准 · 回踩支点轨", "中期相对残差为负：已禁标领涨龙头，校准至回踩/支点反转轨", "ochre");
+          } else if (s.startsWith("rule3_")) {
+            pushUniq("校准 · 技术博弈严守止损", "携带高估值/基本面预警：已收敛为技术博弈·严守止损纪律", "ochre");
+          } else {
+            pushUniq("门禁已校准", `反事实自检校准：${s}`, "ochre");
+          }
+        }
+        return out;
+      }
+
       function humanizeText(raw) {
         if (raw === null || raw === undefined) return "";
         let s = String(raw)
@@ -4274,6 +4365,18 @@
           ? `<span class="q-chip ${evRisk.imminent_earnings ? "warn" : "mid"}" title="预计财报日 ${esc(evRisk.next_earnings_date || "")}">财报 ${evRisk.days_to_earnings}天</span>`
           : "";
         const ignChip = d.bottom_vol_ignition ? `<span class="q-chip ok">★底部放量</span>` : "";
+        const isSingleEtf = Boolean(d.is_etf || d.asset_class === "etf");
+        const singleSettleTxt = d.etf_settlement_label || (d.is_intraday_t0 ? "T+0回转" : (d.market === "CN" ? "行业/宽基ETF" : "T+0回转"));
+        const hasSingleOsr = !isSingleEtf && d.osr !== null && d.osr !== undefined && d.osr !== "" && Number.isFinite(Number(d.osr));
+        const singleOsrVal = hasSingleOsr ? Number(d.osr) : null;
+        const phase3aAssetChip = isSingleEtf
+          ? `<span class="q-chip ${d.is_intraday_t0 ? "ok" : "mid"}" title="ETF物理独立分轨 · 豁免单票估值惩罚与单票财报雷">ETF · ${esc(singleSettleTxt)}</span>`
+          : (hasSingleOsr
+              ? `<span class="q-chip ${singleOsrVal >= 0.85 || d.veto_reason === "overhead_supply_heavy" ? "warn" : (singleOsrVal >= 0.55 ? "mid" : "ok")}" title="现价上方3%~18%区间套牢成交压制比">${singleOsrVal >= 0.85 || d.veto_reason === "overhead_supply_heavy" ? `上方筹码压制 · OSR ${singleOsrVal.toFixed(2)}` : `套牢压制 OSR ${singleOsrVal.toFixed(2)}`}</span>`
+              : "");
+        const singleCritChips = formatCritiqueAdjustmentsCn(d.critique_adjustments)
+          .map((c) => `<span class="q-chip ${c.tone === "terra" ? "warn" : "mid"}" title="${esc(c.detail)}">${esc(c.badge)}</span>`)
+          .join("");
 
         const sb = d.score_breakdown || {};
         const pillarBlock = d.pillars
@@ -4310,7 +4413,7 @@
 
         $("opStrip").innerHTML = `
           <div class="op-head">
-            <div class="op-chips">${g1}${g2}${g3}${intraChip}${trackChip}${stageChip}${hitChip}${convChip}${sizeChip}${rsChip}${earnChip}${ignChip}</div>
+            <div class="op-chips">${phase3aAssetChip}${singleCritChips}${g1}${g2}${g3}${intraChip}${trackChip}${stageChip}${hitChip}${convChip}${sizeChip}${rsChip}${earnChip}${ignChip}</div>
             ${chipLine ? `<span class="mono muted" style="font-size:11px;">${esc(humanizeText(chipLine.text))}</span>` : ""}
           </div>
           ${valLineHtml}
@@ -5161,6 +5264,17 @@
             }
           }
           renderPicksView(data);
+          if (
+            forceRefresh
+            && !normDate
+            && data.snapshot
+            && data.snapshot.legacy_schema_needs_rebalance
+            && !isReadonlyRole()
+            && !STATE.rebalBusy
+            && !(STATE.radarScan && STATE.radarScan.active)
+          ) {
+            triggerPicksScan(market, "rebalance");
+          }
           const alreadyHasCnRot = Boolean(
             market === "CN"
             && data.cn_live_pulse
@@ -5796,6 +5910,17 @@
               }
               STATE.picksData = data;
               renderPicksView(data);
+          if (
+            forceRefresh
+            && !normDate
+            && data.snapshot
+            && data.snapshot.legacy_schema_needs_rebalance
+            && !isReadonlyRole()
+            && !STATE.rebalBusy
+            && !(STATE.radarScan && STATE.radarScan.active)
+          ) {
+            triggerPicksScan(market, "rebalance");
+          }
             }
           }
         } catch (err) {
@@ -6690,8 +6815,14 @@
         const leading = (snap.rrg_top || []).filter((x) => x.quadrant === "LEADING").map((x) => x.short_name || x.etf);
         const improving = (snap.rrg_top || []).filter((x) => x.quadrant === "IMPROVING").map((x) => x.short_name || x.etf);
 
+        const etfDedicatedList = Array.isArray(snap.etf_top_picks)
+          ? snap.etf_top_picks
+          : (snap.top_picks || []).filter((x) => x && (x.is_etf || x.asset_class === "etf"));
         $("picksScopeSeg").querySelectorAll("button").forEach((b) => {
           b.classList.toggle("active", b.dataset.scope === STATE.picksScope);
+          if (b.dataset.scope === "etf") {
+            b.textContent = etfDedicatedList.length ? `ETF 专榜 (${etfDedicatedList.length})` : "ETF 专榜";
+          }
         });
 
         const isTech = STATE.picksScope === "tech";
@@ -7952,33 +8083,62 @@
           const posTone = x.position_tone || (posPct >= 10 ? "sage" : posPct > 0 ? "ochre" : (tier === "D" ? "terra" : "slate"));
           const posLabel = x.position_label || (posPct > 0 ? `参考配置 (${posPct.toFixed(0)}%)` : (tier === "D" ? "0% 规避 / 严禁接刀" : "观察等待 (0%)"));
 
+          const isNumVal = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
+          const isEtfCard = Boolean(x.is_etf || x.asset_class === "etf");
+          const isEtfT0 = Boolean(
+            x.is_intraday_t0 !== undefined && x.is_intraday_t0 !== null
+              ? x.is_intraday_t0
+              : (x.market === "US")
+          );
+          const etfSettleLbl = String(
+            x.etf_settlement_label
+            || (isEtfT0 ? "T+0回转" : (x.market === "CN" ? "行业/宽基ETF" : "T+0回转"))
+          );
+          const etfAssetTag = isEtfCard
+            ? `<span class="m-session-pill etf-track-pill ${isEtfT0 ? "tone-sage is-t0" : "tone-slate is-t1"}" title="ETF物理独立分轨 · 豁免单票PE/PB估值惩罚、财报亏损否决与单票套牢盘压制">ETF · ${esc(etfSettleLbl)}</span>`
+            : "";
+          const hasOsrVal = !isEtfCard && isNumVal(x.osr);
+          const osrNum = hasOsrVal ? Number(x.osr) : null;
+          const isOsrHeavy = Boolean(
+            !isEtfCard && (
+              x.veto_reason === "overhead_supply_heavy"
+              || (hasOsrVal && osrNum >= 0.85)
+              || (Array.isArray(x.critique_adjustments) && x.critique_adjustments.some((a) => String(a || "").startsWith("overhead_supply")))
+            )
+          );
+          const osrBadgeHtml = (!isEtfCard && hasOsrVal && (isOsrHeavy || osrNum >= 0.65))
+            ? `<span class="m-session-pill osr-warn-pill ${isOsrHeavy ? "tone-terra" : "tone-ochre"}" title="现价上方3%~18%区间套牢筹码压制比 OSR=${osrNum.toFixed(2)}">${isOsrHeavy ? "上方筹码压制" : "上方套牢偏重"} · OSR ${osrNum.toFixed(2)}</span>`
+            : "";
+
           const anchorTag = x.anchor_badge
             ? `<span class="m-session-pill ${x.anchor_retained ? "tone-slate" : "tone-ochre"}" title="${x.anchor_retained ? "延续上期官方基准核心标的（强滞回防抖锁保护）" : "本批新晋核心标的"}">${esc(x.anchor_badge)}</span>`
             : "";
+          const cleanCatLbl = isEtfCard
+            ? (x.category === "hedge" ? "防御底仓锚" : "ETF轮动席")
+            : (x.category_label || "");
           const mlTag = x.mainline_title
-            ? `<span class="setup-ml-tag" title="${esc(x.mainline_title)}">${esc(x.mainline_title)}${x.category_label ? ` · ${esc(x.category_label)}` : ""}</span>`
+            ? `<span class="setup-ml-tag" title="${esc(x.mainline_title)}">${esc(x.mainline_title)}${cleanCatLbl ? ` · ${esc(cleanCatLbl)}` : ""}</span>`
             : "";
           const themeBadge = x.theme_session_badge
             ? `<span class="m-session-pill ${x.theme_session_badge.includes("逆风") ? "tone-terra" : "tone-sage"}">${esc(x.theme_session_badge)}</span>`
             : "";
-          const hvTag = x.high_vol_speculative
+          const hvTag = (!isEtfCard && x.high_vol_speculative)
             ? `<span class="m-session-pill tone-ochre">高波封顶84</span>`
             : "";
           const cf = x.capital_flow || null;
-          const isNumVal = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
-          const flowBadge = (cf && isNumVal(cf.net_inflow_yi))
+          const flowBadge = (!isEtfCard && cf && isNumVal(cf.net_inflow_yi))
             ? `<span class="m-session-pill ${Number(cf.net_inflow_yi) >= 0 ? "tone-sage" : "tone-terra"}">东财主力 ${Number(cf.net_inflow_yi) >= 0 ? "+" : ""}${Number(cf.net_inflow_yi).toFixed(2)}亿${isNumVal(cf.main_ratio_pct) ? ` (${Number(cf.main_ratio_pct) >= 0 ? "+" : ""}${Number(cf.main_ratio_pct).toFixed(1)}%)` : ""}</span>`
             : "";
-          const cnCrowdTag = (x.market === "CN" && isNumVal(x.sector_crowding_pct) && Number(x.sector_crowding_pct) >= 82)
+          const cnCrowdTag = (!isEtfCard && x.market === "CN" && isNumVal(x.sector_crowding_pct) && Number(x.sector_crowding_pct) >= 82)
             ? `<span class="m-session-pill ${Number(x.sector_crowding_pct) >= 88 ? "tone-terra" : "tone-ochre"}" title="所属板块成交占比近120日分位">板块拥挤 ${Number(x.sector_crowding_pct).toFixed(0)}%</span>`
             : "";
           const cnHeatVal = (x.indicators && isNumVal(x.indicators.vol_heat_20_120)) ? Number(x.indicators.vol_heat_20_120) : null;
-          const cnHeatTag = (x.market === "CN" && cnHeatVal !== null && cnHeatVal > 0 && (cnHeatVal >= 1.65 || cnHeatVal <= 0.95))
+          const cnHeatTag = (!isEtfCard && x.market === "CN" && cnHeatVal !== null && cnHeatVal > 0 && (cnHeatVal >= 1.65 || cnHeatVal <= 0.95))
             ? `<span class="m-session-pill ${cnHeatVal >= 1.65 ? "tone-ochre" : "tone-sage"}" title="近20日相对120日换手热度（低热度实证胜率更优）">${cnHeatVal >= 1.65 ? `换手偏热 ${cnHeatVal.toFixed(2)}x` : `筹码温和 ${cnHeatVal.toFixed(2)}x`}</span>`
             : "";
           const cnEv = x.cn_event_risk || null;
           const cnEvTag = (() => {
-            if (!cnEv || x.market !== "CN") return "";
+            if (isEtfCard || !cnEv || x.market !== "CN") return "";
             if (cnEv.severe_risk && Array.isArray(cnEv.severe_reasons) && cnEv.severe_reasons.length) {
               return `<span class="m-session-pill tone-terra" title="${esc(cnEv.severe_reasons[0])}">排雷警示</span>`;
             }
@@ -7991,7 +8151,7 @@
             }
             return "";
           })();
-          const cnNtH = (x.market === "CN" && x.national_team_holders && x.national_team_holders.has_national_team)
+          const cnNtH = (!isEtfCard && x.market === "CN" && x.national_team_holders && x.national_team_holders.has_national_team)
             ? x.national_team_holders
             : null;
           const cnNtTag = cnNtH
@@ -7999,11 +8159,16 @@
             : "";
           const spCard = (!isRiskContrast && tier !== "D" && x.strategy_pod && x.strategy_pod.pod_id) ? x.strategy_pod : null;
           const isEtfMomCard = Boolean(spCard && spCard.pod_id === "etf_momentum");
-          const podTagHtml = spCard
-            ? `<span class="m-session-pill pod-tactical-pill ${isEtfMomCard ? "tone-sage" : (spCard.in_buy_zone ? "tone-sage" : "tone-ochre")}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : (isEtfMomCard ? "" : "战术·")}${esc(spCard.tactical_tag || "")}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
+          const podDispTag = spCard ? (spCard.tactical_tag || spCard.pod_label || (isEtfMomCard ? "ETF动量轮动" : "")) : "";
+          const podTagHtml = (spCard && podDispTag)
+            ? `<span class="m-session-pill pod-tactical-pill ${isEtfMomCard ? "tone-sage" : (spCard.in_buy_zone ? "tone-sage" : "tone-ochre")}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : (isEtfMomCard ? "" : "战术·")}${esc(podDispTag)}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
             : "";
-          const critiqueTagHtml = (Array.isArray(x.critique_adjustments) && x.critique_adjustments.length)
-            ? `<span class="m-session-pill tone-ochre" title="反事实门禁已自检校准：${esc(x.critique_adjustments.join("；"))}">门禁已校准</span>`
+          const critiqueItems = formatCritiqueAdjustmentsCn(x.critique_adjustments);
+          const critiqueTagHtml = critiqueItems.length
+            ? critiqueItems.map((ci) => `<span class="m-session-pill critique-cal-pill tone-${esc(ci.tone)}" title="${esc(ci.detail)}">${esc(ci.badge)}</span>`).join("")
+            : "";
+          const critiquePlanNoteHtml = critiqueItems.length
+            ? `<div class="critique-cal-note${critiqueItems.some((ci) => ci.tone === "terra") ? " is-terra" : ""}">⚖ ${esc(critiqueItems.map((ci) => ci.detail).join("；"))}</div>`
             : "";
           const podContractHtml = (spCard && spCard.exit_contract) ? (() => {
             const ec = spCard.exit_contract;
@@ -8160,7 +8325,7 @@
                 <span class="pill tone-${safeTone(posTone)} setup-pos-pill">${esc(posLabel)}</span>
               </div>
 
-              ${(podTagHtml || critiqueTagHtml || anchorTag || mlTag || themeBadge || flowBadge || hvTag || cnCrowdTag || cnHeatTag || cnEvTag || cnNtTag || qBadgesHtml) ? `<div class="setup-sub-tags">${podTagHtml}${critiqueTagHtml}${anchorTag}${mlTag}${themeBadge}${qBadgesHtml}${flowBadge}${cnNtTag}${cnEvTag}${cnCrowdTag}${cnHeatTag}${hvTag}</div>` : ""}
+              ${(etfAssetTag || podTagHtml || osrBadgeHtml || critiqueTagHtml || anchorTag || mlTag || themeBadge || flowBadge || hvTag || cnCrowdTag || cnHeatTag || cnEvTag || cnNtTag || qBadgesHtml) ? `<div class="setup-sub-tags">${etfAssetTag}${podTagHtml}${osrBadgeHtml}${critiqueTagHtml}${anchorTag}${mlTag}${themeBadge}${qBadgesHtml}${flowBadge}${cnNtTag}${cnEvTag}${cnCrowdTag}${cnHeatTag}${hvTag}</div>` : ""}
 
               ${valSub}
 
@@ -8173,7 +8338,7 @@
                 <div class="sk-col">
                   <span class="sk-lbl">距52周高</span>
                   <strong class="sk-val" style="color:var(--terra);">${dd}</strong>
-                  <span class="sk-sub">${(x.asset_class === "etf" || x.is_etf) ? esc(x.etf_settlement_label ? `ETF · ${x.etf_settlement_label}` : "ETF专属分轨") : `套牢筹码 ${x.overhead_supply_pct ?? "-"}%${isNumVal(x.osr) && Number(x.osr) >= 0.5 ? ` · OSR ${Number(x.osr).toFixed(2)}` : ""}`}</span>
+                  <span class="sk-sub">${isEtfCard ? esc(`ETF分轨 · ${etfSettleLbl}`) : (hasOsrVal ? `<span class="sk-sub-osr${isOsrHeavy ? " is-heavy" : (osrNum >= 0.55 ? " is-mid" : "")}">套牢压制 OSR ${osrNum.toFixed(2)}</span>${isNumVal(x.overhead_supply_pct) ? ` · ${x.overhead_supply_pct}%` : ""}` : `套牢筹码 ${x.overhead_supply_pct ?? "-"}%`)}</span>
                 </div>
                 <div class="sk-col">
                   <span class="sk-lbl">${Number.isFinite(x.net_reward_risk) ? "扣费净赔率" : "盈亏比"}</span>
@@ -8202,6 +8367,7 @@
 
               <div class="action-plan-box ${bkt === "wait" ? "wait" : bkt === "avoid" ? "avoid" : ""}">
                 <div>${esc(catalystTxt)}</div>
+                ${critiquePlanNoteHtml}
                 ${cardResNotes.length ? `<div class="muted" style="font-size:11.5px;margin-top:3px;">核心阻力/风险：${esc(humanizeText(cardResNotes[0]))}</div>` : ""}
                 ${podContractHtml}
                 <div class="plan-risk">风控底线：${esc(humanizeText(cardInvRule))}</div>
@@ -8778,6 +8944,78 @@
               ${radarBodyHtml}
             </div>`
           : `${mainBoardBreakerSection}${intradayPriorSection}${quantStratBarHtml}${cardsHtml}`;
+        const mainTopSyms = new Set((snap.top_picks || []).map((x) => String((x && x.symbol) || "").toUpperCase()));
+        const etfRotationSection = (isCnCommandView && etfDedicatedList.length)
+          ? (() => {
+              const inMainCnt = etfDedicatedList.filter((x) => mainTopSyms.has(String((x && x.symbol) || "").toUpperCase())).length;
+              const etfCardsHtml = etfDedicatedList.map((x, idx) => {
+                const tpE = x.trade_plan || {};
+                const isT0E = Boolean(
+                  x.is_intraday_t0 !== undefined && x.is_intraday_t0 !== null
+                    ? x.is_intraday_t0
+                    : (x.market === "US")
+                );
+                const settleLblE = String(
+                  x.etf_settlement_label || (isT0E ? "T+0回转" : (x.market === "CN" ? "行业/宽基ETF" : "T+0回转"))
+                );
+                const inMain = mainTopSyms.has(String(x.symbol || "").toUpperCase());
+                const spE = x.strategy_pod || {};
+                const podLblE = spE.pod_id === "etf_momentum"
+                  ? `◆ ${spE.tactical_tag || spE.pod_label || "ETF动量轮动"}${Number.isFinite(Number(spE.pod_score)) ? ` ${Number(spE.pod_score).toFixed(0)}分` : ""}`
+                  : (x.category === "hedge" ? "底仓防御锚" : "ETF轮动席");
+                const chgE = x.indicators && isNumSafe(x.indicators.ret_1d_pct)
+                  ? ` <span class="${Number(x.indicators.ret_1d_pct) >= 0 ? "up-txt" : "down-txt"}">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
+                  : "";
+                const actCnE = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action || "";
+                const noteE = humanizeText(x.valuation_tag || x.catalyst_note || "ETF专属三维评分 · 免单票PE估值/财报雷");
+                return `
+                  <div class="etf-rot-card${inMain ? " is-in-main" : ""}">
+                    <div class="etf-rot-top">
+                      <div class="etf-rot-id">
+                        <span class="mono faint" style="font-size:11px;font-weight:700;">#${idx + 1}</span>
+                        <button type="button" class="sym-jump" style="font-size:13.8px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button>
+                        <strong style="font-size:12.5px;color:var(--ink);">${esc(x.name || x.symbol)}</strong>
+                      </div>
+                      <div class="etf-rot-badges">
+                        <span class="m-session-pill etf-track-pill ${isT0E ? "tone-sage is-t0" : "tone-slate is-t1"}">ETF · ${esc(settleLblE)}</span>
+                        <span class="m-session-pill ${spE.pod_id === "etf_momentum" ? "tone-sage" : "tone-slate"}">${esc(podLblE)}</span>
+                        ${inMain ? `<span class="m-session-pill tone-ochre" title="已入选上方主榜≤2席ETF配额">主榜席位</span>` : ""}
+                      </div>
+                    </div>
+                    <div class="etf-rot-nums">
+                      <span>现价 <b>${fmtPx(tpE.price, cur)}</b>${chgE}</span>
+                      <span style="color:var(--sage);font-weight:700;">买区 ${fmtPx(tpE.ideal_buy_low, cur)}~${fmtPx(tpE.ideal_buy_high, cur)}</span>
+                      <span style="color:var(--terra);">止损 ${fmtPx(tpE.stop_loss, cur)}</span>
+                      <span>${esc(x.conviction_tier || "B")}级 ${x.conviction_score ?? x.fusion_score ?? "--"}分 · ${esc(actCnE)}</span>
+                    </div>
+                    <div class="etf-rot-note" title="${esc(noteE)}">${esc(noteE)}</div>
+                  </div>`;
+              }).join("");
+              return `
+          <section class="card archive-card" id="picksEtfRotationSec">
+            <details class="archive-fold" open>
+              <summary>
+                <div class="fold-head-top">
+                  <div class="fold-head-title-wrap">
+                    <span class="m-session-pill etf-track-pill tone-sage" style="font-size:10.8px;">ETF轨</span>
+                    <span class="fold-head-title">ETF 动量轮动独立轨（共 ${etfDedicatedList.length} 席）</span>
+                  </div>
+                  <span class="fold-pill-btn">
+                    <span class="fold-lbl-closed">展开 (${etfDedicatedList.length}) ▾</span>
+                    <span class="fold-lbl-open">收起 ▴</span>
+                  </span>
+                </div>
+                <div class="fold-head-meta">主榜硬控 ≤2 席防宽基刷屏（当前主榜含 ${inMainCnt} 席）· 独立三维评分（双动量共振 45% + 波动率收敛 35% + 交收与流动性 20%）· 豁免单票估值/财报雷</div>
+              </summary>
+              <div class="etf-rot-grid">${etfCardsHtml}</div>
+              <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+                <button type="button" class="jump-link" id="jumpEtfScopeBtn">切至完整 ETF 专榜大卡视图 ›</button>
+              </div>
+            </details>
+          </section>`;
+            })()
+          : "";
+
         box.innerHTML = `
           ${liveBreakerSection}
           ${isCnCommandView ? incTrackSection : ""}
@@ -8793,6 +9031,7 @@
               ${mainBodyHtml}
             </div>
           </section>
+          ${etfRotationSection}
         `;
 
         const cnAuxDrawerHtml = `
@@ -9163,6 +9402,18 @@
             STATE.mainlineFilter = "";
             STATE.strategyFilter = "";
             renderPicksView(STATE.picksData);
+          });
+        }
+        const jumpEtfBtn = $("jumpEtfScopeBtn");
+        if (jumpEtfBtn) {
+          jumpEtfBtn.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            STATE.mainlineFilter = "";
+            STATE.strategyFilter = "";
+            STATE.picksScope = "etf";
+            renderPicksView(STATE.picksData);
+            const topToolbar = document.querySelector("#picksView .picks-toolbar");
+            if (topToolbar) topToolbar.scrollIntoView({ behavior: "smooth", block: "start" });
           });
         }
         applyRolePermissions();

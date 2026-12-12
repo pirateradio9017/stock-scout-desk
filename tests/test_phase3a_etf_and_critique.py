@@ -699,3 +699,68 @@ def test_e2e_run_daily_picks_phase3a_etf_split_and_osr_veto(monkeypatch, tmp_pat
         assert e_card["is_intraday_t0"] == tr["is_intraday_t0"]
         assert e_card["etf_settlement_label"] == tr["etf_settlement_label"]
         assert e_card["osr"] == 0.0
+    assert snap.get("schema_version") == "phase3a"
+    assert snap.get("legacy_schema_needs_rebalance") is False
+
+
+def test_legacy_snapshot_penetration_and_hysteresis_etf_seat_cap(tmp_path, monkeypatch):
+    """Verify legacy pre-Phase3A snapshots auto-upgrade on read and hysteresis lock enforces <=2 ETF seats."""
+    import json
+    import backend.picks_engine as pe
+
+    monkeypatch.setattr(pe, "PICKS_DIR", tmp_path)
+    monkeypatch.setattr(pe, "_trigger_picks_bg_refresh_async", lambda *a, **kw: None)
+    monkeypatch.setattr(pe, "_read_local_ohlcv", lambda mkt, sym: None)
+
+    legacy_snap = {
+        "market": "CN",
+        "date": "2026-12-11",
+        "generated_at": "2026-12-11 20:11:53 UTC+8",
+        "top_picks": [
+            {"symbol": "510880.SH", "name": "红利ETF", "conviction_tier": "A", "conviction_score": 82, "category": "hedge", "action": "BUY_NOW", "net_reward_risk": 1.6, "trade_plan": {"price": 3.2, "stop_loss": 3.05, "ideal_buy_low": 3.15, "ideal_buy_high": 3.22, "target_1": 3.4, "target_2": 3.55}},
+            {"symbol": "563020.SH", "name": "红利低波ETF", "conviction_tier": "A", "conviction_score": 80, "category": "hedge", "action": "BUY_NOW", "net_reward_risk": 1.5, "trade_plan": {"price": 1.1, "stop_loss": 1.05, "ideal_buy_low": 1.08, "ideal_buy_high": 1.11, "target_1": 1.18, "target_2": 1.22}},
+            {"symbol": "511260.SH", "name": "十年国债ETF", "conviction_tier": "B", "conviction_score": 78, "category": "hedge", "action": "BUY_NOW", "net_reward_risk": 1.4, "trade_plan": {"price": 132.0, "stop_loss": 130.5, "ideal_buy_low": 131.5, "ideal_buy_high": 132.2, "target_1": 134.0, "target_2": 135.0}},
+            {"symbol": "513050.SH", "name": "中概互联ETF", "conviction_tier": "B", "conviction_score": 76, "category": "leader", "action": "BUY_NOW", "net_reward_risk": 1.4, "trade_plan": {"price": 1.25, "stop_loss": 1.18, "ideal_buy_low": 1.22, "ideal_buy_high": 1.26, "target_1": 1.35, "target_2": 1.42}},
+            {"symbol": "601658.SH", "name": "邮储银行", "conviction_tier": "B", "conviction_score": 77, "category": "hedge", "action": "BUY_NOW", "net_reward_risk": 1.5, "trade_plan": {"price": 5.2, "stop_loss": 4.95, "ideal_buy_low": 5.1, "ideal_buy_high": 5.25, "target_1": 5.6, "target_2": 5.8}},
+        ],
+        "etf_top_picks": [
+            {"symbol": "513050.SH", "name": "中概互联ETF", "conviction_tier": "B", "conviction_score": 76, "category": "leader", "action": "BUY_NOW", "net_reward_risk": 1.4, "trade_plan": {"price": 1.25, "stop_loss": 1.18, "ideal_buy_low": 1.22, "ideal_buy_high": 1.26, "target_1": 1.35, "target_2": 1.42}},
+            {"symbol": "510880.SH", "name": "红利ETF", "conviction_tier": "A", "conviction_score": 82, "category": "hedge", "action": "BUY_NOW", "net_reward_risk": 1.6, "trade_plan": {"price": 3.2, "stop_loss": 3.05, "ideal_buy_low": 3.15, "ideal_buy_high": 3.22, "target_1": 3.4, "target_2": 3.55}},
+        ],
+    }
+    (tmp_path / "latest_CN.json").write_text(json.dumps(legacy_snap, ensure_ascii=False), encoding="utf-8")
+
+    payload = pe.get_picks_payload("CN")
+    up_snap = payload["snapshot"]
+    assert up_snap["schema_version"] == "phase3a_upgraded"
+    assert up_snap["legacy_schema_needs_rebalance"] is True
+    by_sym = {x["symbol"]: x for x in up_snap["top_picks"]}
+    assert by_sym["510880.SH"]["is_etf"] is True and by_sym["510880.SH"]["is_intraday_t0"] is False
+    assert by_sym["510880.SH"]["etf_settlement_label"] == "行业/宽基ETF"
+    assert by_sym["513050.SH"]["is_etf"] is True and by_sym["513050.SH"]["is_intraday_t0"] is True
+    assert by_sym["513050.SH"]["etf_settlement_label"] == "T+0回转"
+    assert by_sym["601658.SH"]["is_etf"] is False
+    assert "osr" in by_sym["601658.SH"] and "critique_passed" in by_sym["601658.SH"]
+
+    # Hysteresis lock must cap retained ETFs at <=2 when qualified equity challengers exist, and evict critique_passed=False
+    enriched_map = {x["symbol"]: dict(x) for x in up_snap["top_picks"]}
+    enriched_map["601658.SH"]["critique_passed"] = False
+    enriched_map["601658.SH"]["veto_reason"] = "overhead_supply_heavy"
+    eq_challengers = [
+        {"symbol": f"60090{i}.SH", "name": f"Equity{i}", "is_etf": False, "asset_class": "equity", "conviction_tier": "A", "conviction_score": 81 - i, "category": "leader", "action": "BUY_NOW", "critique_passed": True, "osr": 0.12, "net_reward_risk": 1.7, "trade_plan": {"price": 10.0, "stop_loss": 9.3}}
+        for i in range(1, 5)
+    ]
+    for eq in eq_challengers:
+        enriched_map[eq["symbol"]] = dict(eq)
+
+    final_picks, stab = pe._apply_anchor_hysteresis_lock(
+        legacy_snap,
+        enriched_map,
+        eq_challengers,
+        market="CN",
+        max_picks=6,
+    )
+    etf_cnt = sum(1 for x in final_picks if x.get("is_etf"))
+    assert len(final_picks) == 6
+    assert etf_cnt <= 2, f"Hysteresis lock must cap ETFs at <=2 when equities exist, got {etf_cnt}"
+    assert "601658.SH" not in [x["symbol"] for x in final_picks], "critique_passed=False incumbent must be evicted"
