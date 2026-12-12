@@ -86,11 +86,13 @@ from backend.holding_lifecycle import (  # noqa: E402
     is_cn_spot_limit_down_locked,
     normalize_intraday_bar_volume_for_eval,
     overlay_persisted_lifecycle_on_snapshot,
+    trim_holding_lifecycle_memory,
 )
 from backend.event_calendar_gate import (  # noqa: E402
     evaluate_event_risk_gate,
     fetch_cn_periodic_report_schedule_map,
     fetch_us_earnings_window_map,
+    trim_event_calendar_memory,
 )
 from backend.self_critique_gate import (  # noqa: E402
     apply_self_critique_gate,
@@ -195,6 +197,7 @@ from backend.cn_national_team import (  # noqa: E402
     fetch_cn_national_team_overview,
     fetch_cn_stock_national_team_holders_batch,
     load_cached_national_team_overview,
+    trim_cn_national_team_memory,
 )
 from backend.pick_ledger import (  # noqa: E402
     get_pod_dynamic_quotas,
@@ -222,6 +225,7 @@ from backend.extended_session import (  # noqa: E402
     fetch_us_futures_overnight,
     get_us_trade_date,
     is_us_trading_day,
+    trim_extended_session_memory,
 )
 from backend.trading_desk_bridge import (  # noqa: E402
     format_news_recency_tag,
@@ -241,6 +245,7 @@ from backend.session_rotation import (  # noqa: E402
     fetch_cn_session_rotation,
     fetch_us_session_rotation,
     lookup_symbol_theme_context,
+    trim_session_rotation_memory,
 )
 from scripts.scan_picks import clear_scan_eval_cache, compute_pick_rank_score, scan_single_market  # noqa: E402
 
@@ -452,40 +457,29 @@ def release_rebalance_memory(market: str | None = None) -> dict[str, Any]:
         _LIVE_FUND_STORE = None
         if mkt_arg in {"US", "CN"}:
             _META_MAP_CACHE.pop(mkt_arg, None)
+            _LIVE_INTEGRITY_CACHE.pop(mkt_arg, None)
         else:
             _META_MAP_CACHE.clear()
-    try:
-        clear_scan_eval_cache(mkt_arg if mkt_arg in {"US", "CN"} else None)
-    except Exception:
-        pass
-    try:
-        trim_cn_l0_memory_cache()
-    except Exception:
-        pass
-    try:
-        trim_universe_pool_memory()
-    except Exception:
-        pass
-    try:
-        trim_cn_market_intel_memory()
-    except Exception:
-        pass
-    try:
-        trim_em_memory_cache()
-    except Exception:
-        pass
-    try:
-        trim_engine_transient_caches(drop_fund_store=True)
-    except Exception:
-        pass
-    try:
-        trim_conviction_memory_caches()
-    except Exception:
-        pass
-    try:
-        trim_pick_ledger_memory()
-    except Exception:
-        pass
+            _LIVE_INTEGRITY_CACHE.clear()
+    for trim_fn in (
+        lambda: clear_scan_eval_cache(mkt_arg if mkt_arg in {"US", "CN"} else None),
+        trim_cn_l0_memory_cache,
+        trim_universe_pool_memory,
+        trim_cn_market_intel_memory,
+        trim_em_memory_cache,
+        lambda: trim_engine_transient_caches(drop_fund_store=True),
+        trim_conviction_memory_caches,
+        trim_pick_ledger_memory,
+        trim_event_calendar_memory,
+        trim_extended_session_memory,
+        trim_cn_national_team_memory,
+        trim_session_rotation_memory,
+        trim_holding_lifecycle_memory,
+    ):
+        try:
+            trim_fn()
+        except Exception:
+            pass
     evicted_frames = 0
     for tm in ("US", "CN"):
         try:
@@ -4025,6 +4019,19 @@ def _persist_live_cache_async(market: str, updates: list[tuple[str, pd.DataFrame
                     pass
         finally:
             updates.clear()
+            try:
+                mkt_u = (market or "").strip().upper()
+                if mkt_u in {"US", "CN"}:
+                    cache_obj = get_us_universe_cache() if mkt_u == "US" else get_cn_universe_cache()
+                    cache_obj.trim_transient_buffers(drop_spots=False, compact_equity_frames=True)
+            except Exception:
+                pass
+            gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
 
     threading.Thread(
         target=_writer,

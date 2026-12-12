@@ -1194,3 +1194,10 @@ def overlay_persisted_lifecycle_on_snapshot(
                 row["status_cn"] = str(ent.get("last_status_cn") or row.get("status_cn") or ent["last_status"])
                 if ent.get("last_note"):
                     row["note"] = str(ent["last_note"])
+
+
+def trim_holding_lifecycle_memory() -> None:
+    """Release disk-backed holding lifecycle ledger mirrors from RAM after rebalance."""
+    with _LIFECYCLE_LOCK:
+        _LIFECYCLE_MEM.clear()
+        _LIFECYCLE_LOADED_DIRS.clear()

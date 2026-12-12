@@ -1807,3 +1807,12 @@ def evaluate_extended_guard(
         "summary": summary,
         "warnings": warnings,
     }
+
+
+def trim_extended_session_memory() -> None:
+    """Clear short-TTL extended-session quote caches after rebalance completion."""
+    global _EXT_FUTURES_CACHE, _OVERSEAS_CHIP_CACHE
+    with _EXT_CACHE_LOCK:
+        _EXT_QUOTE_CACHE.clear()
+        _EXT_FUTURES_CACHE = None
+        _OVERSEAS_CHIP_CACHE = None

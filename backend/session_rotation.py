@@ -1425,3 +1425,11 @@ def extract_breakout_leaders(rotation: dict[str, Any] | None, limit: int = 2) ->
             }
         )
     return out[:limit]
+
+
+def trim_session_rotation_memory() -> None:
+    """Release short-TTL US/CN session rotation snapshot dicts from RAM after rebalance."""
+    global _US_ROT_CACHE, _CN_ROT_CACHE
+    with _ROT_LOCK:
+        _US_ROT_CACHE = None
+        _CN_ROT_CACHE = None

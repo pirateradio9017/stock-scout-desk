@@ -663,13 +663,13 @@ def trim_engine_transient_caches(*, drop_fund_store: bool = False) -> None:
         if drop_fund_store:
             _FUND_STORE = None
         for bucket, cap in (
-            (_STOCK_CACHE, 8),
-            (_NEWS_CACHE, 16),
-            (_PROFILE_CACHE, 16),
-            (_BENCH_CACHE, 6),
-            (_AI_REASON_CACHE, 16),
-            (_FUND_SNAP_CACHE, 96),
-            (_NEWS_ZH_CACHE, 160),
+            (_STOCK_CACHE, 6),
+            (_NEWS_CACHE, 12),
+            (_PROFILE_CACHE, 12),
+            (_BENCH_CACHE, 4),
+            (_AI_REASON_CACHE, 12),
+            (_FUND_SNAP_CACHE, 48),
+            (_NEWS_ZH_CACHE, 80),
         ):
             if len(bucket) > cap:
                 for old_k in list(bucket.keys())[:-cap]:

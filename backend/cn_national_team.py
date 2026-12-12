@@ -2156,3 +2156,10 @@ def fetch_cn_stock_national_team_holders_batch(symbols: list[str], *, max_count:
         except Exception:
             continue
     return out
+
+
+def trim_cn_national_team_memory() -> None:
+    """Release disk-backed National Team overview snapshot from RAM after rebalance."""
+    global _SNAPSHOT_MEM
+    with _LOCK:
+        _SNAPSHOT_MEM = None

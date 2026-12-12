@@ -696,11 +696,11 @@ def fetch_us_equity_valuation_one(symbol: str, *, force: bool = False) -> dict[s
 def trim_conviction_memory_caches() -> None:
     """Bound valuation & portfolio-LLM in-memory caches after rebalance completion."""
     with _VAL_LOCK:
-        if len(_VAL_MEM_CACHE) > 120:
-            for old_k in list(_VAL_MEM_CACHE.keys())[:-120]:
+        if len(_VAL_MEM_CACHE) > 48:
+            for old_k in list(_VAL_MEM_CACHE.keys())[:-48]:
                 _VAL_MEM_CACHE.pop(old_k, None)
-    if len(_PORTFOLIO_LLM_MEM_CACHE) > 12:
-        for old_k in list(_PORTFOLIO_LLM_MEM_CACHE.keys())[:-12]:
+    if len(_PORTFOLIO_LLM_MEM_CACHE) > 8:
+        for old_k in list(_PORTFOLIO_LLM_MEM_CACHE.keys())[:-8]:
             _PORTFOLIO_LLM_MEM_CACHE.pop(old_k, None)
 
 

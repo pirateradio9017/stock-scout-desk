@@ -1029,3 +1029,11 @@ def _evaluate_cn_equity_event_gate(
         }
 
     return _pass_result("CN", source="CN_EVENT_CLEAR", td_delta=rep_td, event_date=rep_iso or None)
+
+
+def trim_event_calendar_memory() -> None:
+    """Release disk-backed US earnings & CN periodic report maps from RAM after rebalance."""
+    with _CAL_LOCK:
+        _MEM_CACHE["loaded_path"] = ""
+        _MEM_CACHE["us_nasdaq_by_date"] = {}
+        _MEM_CACHE["cn_periodic_by_win"] = {}
