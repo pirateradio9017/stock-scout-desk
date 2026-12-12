@@ -680,8 +680,22 @@ def fetch_us_equity_valuation_one(symbol: str, *, force: bool = False) -> dict[s
             pass
 
     with _VAL_LOCK:
+        if len(_VAL_MEM_CACHE) >= 160 and sym not in _VAL_MEM_CACHE:
+            for old_k in list(_VAL_MEM_CACHE.keys())[:-159]:
+                _VAL_MEM_CACHE.pop(old_k, None)
         _VAL_MEM_CACHE[sym] = (time.monotonic(), dict(out))
     return out
+
+
+def trim_conviction_memory_caches() -> None:
+    """Bound valuation & portfolio-LLM in-memory caches after rebalance completion."""
+    with _VAL_LOCK:
+        if len(_VAL_MEM_CACHE) > 120:
+            for old_k in list(_VAL_MEM_CACHE.keys())[:-120]:
+                _VAL_MEM_CACHE.pop(old_k, None)
+    if len(_PORTFOLIO_LLM_MEM_CACHE) > 12:
+        for old_k in list(_PORTFOLIO_LLM_MEM_CACHE.keys())[:-12]:
+            _PORTFOLIO_LLM_MEM_CACHE.pop(old_k, None)
 
 
 def fetch_us_valuations_batch(
@@ -1162,6 +1176,17 @@ def classify_setup_category(
         and (len(trig_ids) >= 1 or rrg_q in {"LEADING", "IMPROVING"} or resid_ir >= 1.1)
     ):
         return "leader", "处于二阶段多头主升通道，产业主线景气与独立超额 Alpha 共振领跑。"
+
+    # 6. Active Phase 3B Orthogonal Strategy Pod Setup (prevents genuine pod hits from falling into C-capped "watch")
+    sp_cat = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else None
+    sp_id = str((sp_cat or {}).get("pod_id") or "").strip()
+    if asset_class == "equity" and sp_id and q_grade != "D":
+        sp_tag = str((sp_cat or {}).get("tactical_tag") or sp_id)
+        sp_trk = str((sp_cat or {}).get("track") or "").upper()
+        if sp_id in {"US_CONNORS_MR", "CN_FREEZE_SURVIVOR"} or sp_trk == "MEAN_REVERSION":
+            return "dip", f"命中机构战术算子【{sp_tag}】，缩量企稳/扫损回收买区与紧止损契约共振。"
+        if sp_trk == "OFFENSIVE" and (ind.get("above_bbi") or bool((sp_cat or {}).get("in_buy_zone"))):
+            return "leader", f"命中机构战术算子【{sp_tag}】，主线相对强度与紧凑退场契约共振。"
 
     return "watch", "跟踪主线相对强弱与关键支撑/突破位确认，等待更高赔率击球点。"
 
@@ -2020,6 +2045,9 @@ def compute_five_pillar_conviction(
                 v_pts -= 5
             if category != "hedge" and qs.get("high_ivol_top_decile") and not qs.get("pead_sue_car_pass"):
                 v_pts -= 2
+        sp_eq = item.get("strategy_pod") if (not is_etf_track and isinstance(item.get("strategy_pod"), dict)) else None
+        if sp_eq and sp_eq.get("pod_id"):
+            v_pts += 5 if bool(sp_eq.get("in_buy_zone", True)) else 3
     p3_vol = max(0, min(20, v_pts))
 
     # Pillar 4: Split Valuation Safety vs Growth Catalyst (0..20) + Hard Caps

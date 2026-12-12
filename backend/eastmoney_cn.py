@@ -162,6 +162,17 @@ def reset_em_circuit_breaker() -> None:
         _EM_LAST_ERR = ""
 
 
+def trim_em_memory_cache(max_entries: int = 48) -> None:
+    """Bound Eastmoney in-memory response cache so per-symbol capital-flow entries never accumulate unboundedly."""
+    cap = max(0, int(max_entries))
+    with _EM_LOCK:
+        if cap == 0:
+            _EM_CACHE.clear()
+        elif len(_EM_CACHE) > cap:
+            for k_old in list(_EM_CACHE.keys())[:-cap]:
+                _EM_CACHE.pop(k_old, None)
+
+
 def get_em_health() -> dict[str, Any]:
     with _EM_LOCK:
         now = time.monotonic()

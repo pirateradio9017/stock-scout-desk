@@ -37,8 +37,10 @@ OSR_BAND_HIGH_MULT = 1.18
 OSR_VETO_THRESHOLD = 0.85
 OSR_VOL_THRUST_LIBERATION = 1.35
 HIGH_POS_60D_THRESHOLD = 0.65
+LEADER_HIGH_POS_60D_THRESHOLD = 0.70
 HIGH_MA20_EXT_THRESHOLD = 0.12
 NEAR_52W_HIGH_THRESHOLD = -0.15
+LEADER_NEAR_52W_HIGH_THRESHOLD = -0.10
 PULLBACK_HIGH_OSR_THRESHOLD = 0.60
 EXTREME_CROWDING_PCT_THRESHOLD = 95.0
 
@@ -81,6 +83,25 @@ _LEADER_LABEL_RE = re.compile(
 _BOTTOM_IGNITION_RE = re.compile(
     r"低位出现机构放量点火|底部放量点火|低位放量点火|底部启动|底部潜伏|低位潜伏|底部吸筹|底部点火|低位启动"
 )
+_LEADER_FORBIDDEN_PULLBACK_TACTICS: frozenset[str] = frozenset({
+    "错杀回撤",
+    "底部启动",
+    "底部潜伏",
+    "低位潜伏",
+    "底部吸筹",
+    "强势回踩",
+    "回踩低吸",
+    "反转/回踩修复",
+    "反转/回踩战术",
+    "反转回踩",
+    "观察等待",
+})
+_PULLBACK_FORBIDDEN_LEADER_TACTICS: frozenset[str] = frozenset({
+    "右侧主升",
+    "领涨龙头",
+    "主升突破",
+    "高位博弈",
+})
 _GROWTH_PREMIUM_RE = re.compile(r"高景气成长溢价")
 _VALUATION_SAFE_RE = re.compile(
     r"高安全边际|深度低估安全垫|低估安全垫|低估价值底|低估价值|安全边际高|安全边际充足|价值洼地|估值低估|估值便宜"
@@ -765,10 +786,29 @@ def enforce_card_consistency(
         or (price_pos_60d is not None and price_pos_60d > HIGH_POS_60D_THRESHOLD)
         or (ma20_ext is not None and ma20_ext > HIGH_MA20_EXT_THRESHOLD)
     )
+    is_leader_high_pos = bool(
+        (price_pos_60d is not None and price_pos_60d > LEADER_HIGH_POS_60D_THRESHOLD)
+        or (pct_from_52w_high is not None and pct_from_52w_high > LEADER_NEAR_52W_HIGH_THRESHOLD)
+        or (ma20_ext is not None and ma20_ext > HIGH_MA20_EXT_THRESHOLD)
+    )
     sig_trk_now = str(out.get("signal_track") or "").strip().upper()
+    entry_cat_low = str(out.get("category") or "").strip().lower()
+    entry_lbls = {
+        str(out.get("category_label") or "").strip(),
+        str(out.get("tactic") or "").strip(),
+        str(out.get("tactical_tag") or "").strip(),
+    }
+    had_pullback_tag_on_leader = bool(
+        sig_trk_now == "RIGHT_SIDE_LEADER"
+        and (
+            entry_cat_low in {"dip", "ignition", "watch"}
+            or bool(entry_lbls & _LEADER_FORBIDDEN_PULLBACK_TACTICS)
+            or any(_BOTTOM_IGNITION_RE.search(x) for x in entry_lbls if x)
+        )
+    )
     is_pullback_track = bool(
         sig_trk_now == "PULLBACK_DIP"
-        or str(out.get("category") or "").strip().lower() == "dip"
+        or (sig_trk_now != "RIGHT_SIDE_LEADER" and entry_cat_low == "dip")
     )
     if is_high_pos:
         if is_pullback_track:
@@ -777,7 +817,8 @@ def enforce_card_consistency(
             high_repl = (
                 "高位博弈"
                 if (
-                    near_52w_high
+                    is_leader_high_pos
+                    or near_52w_high
                     or (ma20_ext is not None and ma20_ext > HIGH_MA20_EXT_THRESHOLD)
                     or (price_pos_60d is not None and price_pos_60d > 0.80)
                 )
@@ -796,6 +837,29 @@ def enforce_card_consistency(
             out["category"] = "dip" if is_pullback_track else ("watch" if (neg_resid_mom or not critique_passed) else "leader")
             out["category_label"] = high_repl
             scrubbed_r2 = True
+
+        # High-position non-ETF equities in RIGHT_SIDE_LEADER without a specific breakout Pod MUST calibrate to 高位博弈
+        sp_r2 = out.get("strategy_pod") if isinstance(out.get("strategy_pod"), Mapping) else None
+        has_breakout_pod_r2 = bool(sp_r2 and str(sp_r2.get("pod_id") or "") in LEADER_BREAKOUT_POD_IDS)
+        if (
+            not is_etf
+            and critique_passed
+            and not neg_resid_mom
+            and sig_trk_now == "RIGHT_SIDE_LEADER"
+            and is_leader_high_pos
+            and not has_breakout_pod_r2
+        ):
+            if (
+                str(out.get("category_label") or "").strip() != "高位博弈"
+                or str(out.get("tactic") or "").strip() != "高位博弈"
+                or str(out.get("tactical_tag") or "").strip() != "高位博弈"
+            ):
+                out["category"] = "leader"
+                out["category_label"] = "高位博弈"
+                out["tactic"] = "高位博弈"
+                out["tactical_tag"] = "高位博弈"
+                high_repl = "高位博弈"
+                scrubbed_r2 = True
         if scrubbed_r2:
             adjustments.append(f"rule2_high_pos_aligned({high_repl})")
 
@@ -902,13 +966,27 @@ def enforce_card_consistency(
         adjustments.append(f"pullback_high_osr_penalty(osr={osr_val:.2f},deduct={osr_deduct})")
 
     # ------------------------------------------------------------------
-    # Track-Tactic Alignment & Phase 3B Pod Label Passthrough
-    #   - Active Strategy Pod -> expose `pod_label` / `tactic` / `tactical_tag`
-    #   - Generic card on `PULLBACK_DIP` -> NEVER display contradictory `右侧主升`
+    # Bidirectional Track-Tactic Alignment & Phase 3B Pod Label Passthrough
+    #   - Active Strategy Pod -> expose `pod_id` / `pod_label` / `tactic` / `tactical_tag`
+    #   - `RIGHT_SIDE_LEADER` -> NEVER display `错杀回撤 / 底部启动 / 强势回踩` (preserve `高位博弈` from Rule 2!)
+    #   - `PULLBACK_DIP` -> NEVER display contradictory `右侧主升 / 高位博弈`
     # ------------------------------------------------------------------
+    final_trk = str(out.get("signal_track") or "").strip().upper()
     sp_final = out.get("strategy_pod") if isinstance(out.get("strategy_pod"), Mapping) else None
+    if (
+        not is_etf
+        and sp_final
+        and str(sp_final.get("pod_id") or "") == "US_CONNORS_MR"
+        and final_trk == "RIGHT_SIDE_LEADER"
+    ):
+        # Deep-oversold RSI(2) mean-reversion pod cannot masquerade as a right-side breakout pod on RIGHT_SIDE_LEADER
+        out["strategy_pod"] = None
+        sp_final = None
+
     if sp_final and sp_final.get("pod_id"):
+        pod_id_s = str(sp_final.get("pod_id") or "").strip()
         pod_lbl = str(sp_final.get("tactical_tag") or sp_final.get("pod_label") or "").strip()
+        out["pod_id"] = pod_id_s
         if pod_lbl:
             sp_mut = dict(sp_final)
             sp_mut["pod_label"] = pod_lbl
@@ -917,18 +995,52 @@ def enforce_card_consistency(
             out["tactical_tag"] = pod_lbl
             out["tactic"] = pod_lbl
     else:
+        out["pod_id"] = ""
         out["pod_label"] = ""
-        final_trk = str(out.get("signal_track") or "").strip().upper()
-        if final_trk == "PULLBACK_DIP":
+        if not is_etf and critique_passed and final_trk == "RIGHT_SIDE_LEADER":
+            leader_target_lbl = "高位博弈" if is_leader_high_pos else "右侧主升"
+            cur_cat_f = str(out.get("category") or "").strip().lower()
+            cur_cl_f = str(out.get("category_label") or "").strip()
+            cur_t_f = str(out.get("tactic") or "").strip()
+            cur_tt_f = str(out.get("tactical_tag") or "").strip()
+            misaligned_now = bool(
+                had_pullback_tag_on_leader
+                or cur_cat_f in {"dip", "ignition", "watch"}
+                or cur_cl_f in _LEADER_FORBIDDEN_PULLBACK_TACTICS
+                or cur_t_f in _LEADER_FORBIDDEN_PULLBACK_TACTICS
+                or cur_tt_f in _LEADER_FORBIDDEN_PULLBACK_TACTICS
+            )
+            out["category"] = "leader"
+            out["category_label"] = leader_target_lbl
+            out["tactic"] = leader_target_lbl
+            out["tactical_tag"] = leader_target_lbl
+            if misaligned_now:
+                adjustments.append(f"track_tactic_aligned({leader_target_lbl})")
+        elif not is_etf and critique_passed and final_trk == "PULLBACK_DIP":
             pb_lbl = "强势回踩" if is_high_pos else "回踩低吸"
-            if str(out.get("category") or "").strip().lower() == "leader" or str(out.get("category_label") or "").strip() == "右侧主升":
+            cur_cat_p = str(out.get("category") or "").strip().lower()
+            cur_cl_p = str(out.get("category_label") or "").strip()
+            pb_aligned = False
+            if (
+                cur_cat_p == "leader"
+                or cur_cl_p in _PULLBACK_FORBIDDEN_LEADER_TACTICS
+                or bool(cur_cl_p and _LEADER_LABEL_RE.search(cur_cl_p))
+            ):
                 out["category"] = "dip"
                 out["category_label"] = pb_lbl
-                adjustments.append(f"track_tactic_aligned({pb_lbl})")
+                pb_aligned = True
             for tk_k in ("tactic", "tactical_tag"):
                 cur_tv = str(out.get(tk_k) or "").strip()
-                if cur_tv in {"", "右侧主升"}:
+                if (
+                    not cur_tv
+                    or cur_tv in _PULLBACK_FORBIDDEN_LEADER_TACTICS
+                    or bool(_LEADER_LABEL_RE.search(cur_tv))
+                ):
                     out[tk_k] = str(out.get("category_label") or pb_lbl)
+                    if cur_tv:
+                        pb_aligned = True
+            if pb_aligned:
+                adjustments.append(f"track_tactic_aligned({out.get('category_label') or pb_lbl})")
         else:
             base_lbl = str(out.get("tactical_tag") or out.get("tactic") or out.get("category_label") or "").strip()
             if base_lbl:

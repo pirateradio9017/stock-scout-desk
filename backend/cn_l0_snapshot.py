@@ -927,6 +927,15 @@ def get_cached_cn_l0_thermometer(*, max_age_sec: float = 7200.0) -> dict[str, An
     return None
 
 
+def trim_cn_l0_memory_cache() -> None:
+    """Drop transient 5,200-row L0 object lists & symbol directory from RAM after rebalance while keeping thermometer."""
+    global _L0_MEM_SNAP, _L0_SYM_DIR_MEM
+    with _L0_LOCK:
+        _L0_SYM_DIR_MEM = None
+        if _L0_MEM_SNAP is not None:
+            _L0_MEM_SNAP = (_L0_MEM_SNAP[0], dict(_L0_MEM_SNAP[1]), [])
+
+
 def fetch_cn_l0_snapshot_and_thermometer(
     *,
     force: bool = False,
@@ -947,7 +956,7 @@ def fetch_cn_l0_snapshot_and_thermometer(
 
     if not force and cache_dir is None:
         with _L0_LOCK:
-            if _L0_MEM_SNAP and (now_m - _L0_MEM_SNAP[0]) < ttl:
+            if _L0_MEM_SNAP and _L0_MEM_SNAP[2] and (now_m - _L0_MEM_SNAP[0]) < ttl:
                 return dict(_L0_MEM_SNAP[1]), list(_L0_MEM_SNAP[2])
 
     from advisor.data_loader import get_last_cn_trading_day

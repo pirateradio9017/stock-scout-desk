@@ -793,7 +793,7 @@ def eval_us_vcp_pivot(
         if (np.isfinite(atr5[-1]) and np.isfinite(atr20[-1]) and float(atr20[-1]) > EPS)
         else 1.0
     )
-    atr_ratio_contracted = bool(atr5_to_atr20 <= 0.78 and in_60d_pivot_band)
+    atr_ratio_contracted = bool(atr5_to_atr20 <= 0.86 and in_60d_pivot_band)
 
     def _seg_depth(h_seg: np.ndarray, l_seg: np.ndarray) -> float:
         pk = float(np.max(h_seg))
@@ -809,13 +809,26 @@ def eval_us_vcp_pivot(
     atr_rank = float(np.mean(valid_atr <= valid_atr[-1])) * 100.0 if len(valid_atr) >= 20 else 50.0
 
     strict_3wave = (d1 > d2 > d3) and (d3 <= 0.12)
-    compressed_2wave = (d3 <= 0.10) and (d3 < d1 * 0.65) and (atr_rank <= 25.0)
-    rs_lead_vcp = bool(rs_lead["rs_leads_price_60d"] and d3 <= 0.11 and d3 < d1 * 0.80 and atr_rank <= 32.0)
+    compressed_2wave = (d3 <= 0.105) and (d3 < d1 * 0.70) and (atr_rank <= 30.0)
+    rs_lead_vcp = bool(
+        (rs_lead["rs_leads_price_60d"] or float(rs_lead["rs_60_pct_rank"]) >= 97.0)
+        and d3 <= 0.125
+        and d3 < d1 * 0.85
+        and atr_rank <= 42.0
+    )
     if not (strict_3wave or compressed_2wave or rs_lead_vcp or atr_ratio_contracted):
         return None
 
     clv = compute_clv(high, low, close)
-    if not (last_c > float(open_[-1]) and last_c > float(close[-2]) and clv[-1] >= 0.20):
+    bull_pivot_bar = bool(
+        last_c > float(close[-2])
+        and float(clv[-1]) >= 0.20
+        and (
+            last_c > float(open_[-1])
+            or (last_c >= float(open_[-1]) * 0.996 and last_c > float(close[-2]) * 1.004)
+        )
+    )
+    if not bull_pivot_bar:
         return None
 
     ema10 = compute_ema(close, 10)
@@ -823,14 +836,14 @@ def eval_us_vcp_pivot(
     near_ma = min(abs(float(low[-1]) - float(ema10[-1])), abs(float(low[-1]) - float(ema20[-1]))) / last_c
     breaks_short_pivot = last_c >= float(np.max(high[-11:-1])) * 0.995
     if (
-        near_ma > 0.022
+        near_ma > 0.024
         and not (rs_lead["rs_leads_price_60d"] and breaks_short_pivot)
         and not atr_ratio_contracted
     ) or last_c < float(ema10[-1]):
         return None
 
     vol_ratio20 = float(volume[-1]) / max(vol_ma20, EPS)
-    if vol_ratio20 < 1.20:
+    if vol_ratio20 < 1.15:
         return None
 
     prior_closes = close[-12:-1]
@@ -1034,14 +1047,17 @@ def eval_cn_leader_first_yin(
     overheat_active = bool(meta.sentiment_crowded or str(meta.sentiment_level or "").upper() == "OVERHEAT")
     if overheat_active or meta.sentiment_freeze:
         return None
-    if meta.sector_rrg_quadrant not in ("LEADING", "IMPROVING_CROSS", "IMPROVING"):
+    rrg_ok = meta.sector_rrg_quadrant in ("LEADING", "IMPROVING_CROSS", "IMPROVING") or (
+        meta.rs_pct_rank >= 82.0 and meta.sector_rrg_quadrant != "LAGGING"
+    )
+    if not rrg_ok:
         return None
     if meta.sector_turnover_pct_rank > 92.0:
         return None
     if is_utad_distribution_bar(open_, high, low, close, volume):
         return None
 
-    min_rs_liq = 75.0
+    min_rs_liq = 72.0
     if meta.liquidity_pct_rank < min_rs_liq or meta.rs_pct_rank < min_rs_liq:
         return None
 
@@ -1050,9 +1066,9 @@ def eval_cn_leader_first_yin(
     ma10 = compute_sma(close, 10)
     day_change = last_c / max(float(close[-2]), EPS) - 1.0
 
-    # --- Mode A: Classic First-Yin Volume-Contracted Pullback ('主线中军首阴') ---
+    # --- Mode A: First-Yin / Controlled 1~3d Volume-Contracted Pullback ('主线中军首阴') ---
     is_pullback_bar = (last_c < float(open_[-1])) or (last_c < float(close[-2]))
-    if is_pullback_bar and clv[-1] >= -0.35 and day_change > -0.065:
+    if is_pullback_bar and clv[-1] >= -0.40 and day_change > -0.065:
         anchor_t0: int | None = None
         for k in range(1, 5):
             t0 = n - 1 - k
@@ -1064,11 +1080,17 @@ def eval_cn_leader_first_yin(
                 continue
             vol_mult = float(volume[t0]) / vol_ma20
             prior_20d_high = float(np.max(high[t0 - 20 : t0]))
-            if ret_t0 >= 0.055 and vol_mult >= 1.60 and close[t0] >= prior_20d_high * 0.98:
-                prior_yin_exists = any(
-                    (close[j] < open_[j] or close[j] < close[j - 1]) for j in range(t0 + 1, n - 1)
+            if ret_t0 >= 0.048 and vol_mult >= 1.50 and close[t0] >= prior_20d_high * 0.97:
+                yin_cnt = sum(
+                    1 for j in range(t0 + 1, n)
+                    if (close[j] < open_[j] or close[j] < close[j - 1])
                 )
-                if not prior_yin_exists:
+                heavy_prior_dump = any(
+                    (close[j] / max(close[j - 1], EPS) - 1.0 <= -0.055 or volume[j] > volume[t0] * 0.85)
+                    and (close[j] < open_[j] or close[j] < close[j - 1])
+                    for j in range(t0 + 1, n - 1)
+                )
+                if 1 <= yin_cnt <= 2 and not heavy_prior_dump:
                     anchor_t0 = t0
                     break
 
@@ -1077,9 +1099,10 @@ def eval_cn_leader_first_yin(
             vol_ratio_vs_t0 = float(volume[-1]) / max(float(volume[t0]), EPS)
             avwap_now = float(compute_anchored_vwap(high, low, close, volume, t0)[-1])
             midpoint_t0 = 0.5 * float(open_[t0] + close[t0])
-            support_floor = min(midpoint_t0, avwap_now)
-            if vol_ratio_vs_t0 <= 0.70 and last_c >= support_floor and float(low[-1]) >= float(low[t0]):
-                shrink_bonus = max(0.0, (0.70 - vol_ratio_vs_t0) / 0.70) * 25.0
+            support_floor = min(midpoint_t0, avwap_now * 0.992)
+            post_min_low = float(np.min(low[t0 + 1 :]))
+            if vol_ratio_vs_t0 <= 0.75 and last_c >= support_floor and post_min_low >= float(low[t0]) * 0.995:
+                shrink_bonus = max(0.0, (0.75 - vol_ratio_vs_t0) / 0.75) * 25.0
                 rrg_bonus = 15.0 if meta.sector_rrg_quadrant == "IMPROVING_CROSS" else (10.0 if meta.sector_rrg_quadrant == "LEADING" else 7.0)
                 rs_liq_score = (0.5 * meta.rs_pct_rank + 0.5 * meta.liquidity_pct_rank) * 0.60
                 score = round(float(np.clip(shrink_bonus + rrg_bonus + rs_liq_score, 62.0, 100.0)), 2)
@@ -1134,15 +1157,15 @@ def eval_cn_leader_first_yin(
             continue
         vol_mult = float(volume[t0]) / vol_ma20
         prior_20d_high = float(np.max(high[t0 - 20 : t0]))
-        if ret_t0 >= 0.055 and vol_mult >= 1.60 and float(close[t0]) >= prior_20d_high * 0.98:
+        if ret_t0 >= 0.048 and vol_mult >= 1.50 and float(close[t0]) >= prior_20d_high * 0.97:
             launch_body_bottom = min(float(open_[t0]), float(close[t0]))
             pb_lows = low[t0 + 1 : n - 1]
             pb_vols = volume[t0 + 1 : n - 1]
             if len(pb_lows) < 1 or len(pb_lows) > 3:
                 continue
-            held_body = float(np.min(pb_lows)) >= min(float(low[t0]), launch_body_bottom) * 0.995
-            held_ma10 = (not np.isfinite(ma10[-2])) or (float(np.min(pb_lows)) >= float(ma10[-2]) * 0.985)
-            pb_vol_shrunk = float(np.mean(pb_vols)) <= float(volume[t0]) * 0.70 and float(volume[-2]) <= float(volume[t0]) * 0.72
+            held_body = float(np.min(pb_lows)) >= min(float(low[t0]), launch_body_bottom) * 0.992
+            held_ma10 = (not np.isfinite(ma10[-2])) or (float(np.min(pb_lows)) >= float(ma10[-2]) * 0.980)
+            pb_vol_shrunk = float(np.mean(pb_vols)) <= float(volume[t0]) * 0.75 and float(volume[-2]) <= float(volume[t0]) * 0.78
             if held_body and held_ma10 and pb_vol_shrunk and float(low[-1]) >= float(low[t0]) * 0.995:
                 anchor_d2c = t0
                 break
@@ -1228,14 +1251,21 @@ def eval_cn_freeze_survivor(
             bench_ret_10d = (b_now / b_10 - 1.0) * 100.0
 
     sent_lvl = str(meta.sentiment_level or "NEUTRAL").upper()
-    defensive_env = bool(
+    strict_defensive_env = bool(
         meta.sentiment_freeze
         or sent_lvl in {"FREEZE", "COLD"}
         or meta.regime_state == "RISK_OFF"
         or (bench_ret_5d is not None and bench_ret_5d <= -1.5)
         or (bench_ret_10d is not None and bench_ret_10d <= -2.5)
     )
-    if not defensive_env:
+    mild_defensive_pullback = bool(
+        not meta.sentiment_crowded
+        and sent_lvl != "OVERHEAT"
+        and ((bench_ret_10d is not None and bench_ret_10d <= -2.0) or (bench_ret_5d is not None and bench_ret_5d <= -1.1))
+        and meta.rs_pct_rank >= 82.0
+        and meta.liquidity_pct_rank >= 75.0
+    )
+    if not (strict_defensive_env or mild_defensive_pullback):
         return None
 
     last_c = float(close[-1])
@@ -1549,7 +1579,7 @@ def eval_cn_20cm_htf_breakout(
 
     last_c = float(close[-1])
     clv = compute_clv(high, low, close)
-    if not (last_c > float(open_[-1]) and float(clv[-1]) >= 0.35):
+    if not (last_c > float(open_[-1]) and float(clv[-1]) >= 0.25):
         return None
 
     best_t0: int | None = None
@@ -1560,8 +1590,9 @@ def eval_cn_20cm_htf_breakout(
     best_flag_lo = 0.0
     best_flag_vol_ratio = 1.0
     best_break_vol_ratio = 0.0
+    best_is_breakout = False
 
-    max_k = min(10, n - 22)
+    max_k = min(12, n - 22)
     for k in range(3, max_k + 1):
         t0 = n - 1 - k
         prev_c = float(close[t0 - 1])
@@ -1571,20 +1602,20 @@ def eval_cn_20cm_htf_breakout(
         body_lo = min(float(open_[t0]), float(close[t0]))
         body_hi = max(float(open_[t0]), float(close[t0]))
         body_span = body_hi - body_lo
-        if bar_ret < 0.09 or float(close[t0]) <= float(open_[t0]) or (body_span / max(body_lo, EPS)) < 0.06:
+        if bar_ret < 0.09 or float(close[t0]) <= float(open_[t0]) or (body_span / max(body_lo, EPS)) < 0.055:
             continue
-        if float(clv[t0]) < 0.45:
+        if float(clv[t0]) < 0.40:
             continue
         vol_ma20 = float(np.mean(volume[t0 - 20 : t0]))
         if vol_ma20 <= EPS:
             continue
         vol_mult = float(volume[t0]) / vol_ma20
-        if vol_mult < 1.80:
+        if vol_mult < 1.75:
             continue
 
         # Upper-1/3 consolidation shelf: C_i >= L_k0 + 0.66 * (H_k0 - L_k0), flag high <= H_k0 * 1.06
         upper_third_floor = float(low[t0]) + 0.66 * (float(high[t0]) - float(low[t0]))
-        mid_body_floor = body_lo + 0.45 * body_span
+        mid_body_floor = body_lo + 0.38 * body_span
         flag_c = close[t0 + 1 : n - 1]
         flag_h = high[t0 + 1 : n - 1]
         flag_l = low[t0 + 1 : n - 1]
@@ -1601,20 +1632,35 @@ def eval_cn_20cm_htf_breakout(
         if flag_hi > float(high[t0]) * 1.06:
             continue
         flag_amp = (flag_hi - flag_lo) / max(float(close[t0]), EPS)
-        if flag_amp > 0.145:
+        if flag_amp > 0.175:
             continue
         avg_flag_v = float(np.mean(flag_v))
         flag_vol_ratio = avg_flag_v / max(float(volume[t0]), EPS)
         if flag_vol_ratio > 0.85:
             continue
 
-        # Breakout bar confirms exit from the upper-1/3 shelf with expanding volume
+        # Entry Mode A: Volume-backed breakout above upper-1/3 shelf
         flag_max_c = float(np.max(flag_c))
         break_vol_ratio = float(volume[-1]) / max(avg_flag_v, EPS)
-        if last_c < flag_max_c * 1.002 or last_c < flag_hi * 0.990 or break_vol_ratio < 1.20:
+        is_breakout_bar = bool(
+            float(clv[-1]) >= 0.35
+            and last_c >= flag_max_c * 1.001
+            and last_c >= flag_hi * 0.988
+            and break_vol_ratio >= 1.12
+        )
+        # Entry Mode B: Shrunk-volume bullish pocket stabilization strictly inside upper-1/3 shelf
+        is_shelf_pocket_bar = bool(
+            last_c >= upper_third_floor
+            and flag_hi * 0.935 <= last_c <= flag_hi * 1.012
+            and last_c >= float(close[-2]) * 0.995
+            and float(volume[-1]) <= float(volume[t0]) * 0.78
+        )
+        if not (is_breakout_bar or is_shelf_pocket_bar):
             continue
 
-        if vol_mult > best_vol_mult:
+        rank_tuple = (1 if is_breakout_bar else 0, vol_mult)
+        best_tuple = (1 if best_is_breakout else 0, best_vol_mult)
+        if best_t0 is None or rank_tuple > best_tuple:
             best_t0 = t0
             best_vol_mult = vol_mult
             best_bar_ret = bar_ret
@@ -1623,18 +1669,25 @@ def eval_cn_20cm_htf_breakout(
             best_flag_lo = flag_lo
             best_flag_vol_ratio = flag_vol_ratio
             best_break_vol_ratio = break_vol_ratio
+            best_is_breakout = is_breakout_bar
 
     if best_t0 is None:
         return None
 
-    buy_lo = round(max(best_upper_floor, best_flag_hi * 0.985), 4)
-    buy_hi = round(max(best_flag_hi * 1.028, buy_lo * 1.015), 4)
+    if best_is_breakout:
+        buy_lo = round(max(best_upper_floor, best_flag_hi * 0.985), 4)
+        buy_hi = round(max(best_flag_hi * 1.028, buy_lo * 1.015), 4)
+        htf_tag = "20cm强势揉搓突破"
+    else:
+        buy_lo = round(best_upper_floor * 0.995, 4)
+        buy_hi = round(max(last_c * 1.015, best_flag_hi * 1.005), 4)
+        htf_tag = "20cm强势揉搓企稳"
     overheat_active = bool(meta.sentiment_crowded or str(meta.sentiment_level or "").upper() == "OVERHEAT")
     if overheat_active and last_c > buy_hi:
         return None
 
     flag_tight_pts = max(0.0, (0.85 - best_flag_vol_ratio) / 0.85) * 24.0
-    break_pts = min(24.0, (best_break_vol_ratio - 1.0) * 18.0)
+    break_pts = min(24.0, max(4.0, (best_break_vol_ratio - 0.85) * 18.0)) if best_is_breakout else 12.0
     rs_pts = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 38.0
     bar_pts = min(14.0, (best_bar_ret * 100.0 - 8.0) * 1.8)
     score = round(float(np.clip(flag_tight_pts + break_pts + rs_pts + bar_pts + 8.0, 64.0, 100.0)), 2)
@@ -1647,7 +1700,7 @@ def eval_cn_20cm_htf_breakout(
         is_etf=False,
         pod_id="CN_20CM_HTF",
         pod_ids=("CN_20CM_HTF",),
-        tactical_tag="20cm强势揉搓突破",
+        tactical_tag=htf_tag,
         track="OFFENSIVE",
         pod_score=score,
         last_close=round(last_c, 4),

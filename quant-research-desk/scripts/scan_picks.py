@@ -44,7 +44,6 @@ from advisor.data_loader import (  # noqa: E402
     resolve_cn_style_benchmark,
 )
 from advisor.playbooks import (  # noqa: E402
-    ACTION_LABELS,
     PLAYBOOK_RULES_VERSION,
     evaluate_stock_fusion,
     load_calibration_weights,
@@ -53,6 +52,18 @@ from desk.indicators import compute_bbi  # noqa: E402
 
 _EVAL_CACHE_LOCK = threading.RLock()
 _EVAL_CACHE_BY_MKT: dict[str, dict[str, tuple[tuple[Any, ...], dict[str, Any]]]] = {"US": {}, "CN": {}}
+
+
+def clear_scan_eval_cache(market: str | None = None) -> None:
+    """Release transient full-universe evaluation dicts so multi-hundred-MB dicts never linger after rebalance."""
+    with _EVAL_CACHE_LOCK:
+        if market:
+            mkt_k = str(market).upper()
+            if mkt_k in _EVAL_CACHE_BY_MKT:
+                _EVAL_CACHE_BY_MKT[mkt_k].clear()
+        else:
+            for bucket in _EVAL_CACHE_BY_MKT.values():
+                bucket.clear()
 
 
 def _frame_tail_sig(df: pd.DataFrame | None) -> tuple[Any, ...]:
@@ -604,7 +615,13 @@ def scan_single_market(
             _emit("evaluating", idx, total_eval)
 
     with _EVAL_CACHE_LOCK:
-        _EVAL_CACHE_BY_MKT[mkt_u] = next_eval_cache
+        if return_context:
+            # Daemon rebalance/radar callers pass return_context=True: never retain ~1,900 deepcopied dicts (~95MB) in RAM
+            _EVAL_CACHE_BY_MKT[mkt_u] = {}
+        else:
+            _EVAL_CACHE_BY_MKT[mkt_u] = next_eval_cache
+    prev_eval_cache.clear()
+    next_eval_cache = {}
     if isinstance(coverage, dict):
         coverage["eval_cache_hits"] = eval_cache_hits
 

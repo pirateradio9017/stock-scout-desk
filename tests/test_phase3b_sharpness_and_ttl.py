@@ -18,6 +18,7 @@ import pandas as pd
 from backend import strategy_pods as sp_mod
 from backend import universe_pool as up_mod
 from backend.cn_realtime_engine import CNUniverseWarmCache
+from backend.self_critique_gate import enforce_card_consistency
 
 
 def _stochastic_ohlcv(
@@ -950,4 +951,218 @@ def test_cn_l0_to_l1_industry_resolution_prevents_unknown_bucket_starvation(tmp_
     unk_count = int((audit.get("sector_counts") or {}).get("UNKNOWN") or 0)
     assert unk_count == 0, f"Live L0 rows must map to industry or board bucket, got UNKNOWN={unk_count}"
     assert len(added) >= 320, f"Expected L1 dynamic budget (~360) to fill without UNKNOWN starvation, got {len(added)}"
+
+
+def test_bidirectional_track_tactic_alignment_and_rule2_high_pos_regression() -> None:
+    """Verify RIGHT_SIDE_LEADER forbids pullback/bottom tags, PULLBACK_DIP forbids leader tags, and Rule 2 高位博弈 is never overwritten."""
+    # 1. Reverse misalignment: CVNA on RIGHT_SIDE_LEADER tagged 错杀回撤 with pos60=94.1% -> calibrated to 高位博弈
+    cvna_high = enforce_card_consistency(
+        {
+            "symbol": "CVNA",
+            "name": "Carvana",
+            "market": "US",
+            "asset_class": "equity",
+            "signal_track": "RIGHT_SIDE_LEADER",
+            "category": "dip",
+            "category_label": "错杀回撤",
+            "tactic": "错杀回撤",
+            "tactical_tag": "错杀回撤",
+            "action": "BUY_NOW",
+            "conviction_score": 76,
+            "conviction_tier": "A",
+            "indicators": {
+                "pos60_pct": 94.1,
+                "dist_high252_pct": -19.0,
+                "ema20": 195.0,
+            },
+            "trade_plan": {"price": 210.0, "stop_loss": 196.0},
+        }
+    )
+    assert cvna_high["tactic"] == "高位博弈"
+    assert cvna_high["category_label"] == "高位博弈"
+    assert cvna_high["category"] == "leader"
+    assert any("rule2_high_pos_aligned(高位博弈)" in a for a in cvna_high["critique_adjustments"])
+
+    # 2. Mid-position RIGHT_SIDE_LEADER mistakenly carrying 错杀回撤 / 底部启动 / 强势回踩 -> aligned to 右侧主升
+    for bad_tag in ("错杀回撤", "底部启动", "强势回踩", "观察等待"):
+        mid_leader = enforce_card_consistency(
+            {
+                "symbol": "ABBV",
+                "name": "AbbVie",
+                "market": "US",
+                "asset_class": "equity",
+                "signal_track": "RIGHT_SIDE_LEADER",
+                "category": "dip",
+                "category_label": bad_tag,
+                "tactic": bad_tag,
+                "tactical_tag": bad_tag,
+                "action": "BUY_NOW",
+                "conviction_score": 72,
+                "conviction_tier": "B",
+                "indicators": {
+                    "pos60_pct": 58.0,
+                    "dist_high252_pct": -16.5,
+                    "ema20": 182.0,
+                },
+                "trade_plan": {"price": 186.0, "stop_loss": 176.0},
+            }
+        )
+        assert mid_leader["tactic"] == "右侧主升", f"RIGHT_SIDE_LEADER must forbid {bad_tag}"
+        assert mid_leader["category_label"] == "右侧主升"
+        assert any("track_tactic_aligned(右侧主升)" in a for a in mid_leader["critique_adjustments"])
+
+    # 3. Rule 2 override regression: 300760.SZ 迈瑞医疗 (pos60=91.6%, dist252=-9.0%, RIGHT_SIDE_LEADER, pod=None)
+    # MUST trigger rule2_high_pos_aligned(高位博弈) and NEVER be overwritten back to 右侧主升!
+    mindray = enforce_card_consistency(
+        {
+            "symbol": "300760.SZ",
+            "name": "迈瑞医疗",
+            "market": "CN",
+            "asset_class": "equity",
+            "signal_track": "RIGHT_SIDE_LEADER",
+            "category": "leader",
+            "category_label": "右侧主升",
+            "tactic": "右侧主升",
+            "tactical_tag": "右侧主升",
+            "action": "BUY_NOW",
+            "conviction_score": 77,
+            "conviction_tier": "A",
+            "indicators": {
+                "pos60_pct": 91.6,
+                "dist_high252_pct": -9.0,
+                "ema20": 250.0,
+            },
+            "trade_plan": {"price": 262.0, "stop_loss": 246.0},
+        }
+    )
+    assert mindray["tactic"] == "高位博弈"
+    assert mindray["tactical_tag"] == "高位博弈"
+    assert mindray["category_label"] == "高位博弈"
+    assert any("rule2_high_pos_aligned(高位博弈)" in a for a in mindray["critique_adjustments"])
+
+    # 4. Active breakout Pod on RIGHT_SIDE_LEADER preserves specific Pod name and pod_id
+    htf_leader = enforce_card_consistency(
+        {
+            "symbol": "688692.SH",
+            "name": "达梦数据",
+            "market": "CN",
+            "asset_class": "equity",
+            "signal_track": "RIGHT_SIDE_LEADER",
+            "category": "leader",
+            "category_label": "右侧主升",
+            "strategy_pod": {
+                "pod_id": "CN_20CM_HTF",
+                "pod_ids": ["CN_20CM_HTF"],
+                "pod_label": "20cm强势揉搓突破",
+                "tactical_tag": "20cm强势揉搓突破",
+            },
+            "indicators": {"pos60_pct": 88.0, "dist_high252_pct": -5.0},
+            "trade_plan": {"price": 320.0, "stop_loss": 298.0},
+        }
+    )
+    assert htf_leader["pod_id"] == "CN_20CM_HTF"
+    assert htf_leader["tactic"] == "20cm强势揉搓突破"
+
+    # 5. PULLBACK_DIP strictly forbids 右侧主升 / 高位博弈 (low/mid pos -> 回踩低吸, high pos -> 强势回踩)
+    pb_wrong = enforce_card_consistency(
+        {
+            "symbol": "600519.SH",
+            "name": "贵州茅台",
+            "market": "CN",
+            "asset_class": "equity",
+            "signal_track": "PULLBACK_DIP",
+            "category": "leader",
+            "category_label": "右侧主升",
+            "tactic": "右侧主升",
+            "tactical_tag": "右侧主升",
+            "indicators": {"pos60_pct": 42.0, "dist_high252_pct": -18.0},
+            "trade_plan": {"price": 1520.0, "stop_loss": 1445.0},
+        }
+    )
+    assert pb_wrong["tactic"] == "回踩低吸"
+    assert pb_wrong["category"] == "dip"
+    assert any("track_tactic_aligned(回踩低吸)" in a for a in pb_wrong["critique_adjustments"])
+
+    pb_high_wrong = enforce_card_consistency(
+        {
+            "symbol": "000333.SZ",
+            "name": "美的集团",
+            "market": "CN",
+            "asset_class": "equity",
+            "signal_track": "PULLBACK_DIP",
+            "category": "leader",
+            "category_label": "右侧主升",
+            "tactic": "高位博弈",
+            "tactical_tag": "高位博弈",
+            "indicators": {"pos60_pct": 78.0, "dist_high252_pct": -8.0},
+            "trade_plan": {"price": 74.0, "stop_loss": 70.2},
+        }
+    )
+    assert pb_high_wrong["tactic"] == "强势回踩"
+    assert pb_high_wrong["category"] == "dip"
+    assert any("track_tactic_aligned(强势回踩)" in a for a in pb_high_wrong["critique_adjustments"])
+
+
+def test_pod_hit_counts_telemetry_and_rebalance_memory_release() -> None:
+    """Verify _build_pod_hit_counts reports all Phase 3B Pods and release_rebalance_memory executes cleanly."""
+    import backend.picks_engine as pe
+
+    us_counts = pe._build_pod_hit_counts(
+        "US",
+        orthogonal_pod_routing={
+            "routing_audit": {
+                "pod_trigger_counts": {
+                    "US_PEAD_AVWAP": 4,
+                    "US_VCP_PIVOT": 3,
+                    "US_CONNORS_MR": 12,
+                    "etf_momentum": 9,
+                }
+            }
+        },
+        top_picks=[
+            {"symbol": "NVDA", "strategy_pod": {"pod_id": "US_VCP_PIVOT", "pod_ids": ["US_VCP_PIVOT"]}},
+            {"symbol": "LLY", "strategy_pod": {"pod_id": "US_PEAD_AVWAP", "pod_ids": ["US_PEAD_AVWAP"]}},
+        ],
+        etf_top_picks=[
+            {"symbol": "SMH", "strategy_pod": {"pod_id": "etf_momentum", "pod_ids": ["etf_momentum"]}},
+        ],
+    )
+    assert us_counts["market"] == "US"
+    assert us_counts["phase3b_core_pods"] == {"US_PEAD_AVWAP": 4, "US_VCP_PIVOT": 3, "US_CONNORS_MR": 12}
+    assert us_counts["equity_universe_pod_hits"] == 19
+    assert us_counts["top_picks_pod_hits"] == 2
+    assert us_counts["by_pod"]["US_VCP_PIVOT"]["top_picks_hits"] == 1
+    assert us_counts["by_pod"]["etf_momentum"]["etf_top_picks_hits"] == 1
+
+    cn_counts = pe._build_pod_hit_counts(
+        "CN",
+        orthogonal_pod_routing={
+            "routing_audit": {
+                "pod_trigger_counts": {
+                    "CN_LEADER_FIRST_YIN": 5,
+                    "CN_FREEZE_SURVIVOR": 7,
+                    "CN_20CM_HTF": 6,
+                    "CN_LOCK_LEFT_PEAK": 2,
+                    "etf_momentum": 11,
+                }
+            }
+        },
+        top_picks=[
+            {"symbol": "688692.SH", "strategy_pod": {"pod_id": "CN_20CM_HTF", "pod_ids": ["CN_20CM_HTF"]}},
+        ],
+        etf_top_picks=[],
+    )
+    assert cn_counts["phase3b_core_pods"] == {
+        "CN_LEADER_FIRST_YIN": 5,
+        "CN_FREEZE_SURVIVOR": 7,
+        "CN_20CM_HTF": 6,
+    }
+    assert cn_counts["equity_universe_pod_hits"] == 20
+    assert cn_counts["by_pod"]["CN_20CM_HTF"]["top_picks_hits"] == 1
+
+    mem_res = pe.release_rebalance_memory("ALL")
+    assert mem_res["market"] == "ALL"
+    assert isinstance(mem_res["gc_collected"], int)
+    assert isinstance(mem_res["malloc_trimmed"], bool)
+
 

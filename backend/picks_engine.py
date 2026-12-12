@@ -10,6 +10,8 @@ top-down integer portfolio allocation (`position_pct`), and DeepSeek PM causal r
 from __future__ import annotations
 
 import copy
+import ctypes
+import gc
 import json
 import os
 import re
@@ -75,6 +77,7 @@ from advisor.playbooks import (  # noqa: E402
 from backend.cn_l0_snapshot import (  # noqa: E402
     fetch_cn_l0_snapshot_and_thermometer,
     get_cached_cn_l0_thermometer,
+    trim_cn_l0_memory_cache,
 )
 from backend.holding_lifecycle import (  # noqa: E402
     classify_asset_track,
@@ -126,6 +129,7 @@ from backend.conviction_engine import (  # noqa: E402
     resolve_us_event_risk_from_val,
     save_cn_cluster_pe_cache,
     synthesize_portfolio_with_llm,
+    trim_conviction_memory_caches,
 )
 from backend.taxonomy import (  # noqa: E402
     is_pure_hard_tech_equity,
@@ -135,6 +139,7 @@ from backend.cn_market_intel import (  # noqa: E402
     compute_cn_turnover_delta,
     fetch_cn_event_risk_batch,
     fetch_cn_market_weather,
+    trim_cn_market_intel_memory,
 )
 from backend.decision_plan import (  # noqa: E402
     build_decision_plan,
@@ -156,6 +161,7 @@ from backend.universe_pool import (  # noqa: E402
     compute_liquidity_visibility_metrics,
     expand_warm_universe_cache,
     get_cn_l1_pool_audit_snapshot,
+    trim_universe_pool_memory,
 )
 from backend.cn_realtime_engine import (  # noqa: E402
     CN_PULSE_INTERVAL_SEC,
@@ -195,6 +201,7 @@ from backend.engine import (  # noqa: E402
     clean_fund_notes,
     format_fund_grade_cn,
     sanitize_json,
+    trim_engine_transient_caches,
 )
 from backend.extended_session import (  # noqa: E402
     TZ_ET,
@@ -214,6 +221,7 @@ from backend.trading_desk_bridge import (  # noqa: E402
 from backend.eastmoney_cn import (  # noqa: E402
     fetch_cn_em_board_leaders,
     fetch_cn_em_capital_flow,
+    trim_em_memory_cache,
 )
 from backend.session_rotation import (  # noqa: E402
     HIGH_VOL_SPECULATIVE_SYMBOLS,
@@ -223,7 +231,7 @@ from backend.session_rotation import (  # noqa: E402
     fetch_us_session_rotation,
     lookup_symbol_theme_context,
 )
-from scripts.scan_picks import compute_pick_rank_score, scan_single_market  # noqa: E402
+from scripts.scan_picks import clear_scan_eval_cache, compute_pick_rank_score, scan_single_market  # noqa: E402
 
 ETF_SHORT_CN: dict[str, str] = {
     "SPY": "SPY 标普",
@@ -423,6 +431,64 @@ _LIVE_INTEGRITY_CACHE: dict[str, tuple[float, str, dict[str, Any]]] = {}
 _META_MAP_CACHE: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
 _LIVE_FUND_STORE: FundamentalsStore | None = None
 _LIVE_CALIBRATION: dict[str, Any] | None = None
+
+
+def release_rebalance_memory(market: str | None = None) -> dict[str, Any]:
+    """Release transient rebalance dicts/DataFrames, run GC, and trim glibc arenas back to OS."""
+    mkt_arg = (market or "ALL").strip().upper()
+    target_mkts = ("US", "CN") if mkt_arg not in {"US", "CN"} else (mkt_arg,)
+    with _PICKS_LOCK:
+        if mkt_arg in {"US", "CN"}:
+            _META_MAP_CACHE.pop(mkt_arg, None)
+        else:
+            _META_MAP_CACHE.clear()
+    try:
+        clear_scan_eval_cache(mkt_arg if mkt_arg in {"US", "CN"} else None)
+    except Exception:
+        pass
+    try:
+        trim_cn_l0_memory_cache()
+    except Exception:
+        pass
+    try:
+        trim_universe_pool_memory()
+    except Exception:
+        pass
+    try:
+        trim_cn_market_intel_memory()
+    except Exception:
+        pass
+    try:
+        trim_em_memory_cache()
+    except Exception:
+        pass
+    try:
+        trim_engine_transient_caches()
+    except Exception:
+        pass
+    try:
+        trim_conviction_memory_caches()
+    except Exception:
+        pass
+    for tm in target_mkts:
+        try:
+            cache_obj = get_us_universe_cache() if tm == "US" else get_cn_universe_cache()
+            cache_obj.trim_transient_buffers(drop_spots=True)
+        except Exception:
+            pass
+    collected = gc.collect()
+    trimmed = False
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            trimmed = bool(libc.malloc_trim(0))
+        except Exception:
+            trimmed = False
+    return {
+        "market": mkt_arg,
+        "gc_collected": int(collected),
+        "malloc_trimmed": bool(trimmed),
+    }
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -858,6 +924,16 @@ def _build_quant_signals_and_badges(
                 "tip": f"#29 1M/3M/12M复合TSMOM为负（{qs.get('tsmom_composite_pct')}%），已触发防御降权",
             })
 
+    sp_badge = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else None
+    if not is_etf and sp_badge and sp_badge.get("pod_id"):
+        sp_tag = str(sp_badge.get("tactical_tag") or sp_badge.get("pod_label") or sp_badge.get("pod_id")).strip()
+        badges.append({
+            "key": "strategy_pod",
+            "label": f"Pod·{sp_tag}",
+            "tone": "sage",
+            "tip": f"Phase 3B 正交战术算子命中：{sp_badge.get('pod_id')}（{sp_tag}）",
+        })
+
     if qs.get("squeeze_on"):
         badges.append({
             "key": "squeeze",
@@ -876,6 +952,103 @@ def _build_quant_signals_and_badges(
     return qs, badges
 
 
+_CANONICAL_POD_KEYS: dict[str, tuple[str, ...]] = {
+    "US": ("US_PEAD_AVWAP", "US_VCP_PIVOT", "US_CONNORS_MR", "etf_momentum"),
+    "CN": ("CN_LEADER_FIRST_YIN", "CN_FREEZE_SURVIVOR", "CN_20CM_HTF", "CN_LOCK_LEFT_PEAK", "CN_ETF_SQUEEZE_FLOW", "etf_momentum"),
+}
+_PHASE3B_EQUITY_CORE_PODS: dict[str, tuple[str, ...]] = {
+    "US": ("US_PEAD_AVWAP", "US_VCP_PIVOT", "US_CONNORS_MR"),
+    "CN": ("CN_LEADER_FIRST_YIN", "CN_FREEZE_SURVIVOR", "CN_20CM_HTF"),
+}
+
+
+def _extract_card_pod_ids(card: Any) -> set[str]:
+    if not isinstance(card, dict):
+        return set()
+    out: set[str] = set()
+    sp = card.get("strategy_pod")
+    if isinstance(sp, dict):
+        pid = str(sp.get("pod_id") or "").strip()
+        if pid:
+            out.add(pid)
+        for p_item in (sp.get("pod_ids") or []):
+            ps = str(p_item or "").strip()
+            if ps:
+                out.add(ps)
+    direct_pid = str(card.get("pod_id") or "").strip()
+    if direct_pid:
+        out.add(direct_pid)
+    return out
+
+
+def _build_pod_hit_counts(
+    market: str,
+    *,
+    orthogonal_pod_routing: dict[str, Any] | None = None,
+    top_picks: list[dict[str, Any]] | None = None,
+    etf_top_picks: list[dict[str, Any]] | None = None,
+    surfaced_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build explicit Phase 3B per-Pod full-universe & final-seat hit telemetry (`pod_hit_counts`)."""
+    mkt_u = "US" if str(market).upper() == "US" else "CN"
+    tp_list = [x for x in (top_picks or []) if isinstance(x, dict)]
+    etf_list = [x for x in (etf_top_picks or []) if isinstance(x, dict)]
+    seen_surf: set[str] = set()
+    uniq_surf: list[dict[str, Any]] = []
+    for it in (surfaced_items or (tp_list + etf_list)):
+        if not isinstance(it, dict):
+            continue
+        s_u = str(it.get("symbol") or "").upper()
+        if s_u and s_u not in seen_surf:
+            seen_surf.add(s_u)
+            uniq_surf.append(it)
+
+    routing_aud = (orthogonal_pod_routing or {}).get("routing_audit")
+    raw_trig = routing_aud.get("pod_trigger_counts") if isinstance(routing_aud, dict) else {}
+    trig_map: dict[str, int] = (
+        {str(k): int(v or 0) for k, v in raw_trig.items() if str(k).strip()}
+        if isinstance(raw_trig, dict)
+        else {}
+    )
+
+    ordered_pods: list[str] = list(_CANONICAL_POD_KEYS[mkt_u])
+    for extra_k in trig_map:
+        if extra_k not in ordered_pods:
+            ordered_pods.append(extra_k)
+    for card_c in uniq_surf:
+        for c_pid in sorted(_extract_card_pod_ids(card_c)):
+            if c_pid not in ordered_pods:
+                ordered_pods.append(c_pid)
+
+    by_pod: dict[str, dict[str, int]] = {}
+    for pid in ordered_pods:
+        tp_hits = sum(1 for c in tp_list if pid in _extract_card_pod_ids(c))
+        etf_hits = sum(1 for c in etf_list if pid in _extract_card_pod_ids(c))
+        surf_hits = sum(1 for c in uniq_surf if pid in _extract_card_pod_ids(c))
+        univ_hits = max(int(trig_map.get(pid, 0)), surf_hits)
+        by_pod[pid] = {
+            "universe_hits": univ_hits,
+            "top_picks_hits": tp_hits,
+            "etf_top_picks_hits": etf_hits,
+            "surfaced_hits": surf_hits,
+        }
+
+    core_pods = _PHASE3B_EQUITY_CORE_PODS[mkt_u]
+    return {
+        "market": mkt_u,
+        "phase3b_core_pods": {pid: by_pod[pid]["universe_hits"] for pid in core_pods if pid in by_pod},
+        "total_universe_pod_hits": sum(v["universe_hits"] for v in by_pod.values()),
+        "equity_universe_pod_hits": sum(
+            v["universe_hits"]
+            for k, v in by_pod.items()
+            if k not in {"etf_momentum", "CN_ETF_SQUEEZE_FLOW"}
+        ),
+        "top_picks_pod_hits": sum(1 for c in tp_list if _extract_card_pod_ids(c)),
+        "etf_top_picks_pod_hits": sum(1 for c in etf_list if _extract_card_pod_ids(c)),
+        "by_pod": by_pod,
+    }
+
+
 def _build_quant_strategy_summary(
     market: str,
     regime_info: dict[str, Any],
@@ -883,6 +1056,7 @@ def _build_quant_strategy_summary(
     items: list[dict[str, Any]],
     *,
     orthogonal_pod_routing: dict[str, Any] | None = None,
+    pod_hit_counts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Summarize Wave 1-4 strategy fusion telemetry across surfaced picks."""
     det = (regime_info or {}).get("details") or {}
@@ -929,6 +1103,7 @@ def _build_quant_strategy_summary(
             (det.get("cn_sentiment") or {}).get("sentiment_crowded_reason") or ""
         ) if isinstance(det.get("cn_sentiment"), dict) else "",
         "orthogonal_pod_seats": int((orthogonal_pod_routing or {}).get("allocated_seat_count") or 0),
+        "pod_hit_counts": pod_hit_counts,
     }
 
 
@@ -1376,6 +1551,7 @@ def _enrich_pick_item(
         "high_vol_speculative": is_spec_hv,
         "category": category,
         "category_label": CATEGORY_LABELS[category],
+        "pod_id": str((sp_item or {}).get("pod_id") or ""),
         "pod_label": pod_lbl_item,
         "tactical_tag": pod_lbl_item or CATEGORY_LABELS[category],
         "tactic": pod_lbl_item or CATEGORY_LABELS[category],
@@ -1906,17 +2082,6 @@ def _apply_pre_shortlist_regime_and_dual_track(
         ev["osr_vol_thrust"] = osr_pre["vol_thrust"]
         ev["overhead_supply_veto"] = bool(osr_pre["overhead_veto"])
 
-        dt_pre = evaluate_dual_track_profile(
-            ev,
-            market=mkt_u,
-            regime_state=reg_state_now,  # type: ignore[arg-type]
-            rs_pct_rank=rk_val,
-            pool_size=pool_sz,
-        )
-        ev["dual_track"] = dt_pre
-        ev["signal_track"] = dt_pre["assigned_track"]
-        ev["signal_track_label"] = dt_pre["assigned_track_label"]
-        ev["rank_score"] = compute_pick_rank_score(ev)
         cn_sent_level_now = str(sent_d.get("sentiment_level") or ("FREEZE" if reg_det.get("cn_sentiment_freeze") else "NEUTRAL")).upper()
         cn_sent_freeze_now = bool(mkt_u == "CN" and (reg_det.get("cn_sentiment_freeze") or cn_sent_level_now == "FREEZE"))
         pod_hit = evaluate_and_attach_pod_contract(
@@ -1939,14 +2104,50 @@ def _apply_pre_shortlist_regime_and_dual_track(
         if pod_hit is not None:
             pod_meta_map[su] = build_symbol_meta_from_eval_item(ev, mkt_u)
             pod_signals_pool.append(pod_hit)
-            pod_boost = 5.5 if len(pod_hit.pod_ids) > 1 else 3.2
-            ev["rank_score"] = round(min(99.5, float(ev["rank_score"]) + pod_boost), 2)
             if any(pid in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} for pid in pod_hit.pod_ids):
                 ev["freeze_survivor_active"] = True
-                if isinstance(dt_pre, dict) and not dt_pre.get("turnaround_watch_only"):
-                    dt_pre["track_b_eligible"] = True
-                    dt_pre["freeze_survivor_pod"] = True
-                    dt_pre["track_b_score"] = round(min(100.0, float(dt_pre.get("track_b_score") or 60.0) + 9.5), 2)
+            tp_ev = ev.get("trade_plan")
+            if isinstance(tp_ev, dict) and pod_hit.in_buy_zone:
+                px_pod = float(tp_ev.get("price") or pod_hit.last_close or 0.0)
+                cur_stop_pod = float(tp_ev.get("stop_loss") or 0.0)
+                pod_stop_px = float(pod_hit.exit_contract.stop_price or 0.0)
+                if px_pod > 0.0 and 0.0 < pod_stop_px < px_pod:
+                    pod_risk_frac = (px_pod - pod_stop_px) / px_pod
+                    if 0.006 <= pod_risk_frac <= 0.085 and (cur_stop_pod <= 0.0 or pod_stop_px > cur_stop_pod):
+                        nd_tp = 3 if bool(track_pre["is_etf"]) and mkt_u == "CN" else 2
+                        new_stop_r = round(pod_stop_px, nd_tp)
+                        if new_stop_r < px_pod:
+                            tp_ev["stop_loss"] = new_stop_r
+                            tp_ev["stop_pct_from_now"] = round(-pod_risk_frac * 100.0, 2)
+                            tp_ev["stop_loss_anchor_label"] = f"{pod_hit.tactical_tag}契约止损"
+                            b_lo_cur = float(tp_ev.get("ideal_buy_low") or px_pod)
+                            b_hi_cur = float(tp_ev.get("ideal_buy_high") or px_pod)
+                            if b_lo_cur <= new_stop_r:
+                                safe_lo = round(max(new_stop_r + (0.002 if nd_tp == 3 else 0.02), px_pod * (1.0 - min(0.025, pod_risk_frac * 0.55))), nd_tp)
+                                tp_ev["ideal_buy_low"] = min(safe_lo, round(px_pod, nd_tp))
+                                tp_ev["ideal_buy_high"] = max(round(b_hi_cur, nd_tp), tp_ev["ideal_buy_low"])
+
+        dt_pre = evaluate_dual_track_profile(
+            ev,
+            market=mkt_u,
+            regime_state=reg_state_now,  # type: ignore[arg-type]
+            rs_pct_rank=rk_val,
+            pool_size=pool_sz,
+        )
+        if pod_hit is not None and ev.get("freeze_survivor_active") and isinstance(dt_pre, dict) and not dt_pre.get("turnaround_watch_only"):
+            dt_pre["track_b_eligible"] = True
+            dt_pre["freeze_survivor_pod"] = True
+            dt_pre["track_b_score"] = round(min(100.0, max(float(dt_pre.get("track_b_score") or 60.0), 68.0) + 6.5), 2)
+            if not dt_pre.get("track_a_eligible"):
+                dt_pre["assigned_track"] = "PULLBACK_DIP"
+                dt_pre["assigned_track_label"] = "左侧低吸/回踩轨"
+        ev["dual_track"] = dt_pre
+        ev["signal_track"] = dt_pre["assigned_track"]
+        ev["signal_track_label"] = dt_pre["assigned_track_label"]
+        ev["rank_score"] = compute_pick_rank_score(ev)
+        if pod_hit is not None:
+            pod_boost = 5.5 if len(pod_hit.pod_ids) > 1 else 3.5
+            ev["rank_score"] = round(min(99.5, float(ev["rank_score"]) + pod_boost), 2)
 
         veto_e = ev.get("veto") if isinstance(ev.get("veto"), dict) else {}
         is_eq = not bool(track_pre["is_etf"])
@@ -3613,11 +3814,14 @@ def _persist_live_cache_async(market: str, updates: list[tuple[str, pd.DataFrame
         return
 
     def _writer() -> None:
-        for sym, df in updates:
-            try:
-                _write_live_cache(market, sym, df)
-            except Exception:
-                pass
+        try:
+            for sym, df in updates:
+                try:
+                    _write_live_cache(market, sym, df)
+                except Exception:
+                    pass
+        finally:
+            updates.clear()
 
     threading.Thread(
         target=_writer,
@@ -3859,12 +4063,15 @@ def _load_universe_fast_for_rebalance(
                         on_progress("fetching_live", min(live_updated + live_failed, total_syms), total_syms)
 
     # Refresh in-memory warm cache with latest frames and flush changed CSVs asynchronously
-    tail_lim = 320
+    _persist_live_cache_async(mkt_u, list(disk_updates))
+    disk_updates.clear()
+    tail_lim = 265
     with cache._lock:
-        for s_k, df_k in frames.items():
-            cache.frames[s_k] = df_k.tail(tail_lim).reset_index(drop=True) if len(df_k) > tail_lim else df_k
+        for s_k, df_k in list(frames.items()):
+            trimmed_df = df_k.tail(tail_lim).reset_index(drop=True) if len(df_k) > tail_lim else df_k
+            cache.frames[s_k] = trimmed_df
+            frames[s_k] = trimmed_df
         cache.meta_map.update(meta_map)
-    _persist_live_cache_async(mkt_u, disk_updates)
 
     latest_dates = [str(df["date_str"].iloc[-1])[:10] for df in frames.values() if not df.empty and "date_str" in df.columns]
     latest_date = max(latest_dates) if latest_dates else "DATA_PENDING"
@@ -3897,13 +4104,18 @@ def _run_daily_picks_locked(
 ) -> dict[str, Any]:
     _on_progress = on_progress
     t_rebal_start = time.monotonic()
+    preloaded_univ: tuple[dict[str, pd.DataFrame], dict[str, dict[str, Any]], dict[str, Any]] | None = None
+    frames: dict[str, pd.DataFrame] = {}
+    all_evaluated: list[dict[str, Any]] = []
+    meta_map: dict[str, dict[str, Any]] = {}
+    shortlist_map: dict[str, dict[str, Any]] = {}
+    enriched_map: dict[str, dict[str, Any]] = {}
 
     try:
         cn_weather: dict[str, Any] = {}
         cn_l0_thermometer: dict[str, Any] = {}
         extra_macro: dict[str, Any] | None = None
         prefetched_rot: dict[str, Any] | None = None
-        preloaded_univ: tuple[dict[str, pd.DataFrame], dict[str, dict[str, Any]], dict[str, Any]] | None = None
 
         # Stage 1: Parallelize warm-RAM universe spot load + market weather + L0 full-market thermometer + session rotation
         if live:
@@ -4143,17 +4355,27 @@ def _run_daily_picks_locked(
                 if psym and psym not in prev_inc_syms_seen and psym in eval_by_sym_all:
                     prev_inc_syms_seen.add(psym)
                     prev_incumbent_raw.append(eval_by_sym_all[psym])
-        pod_shortlist = [
+        pod_eq_shortlist = [
             x for x in all_evaluated
             if isinstance(x.get("strategy_pod"), dict)
+            and not x.get("is_etf", False)
+            and x.get("asset_class") != "etf"
             and not x.get("leveraged", False)
             and not (x.get("veto") or {}).get("blacklist_veto")
         ]
-        pod_shortlist.sort(key=lambda x: float(x.get("rank_score") or 0.0), reverse=True)
-        shortlist_map: dict[str, dict[str, Any]] = {}
+        pod_eq_shortlist.sort(key=lambda x: float(x.get("rank_score") or 0.0), reverse=True)
+        pod_etf_shortlist = [
+            x for x in all_evaluated
+            if isinstance(x.get("strategy_pod"), dict)
+            and (x.get("is_etf", False) or x.get("asset_class") == "etf")
+            and not x.get("leveraged", False)
+        ]
+        pod_etf_shortlist.sort(key=lambda x: float(x.get("rank_score") or 0.0), reverse=True)
+        shortlist_map = {}
         for bucket in (
             prev_incumbent_raw,
-            pod_shortlist[:16],
+            pod_eq_shortlist[:16],
+            pod_etf_shortlist[:6],
             rotation_breakouts,
             mainline_leaders,
             raw.get("top_picks", []),
@@ -4234,17 +4456,6 @@ def _run_daily_picks_locked(
                             if old_it.get(_vk) is not None:
                                 re_eval[_vk] = old_it[_vk]
                         reg_st_r = str((raw.get("regime") or {}).get("regime_state") or "NEUTRAL").upper()
-                        dt_re = evaluate_dual_track_profile(
-                            re_eval,
-                            market="CN",
-                            regime_state=reg_st_r,  # type: ignore[arg-type]
-                            rs_pct_rank=re_eval.get("full_universe_rs_pct_rank") or re_eval.get("rs_pct_rank"),
-                            pool_size=len(all_evaluated),
-                        )
-                        re_eval["dual_track"] = dt_re
-                        re_eval["signal_track"] = dt_re["assigned_track"]
-                        re_eval["signal_track_label"] = dt_re["assigned_track_label"]
-                        re_eval["rank_score"] = compute_pick_rank_score(re_eval)
                         stale_reg_det = (raw.get("regime") or {}).get("details") or {}
                         stale_sent_d = stale_reg_det.get("cn_sentiment") if isinstance(stale_reg_det.get("cn_sentiment"), dict) else {}
                         stale_crowded = bool(stale_reg_det.get("cn_sentiment_crowded"))
@@ -4260,8 +4471,21 @@ def _run_daily_picks_locked(
                             sentiment_level=stale_sent_lvl,
                             sentiment_freeze=stale_freeze,
                         )
+                        if pod_re is not None and any(pid in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} for pid in pod_re.pod_ids):
+                            re_eval["freeze_survivor_active"] = True
+                        dt_re = evaluate_dual_track_profile(
+                            re_eval,
+                            market="CN",
+                            regime_state=reg_st_r,  # type: ignore[arg-type]
+                            rs_pct_rank=re_eval.get("full_universe_rs_pct_rank") or re_eval.get("rs_pct_rank"),
+                            pool_size=len(all_evaluated),
+                        )
+                        re_eval["dual_track"] = dt_re
+                        re_eval["signal_track"] = dt_re["assigned_track"]
+                        re_eval["signal_track_label"] = dt_re["assigned_track_label"]
+                        re_eval["rank_score"] = compute_pick_rank_score(re_eval)
                         if pod_re is not None:
-                            re_eval["rank_score"] = round(min(99.5, float(re_eval["rank_score"]) + (5.5 if len(pod_re.pod_ids) > 1 else 3.2)), 2)
+                            re_eval["rank_score"] = round(min(99.5, float(re_eval["rank_score"]) + (5.5 if len(pod_re.pod_ids) > 1 else 3.5)), 2)
                         return norm_s, df_1d, re_eval
                     except Exception:
                         return None
@@ -4841,12 +5065,21 @@ def _run_daily_picks_locked(
         ]
         ranked_mainlines = sorted(mainlines.values(), key=lambda x: x["score"], reverse=True)
         ab_count = sum(1 for x in enriched_map.values() if x.get("conviction_tier") in ("A", "B") and x.get("category") != "avoid")
+        surfaced_for_telemetry = top_picks + tech_top_picks + etf_top_picks + pullback_watch
+        pod_hit_counts = _build_pod_hit_counts(
+            mkt,
+            orthogonal_pod_routing=raw.get("orthogonal_pod_routing"),
+            top_picks=top_picks,
+            etf_top_picks=etf_top_picks,
+            surfaced_items=surfaced_for_telemetry,
+        )
         quant_strategy_summary = _build_quant_strategy_summary(
             mkt,
             raw["regime"],
             portfolio_meta,
-            top_picks + tech_top_picks + etf_top_picks + pullback_watch,
+            surfaced_for_telemetry,
             orthogonal_pod_routing=raw.get("orthogonal_pod_routing"),
+            pod_hit_counts=pod_hit_counts,
         )
 
         inc_src_snap = prev_snapshot if mkt == "CN" else prev_day_snapshot
@@ -4896,6 +5129,7 @@ def _run_daily_picks_locked(
                 "cn_national_team": cn_nt_summary if mkt == "CN" else None,
                 "cn_dual_track": cn_dual_meta if mkt == "CN" else None,
                 "orthogonal_pod_routing": raw.get("orthogonal_pod_routing"),
+                "pod_hit_counts": pod_hit_counts,
                 "cn_tape_reasoning": (
                     build_cn_tape_reasoning(
                         regime=raw["regime"],
@@ -4978,6 +5212,13 @@ def _run_daily_picks_locked(
         _set_progress(mkt, "error", 0, 0, running=False, error=str(exc), mode="rebalance")
         raise
     finally:
+        preloaded_univ = None
+        frames.clear()
+        all_evaluated.clear()
+        meta_map.clear()
+        shortlist_map.clear()
+        enriched_map.clear()
+        release_rebalance_memory(mkt)
         with _PICKS_LOCK:
             _RUN_IN_PROGRESS[mkt] = False
 
@@ -5797,6 +6038,7 @@ def _run_intraday_radar_scan_locked(
         _set_progress(mkt, "error", 0, 0, running=False, error=str(exc), mode="radar")
         raise
     finally:
+        release_rebalance_memory(mkt)
         with _PICKS_LOCK:
             _RUN_IN_PROGRESS[mkt] = False
 

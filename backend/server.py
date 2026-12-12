@@ -344,6 +344,7 @@ def settle_cn_post_close_snapshot_if_needed() -> bool:
 
     if not _CN_EOD_SETTLE_LOCK.acquire(blocking=False):
         return False
+    settled_ran = False
     try:
         if is_market_live_intraday("CN").get("is_intraday"):
             return False
@@ -368,6 +369,7 @@ def settle_cn_post_close_snapshot_if_needed() -> bool:
                     if s_u not in syms:
                         syms.append(s_u)
         eod_map: dict[str, dict[str, Any]] = {}
+        settled_ran = True
         for s_u in syms[:24]:
             try:
                 res = harmonize_stock_response(analyze_stock(s_u, force_refresh=False, now_dt=now_cn), now_dt=now_cn)
@@ -413,6 +415,11 @@ def settle_cn_post_close_snapshot_if_needed() -> bool:
     except Exception:
         return False
     finally:
+        if settled_ran:
+            try:
+                release_rebalance_memory("CN")
+            except Exception:
+                pass
         _CN_EOD_SETTLE_LOCK.release()
 
 from backend.picks_engine import (  # noqa: E402
@@ -421,6 +428,7 @@ from backend.picks_engine import (  # noqa: E402
     get_picks_payload,
     get_picks_run_status,
     load_schedule_config,
+    release_rebalance_memory,
     run_daily_picks,
     run_intraday_radar_scan,
     save_schedule_config,
@@ -1299,10 +1307,12 @@ def main() -> None:
         get_cn_universe_cache().ensure_warm(force=False)
         expand_warm_universe_cache("CN", allow_network=True, hydrate_missing_frames=True)
         settle_cn_post_close_snapshot_if_needed()
+        release_rebalance_memory("CN")
 
     def _warm_us_and_expand() -> None:
         get_us_universe_cache().ensure_warm(force=False)
         expand_warm_universe_cache("US", allow_network=True, hydrate_missing_frames=True)
+        release_rebalance_memory("US")
 
     _warm_timer = threading.Timer(18.0, _warm_cn_and_settle)
     _warm_timer.daemon = True

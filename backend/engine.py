@@ -514,6 +514,9 @@ def _get_cached_series(symbol: str, force: bool = False) -> pd.DataFrame:
     _, _, df, _, _ = fetch_single_stock_live(symbol)
     if df is not None and not df.empty:
         with _CACHE_LOCK:
+            if len(_BENCH_CACHE) >= 12 and symbol not in _BENCH_CACHE:
+                for old_k in list(_BENCH_CACHE.keys())[:-11]:
+                    _BENCH_CACHE.pop(old_k, None)
             _BENCH_CACHE[symbol] = (time.monotonic(), df)
         return df
     return pd.DataFrame()
@@ -544,6 +547,9 @@ def _get_cached_profile(market: str, sym: str, asset_class: str, force: bool = F
             return hit[1]
     prof = fetch_market_profile_and_ownership(market, sym, asset_class)
     with _CACHE_LOCK:
+        if len(_PROFILE_CACHE) >= 48 and key not in _PROFILE_CACHE:
+            for old_k in list(_PROFILE_CACHE.keys())[:-47]:
+                _PROFILE_CACHE.pop(old_k, None)
         _PROFILE_CACHE[key] = (time.monotonic(), prof)
     return prof
 
@@ -557,8 +563,25 @@ def _get_cached_news(market: str, sym: str, name: str, force: bool = False) -> d
             return hit[1]
     news = fetch_stock_news(market, sym, name)
     with _CACHE_LOCK:
+        if len(_NEWS_CACHE) >= 48 and key not in _NEWS_CACHE:
+            for old_k in list(_NEWS_CACHE.keys())[:-47]:
+                _NEWS_CACHE.pop(old_k, None)
         _NEWS_CACHE[key] = (time.monotonic(), news)
     return news
+
+
+def trim_engine_transient_caches() -> None:
+    """Bound single-stock/news/profile/benchmark caches after full-market rebalance runs."""
+    with _CACHE_LOCK:
+        for bucket, cap in (
+            (_STOCK_CACHE, 24),
+            (_NEWS_CACHE, 36),
+            (_PROFILE_CACHE, 36),
+            (_BENCH_CACHE, 10),
+        ):
+            if len(bucket) > cap:
+                for old_k in list(bucket.keys())[:-cap]:
+                    bucket.pop(old_k, None)
 
 
 def _load_disk_watchlist_cache() -> None:
@@ -3626,6 +3649,9 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         )
 
         with _CACHE_LOCK:
+            if len(_STOCK_CACHE) >= 32 and cache_key not in _STOCK_CACHE:
+                for old_k in list(_STOCK_CACHE.keys())[:-31]:
+                    _STOCK_CACHE.pop(old_k, None)
             _STOCK_CACHE[cache_key] = (time.monotonic(), payload)
         if diag["is_watchlist"]:
             _IO_POOL.submit(_save_disk_watchlist_cache_entry, cache_key, payload)

@@ -83,7 +83,7 @@ REGIME_SHORT_CN: dict[str, str] = {
 US_PULSE_INTERVAL_SEC = 120.0
 US_PULSE_TTL_SEC = 90.0
 US_RADAR_INTERVAL_SEC = 600.0
-US_CACHE_TAIL_BARS = 320
+US_CACHE_TAIL_BARS = 265
 
 _HTTP_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
@@ -843,6 +843,15 @@ class USUniverseWarmCache:
             self.rrg_by_etf = dict(rrg_map)
             self.rrg_ts = time.monotonic()
         return rrg_map
+
+    def trim_transient_buffers(self, *, drop_spots: bool = False) -> None:
+        """Trim excess OHLCV tail rows (>265 bars) and optional stale spot maps to curb Anon RSS."""
+        with self._lock:
+            for sym_k, df_k in list(self.frames.items()):
+                if isinstance(df_k, pd.DataFrame) and len(df_k) > US_CACHE_TAIL_BARS:
+                    self.frames[sym_k] = df_k.tail(US_CACHE_TAIL_BARS).reset_index(drop=True)
+            if drop_spots or (self.last_spot_map and (time.monotonic() - self.last_spot_ts) > 120.0):
+                self.last_spot_map.clear()
 
 
 _US_CACHE = USUniverseWarmCache()

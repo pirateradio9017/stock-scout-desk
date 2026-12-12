@@ -2551,3 +2551,11 @@ def get_cn_l1_pool_audit_snapshot(cache_dir: Path | None = None) -> dict[str, An
         "sector_capped_count": sec_cap,
         "trade_date": str(disk_audit.get("trade_date") or getattr(cache, "loaded_trade_day", "") or ""),
     }
+
+
+def trim_universe_pool_memory() -> None:
+    """Release transient L0/L1 expansion payload dictionaries from RAM (disk caches remain intact)."""
+    with _POOL_LOCK:
+        _POOL_MEM_CACHE.clear()
+    with _DYN_UNIV_LOCK:
+        _DYN_UNIV_MEM.clear()

@@ -39,6 +39,20 @@ _MARGIN_TTL_SEC = 21600.0
 _NOTICE_MEM: dict[str, tuple[float, dict[str, Any]]] = {}
 _NOTICE_TTL_SEC = 1800.0
 
+
+def trim_cn_market_intel_memory() -> None:
+    """Release bulk unlock/forecast maps & bound per-symbol notice cache after rebalance completion."""
+    global _UNLOCK_MEM, _FORECAST_MEM
+    with _LOCK:
+        _UNLOCK_MEM = None
+        _FORECAST_MEM = None
+        if len(_PREV_TURNOVER_MEM) > 4:
+            for k_old in list(_PREV_TURNOVER_MEM.keys())[:-4]:
+                _PREV_TURNOVER_MEM.pop(k_old, None)
+        if len(_NOTICE_MEM) > 48:
+            for k_old in list(_NOTICE_MEM.keys())[:-48]:
+                _NOTICE_MEM.pop(k_old, None)
+
 _NEG_NOTICE_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("立案调查", "severe"),
     ("行政处罚", "severe"),

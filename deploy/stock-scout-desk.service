@@ -10,6 +10,7 @@ Group=stockdesk
 SupplementaryGroups=stockdesk
 WorkingDirectory=/opt/stock-scout-desk
 Environment=SCOUT_DEPLOY_MODE=cloud
+Environment=MALLOC_ARENA_MAX=2
 Environment=TQDM_DISABLE=1
 Environment=XDG_CACHE_HOME=/tmp/stockscout-cache
 EnvironmentFile=/opt/stock-scout-desk/.env

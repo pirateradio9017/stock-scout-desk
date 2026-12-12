@@ -89,14 +89,14 @@ def summarize_pick_card(card):
     if not isinstance(card, dict):
         return {}
     sp = card.get("strategy_pod") if isinstance(card.get("strategy_pod"), dict) else {}
-    pod_id = sp.get("pod_id") or ""
+    pod_id = sp.get("pod_id") or card.get("pod_id") or ""
     tactic = (
-        sp.get("pod_label")
-        or sp.get("tactical_tag")
-        or card.get("pod_label")
-        or card.get("tactic")
+        card.get("tactic")
         or card.get("tactical_tag")
         or card.get("category_label")
+        or sp.get("pod_label")
+        or sp.get("tactical_tag")
+        or card.get("pod_label")
         or ""
     )
     track = card.get("asset_track") or ("ETF" if (card.get("is_etf") or card.get("asset_class") == "etf") else "EQUITY")
@@ -133,6 +133,13 @@ def summarize_snapshot_file(p):
     reg = obj.get("regime") if isinstance(obj.get("regime"), dict) else {}
     cov = obj.get("coverage") if isinstance(obj.get("coverage"), dict) else {}
     l1_aud = obj.get("l1_pool_audit") if isinstance(obj.get("l1_pool_audit"), dict) else None
+    qss = obj.get("quant_strategy_summary") if isinstance(obj.get("quant_strategy_summary"), dict) else {}
+    opr = obj.get("orthogonal_pod_routing") if isinstance(obj.get("orthogonal_pod_routing"), dict) else {}
+    pod_hits = (
+        obj.get("pod_hit_counts")
+        or qss.get("pod_hit_counts")
+        or ((opr.get("routing_audit") or {}).get("pod_trigger_counts") if isinstance(opr.get("routing_audit"), dict) else None)
+    )
     return {
         "date": obj.get("date"),
         "generated_at": obj.get("generated_at"),
@@ -145,6 +152,7 @@ def summarize_snapshot_file(p):
             "latest_date": cov.get("latest_date"),
         },
         "l1_pool_audit": l1_aud,
+        "pod_hit_counts": pod_hits,
         "top_picks": [summarize_pick_card(x) for x in (obj.get("top_picks") or [])],
         "etf_top_picks": [summarize_pick_card(x) for x in (obj.get("etf_top_picks") or [])],
     }
@@ -401,14 +409,14 @@ def _summarize_state_card(card: Any) -> dict[str, Any]:
     if not isinstance(card, dict):
         return {}
     sp = card.get("strategy_pod") if isinstance(card.get("strategy_pod"), dict) else {}
-    pod_id = str(sp.get("pod_id") or "")
+    pod_id = str(sp.get("pod_id") or card.get("pod_id") or "")
     tactic = str(
-        sp.get("pod_label")
-        or sp.get("tactical_tag")
-        or card.get("pod_label")
-        or card.get("tactic")
+        card.get("tactic")
         or card.get("tactical_tag")
         or card.get("category_label")
+        or sp.get("pod_label")
+        or sp.get("tactical_tag")
+        or card.get("pod_label")
         or ""
     )
     is_etf = bool(card.get("is_etf") or card.get("asset_class") == "etf")
@@ -438,6 +446,13 @@ def _extract_market_summary_from_api_state(mkt_block: Any) -> dict[str, Any] | N
         return None
     reg = snap.get("regime") if isinstance(snap.get("regime"), dict) else {}
     cov = snap.get("coverage") if isinstance(snap.get("coverage"), dict) else {}
+    qss = snap.get("quant_strategy_summary") if isinstance(snap.get("quant_strategy_summary"), dict) else {}
+    opr = snap.get("orthogonal_pod_routing") if isinstance(snap.get("orthogonal_pod_routing"), dict) else {}
+    pod_hits = (
+        snap.get("pod_hit_counts")
+        or qss.get("pod_hit_counts")
+        or ((opr.get("routing_audit") or {}).get("pod_trigger_counts") if isinstance(opr.get("routing_audit"), dict) else None)
+    )
     return {
         "date": snap.get("date"),
         "generated_at": snap.get("generated_at"),
@@ -450,6 +465,7 @@ def _extract_market_summary_from_api_state(mkt_block: Any) -> dict[str, Any] | N
             "latest_date": cov.get("latest_date"),
         },
         "l1_pool_audit": snap.get("l1_pool_audit"),
+        "pod_hit_counts": pod_hits,
         "top_picks": [_summarize_state_card(x) for x in (snap.get("top_picks") or [])],
         "etf_top_picks": [_summarize_state_card(x) for x in (snap.get("etf_top_picks") or [])],
     }
@@ -644,6 +660,9 @@ def build_audit_markdown(
         if mkt_lbl == "CN":
             l1_aud = summ.get("l1_pool_audit") or cn_ttl_disk
             lines.append(f"- **CN L1 Dynamic Pool & TTL Audit**: `{json.dumps(l1_aud, ensure_ascii=False)}`")
+        lines.append(
+            f"- **Phase 3B Pod Hit Telemetry (`pod_hit_counts`)**: `{json.dumps(summ.get('pod_hit_counts') or {}, ensure_ascii=False)}`"
+        )
         lines.append("")
         lines.append(f"#### {mkt_lbl} `top_picks` ({len(summ.get('top_picks') or [])})")
         lines.extend(_render_picks_table(summ.get("top_picks") or []))
