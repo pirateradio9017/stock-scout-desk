@@ -119,6 +119,7 @@ from backend.conviction_engine import (  # noqa: E402
     is_sharp_drop_gated,
     is_single_day_chase_gated,
     is_supply_fade_gated,
+    is_tactical_pullback_reclaim_wait,
     load_cn_cluster_pe_cache,
     reconcile_action_with_conviction,
     resolve_symbol_mainline,
@@ -3660,6 +3661,7 @@ def analyze_stock(
             is_etf=is_etf_flag,
         )
         net_rr = rr_pack["effective_rr"] if rr_pack["effective_rr"] is not None else rr_pack["net_rr_market"]
+        diag["net_rr_pullback"] = rr_pack["net_rr_pullback"]
         cost_bps = float(rr_pack["est_cost_bps"])
         rr_missing_reason = rr_pack["missing_reason"]
 
@@ -3704,6 +3706,11 @@ def analyze_stock(
         sharp_drop_flag = is_sharp_drop_gated(diag)
         single_day_chase_flag = is_single_day_chase_gated(diag, market)
         multi_day_chase_flag = is_multi_day_chase_gated(diag, market)
+        tactical_pb_wait_single = bool(
+            single_day_chase_flag
+            and not multi_day_chase_flag
+            and is_tactical_pullback_reclaim_wait(diag, market, net_rr=net_rr)
+        )
         cn_ev_severe_flag, _ = is_cn_event_severe_gated(diag)
         cn_tail_spike_flag = is_cn_tail_spike_gated(diag)
         ev_g_s = diag.get("event_gate") if isinstance(diag.get("event_gate"), dict) else {}
@@ -3732,6 +3739,7 @@ def analyze_stock(
             cn_ev_severe=cn_ev_severe_flag,
             net_rr=net_rr,
             pos_pct=None,
+            tactical_pullback_wait=tactical_pb_wait_single,
         )
         pos_pct, pos_label, pos_tone = compute_single_stock_position_guide(
             market,
@@ -3769,6 +3777,7 @@ def analyze_stock(
             cn_ev_severe=cn_ev_severe_flag,
             net_rr=net_rr,
             pos_pct=pos_pct,
+            tactical_pullback_wait=tactical_pb_wait_single,
         )
         diag["action_label"] = ACTION_LABELS.get(diag["action"], diag["action"])
         # Harmonize conviction_label against final action (never co-render WAIT_PULLBACK + 真金白银击球!)
@@ -3925,7 +3934,17 @@ def analyze_stock(
             asset_class=str(meta.get("asset_class") or "equity"),
             leveraged=bool(meta.get("leveraged", False)),
             hard_veto=bool((diag.get("veto") or {}).get("blacklist_veto") or (diag.get("veto") or {}).get("ice_veto") or category == "avoid"),
-            gated_wait=bool(overheat_flag or supply_fade_flag or sharp_drop_flag or single_day_chase_flag or multi_day_chase_flag or cn_ev_severe_flag or cn_tail_spike_flag or imminent_2d),
+            gated_wait=bool(
+                overheat_flag
+                or supply_fade_flag
+                or sharp_drop_flag
+                or (single_day_chase_flag and not tactical_pb_wait_single)
+                or multi_day_chase_flag
+                or cn_ev_severe_flag
+                or cn_tail_spike_flag
+                or imminent_2d
+            ),
+            force_wait_pullback=tactical_pb_wait_single,
             breakout_vol_ok=bool(diag["action"] == "BUY_BREAKOUT"),
             is_intraday=is_intraday_live_bar,
             extra_resistance_notes=list(diag.get("core_resistance_notes") or []),

@@ -1420,6 +1420,8 @@ def eval_cn_freeze_survivor(
             "price_pos_60d": round(price_pos_60d, 3),
             "ret_60d_pct": round(ret_60d_pct, 2),
             "swept_and_reclaimed": bool(sweep_cn["swept_and_reclaimed"]),
+            "above_ma60_95": bool(np.isfinite(ma60[-1]) and last_c >= float(ma60[-1]) * 0.95),
+            "above_ema50": bool(np.isfinite(ema50[-1]) and last_c >= float(ema50[-1])),
             "sentiment_level": sent_lvl,
             "regime_state": meta.regime_state,
         },
@@ -2566,6 +2568,31 @@ def reconcile_pod_exit_with_trade_plan(ev: dict[str, Any], market: str) -> None:
             tp["stop_pct_from_now"] = round(max(0.0, (px - struct_stop) / px * 100.0), 2)
             ec_cp["stop_price"] = struct_stop if abs(pod_stop_r - struct_stop) <= 0.01 else pod_stop_r
             ec_cp["stop_hierarchy"] = "UNIFIED_EQUAL"
+
+    is_etf_ev = bool(ev.get("is_etf")) or str(ev.get("asset_class") or "equity").strip().lower() == "etf"
+    osr_raw = ev.get("osr")
+    osr_ok = True
+    if osr_raw is not None and not isinstance(osr_raw, bool):
+        try:
+            osr_ok = float(osr_raw) < 0.85
+        except (TypeError, ValueError):
+            osr_ok = True
+    eff_stop = float(tp.get("stop_loss") or 0.0)
+    if (
+        not is_etf_ev
+        and bool(sp_cp.get("pod_id"))
+        and not bool(ev.get("overhead_supply_veto"))
+        and osr_ok
+        and 0.0 < eff_stop < px
+    ):
+        buy_mid = 0.5 * (float(tp.get("ideal_buy_low") or px) + float(tp.get("ideal_buy_high") or px))
+        old_t1 = float(tp.get("target_1") or 0.0)
+        old_t2 = float(tp.get("target_2") or 0.0)
+        risk_unit = max(px - eff_stop, px * 0.022)
+        if old_t1 <= px or (old_t1 - buy_mid) < 1.45 * max(buy_mid - eff_stop, px * 0.02):
+            ref_mid = max(buy_mid, px - 0.25 * risk_unit)
+            tp["target_1"] = round(max(old_t1, ref_mid + 1.65 * risk_unit), nd)
+            tp["target_2"] = round(max(old_t2, float(tp["target_1"]) * 1.03, ref_mid + 2.60 * risk_unit), nd)
 
     sp_cp["exit_contract"] = ec_cp
     ev["strategy_pod"] = sp_cp

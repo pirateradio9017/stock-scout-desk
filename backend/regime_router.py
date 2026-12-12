@@ -651,14 +651,16 @@ def evaluate_dual_track_profile(
     has_clean_tactical_pod = bool(
         (not is_etf_f)
         and (freeze_survivor_pod or us_risk_off_tactical_pod or cn_tactical_pullback_pod)
-        and (osr_val is None or osr_val < 0.60)
+        and not bool(item.get("overhead_supply_veto"))
+        and (osr_val is None or osr_val < 0.85)
+        and item.get("critique_passed") is not False
         and stage_code != "STAGE_4_DOWNTREND"
     )
     turnaround_watch_only = bool(
         (not is_etf_f)
         and (
             (roe_pct is not None and roe_pct < 0.0)
-            or (osr_val is not None and osr_val >= 0.60 and overhang_pct >= 50.0)
+            or (not has_clean_tactical_pod and osr_val is not None and osr_val >= 0.60 and overhang_pct >= 50.0)
             or (not has_clean_tactical_pod and overhang_pct >= 50.0)
         )
     )
@@ -761,6 +763,7 @@ def route_dual_track_portfolio(
     max_picks: int = 10,
     max_etf_seats: int = 2,
     pod_quotas: Mapping[str, Mapping[str, Any]] | None = None,
+    upstream_pod_funnel: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Route top portfolio seats strictly by Market Regime quotas (`RISK_ON` 70/30, `NEUTRAL` 40/60, `RISK_OFF` 0~10/90+)
     with default ETF seat guardrail (`max_etf_seats=2`) and Bayesian Tactical Pod Dynamic Quota Pass (CN + US)."""
@@ -1056,8 +1059,14 @@ def route_dual_track_portfolio(
             if x.get("conviction_tier") not in {"A", "B", None}:
                 continue
             osr_x = _sf(x.get("osr"))
-            if osr_x is not None and osr_x >= 0.60:
-                continue
+            if score_field == "track_a_score":
+                if osr_x is not None and osr_x >= 0.60:
+                    continue
+            else:
+                if bool(x.get("overhead_supply_veto")) or x.get("critique_passed") is False:
+                    continue
+                if osr_x is not None and osr_x >= 0.85:
+                    continue
             if (x.get("event_gate") or {}).get("gate_action") == "HARD_VETO":
                 continue
             if _is_unexecutable(x, sizing_on) != 0:
@@ -1075,6 +1084,7 @@ def route_dual_track_portfolio(
 
         out_p.sort(
             key=lambda x: (
+                bool((_sf(x.get("osr")) or 0.0) >= 0.60),
                 _resolve_pod_quota(_cand_primary_pod_id(x))["quota_action"] != "EXPANDED",
                 -float(x["dual_track"].get(score_field) or 0.0),
                 -float(x.get("conviction_score") or 0.0),
@@ -1116,6 +1126,8 @@ def route_dual_track_portfolio(
     computed_pod_floor = 0
     a_filled = 0
     b_filled = 0
+    regime_allowed_pods: set[str] = set()
+    qual_pod_syms: set[str] = set()
 
     if state == "RISK_ON":
         ro_pods = (
@@ -1123,6 +1135,7 @@ def route_dual_track_portfolio(
             if mkt == "CN"
             else {"US_PEAD_AVWAP", "US_VCP_PIVOT", "US_CONNORS_MR"}
         )
+        regime_allowed_pods = set(ro_pods)
         qual_a_pods = _build_qualified_tactical_pod_pool(
             track_a_pool,
             ro_pods,
@@ -1135,6 +1148,11 @@ def route_dual_track_portfolio(
             sizing_on=sizing_enabled_b,
             score_field="track_b_score",
         )
+        qual_pod_syms = {
+            str(x.get("symbol") or "").upper()
+            for x in (qual_a_pods + qual_b_pods)
+            if x.get("symbol")
+        }
         computed_pod_floor = _compute_elastic_pod_floor(
             qual_a_pods + [x for x in qual_b_pods if x["symbol"] not in {y["symbol"] for y in qual_a_pods}],
             base_floor=2,
@@ -1223,12 +1241,21 @@ def route_dual_track_portfolio(
             if mkt == "CN"
             else {"US_CONNORS_MR", "US_PEAD_AVWAP"}
         )
+        regime_allowed_pods = set(neu_b_pods)
+        pre_picked_pod_syms = {
+            str(x.get("symbol") or "").upper()
+            for x in selected
+            if not _is_cand_etf(x) and bool(set(_cand_pod_ids(x)) & neu_b_pods)
+        }
         tb_pod_pool = _build_qualified_tactical_pod_pool(
             track_b_pool,
             neu_b_pods,
             sizing_on=sizing_enabled_b,
             score_field="track_b_score",
         )
+        qual_pod_syms = pre_picked_pod_syms | {
+            str(x.get("symbol") or "").upper() for x in tb_pod_pool if x.get("symbol")
+        }
         computed_pod_floor = _compute_elastic_pod_floor(
             tb_pod_pool,
             base_floor=2,
@@ -1278,12 +1305,14 @@ def route_dual_track_portfolio(
             if mkt == "CN"
             else {"US_CONNORS_MR", "US_PEAD_AVWAP"}
         )
+        regime_allowed_pods = set(roff_pods)
         roff_pod_pool = _build_qualified_tactical_pod_pool(
             annotated,
             roff_pods,
             sizing_on=sizing_enabled_any,
             score_field="track_b_score",
         )
+        qual_pod_syms = {str(x.get("symbol") or "").upper() for x in roff_pod_pool if x.get("symbol")}
         computed_pod_floor = _compute_elastic_pod_floor(
             roff_pod_pool,
             base_floor=2,
@@ -1362,6 +1391,63 @@ def route_dual_track_portfolio(
             tracked_quota_pids.append(p_x)
     quotas_summary = {pid: _resolve_pod_quota(pid) for pid in tracked_quota_pids}
 
+    clean_pod_equities = [
+        x for x in annotated if not _is_cand_etf(x) and bool(_cand_pod_ids(x))
+    ]
+    clean_pod_cnt = len(clean_pod_equities)
+    up_f = upstream_pod_funnel if isinstance(upstream_pod_funnel, Mapping) else {}
+    enriched_pod_cnt = int(up_f.get("enriched_pod_equities", clean_pod_cnt))
+    funnel_drops: dict[str, int] = {
+        str(k): int(v)
+        for k, v in (up_f.get("drop_reasons") or {}).items()
+        if int(v or 0) > 0
+    }
+    for x in clean_pod_equities:
+        sym_f = str(x.get("symbol") or "").upper()
+        if sym_f in qual_pod_syms:
+            continue
+        pids_f = set(_cand_pod_ids(x))
+        prim_f = _cand_primary_pod_id(x)
+        dt_f = x["dual_track"]
+        osr_f = _sf(x.get("osr"))
+        if not (pids_f & regime_allowed_pods):
+            d_rsn = "pod_not_in_regime_whitelist"
+        elif x.get("category") == "avoid" or x.get("conviction_tier") == "D":
+            d_rsn = "avoid_or_d_tier"
+        elif x.get("critique_passed") is False:
+            d_rsn = "self_critique_veto"
+        elif (x.get("event_gate") or {}).get("gate_action") == "HARD_VETO":
+            d_rsn = "event_hard_veto"
+        elif bool(x.get("overhead_supply_veto")) or (osr_f is not None and osr_f >= 0.85):
+            d_rsn = "overhead_supply_veto_ge_085"
+        elif x.get("conviction_tier") not in {"A", "B", None}:
+            d_rsn = "tier_below_b"
+        elif dt_f.get("turnaround_watch_only"):
+            d_rsn = "turnaround_watch_only"
+        elif dt_f.get("visibility_tier") in {"COLD_ILLIQUID", "ST_EXCLUDED"}:
+            d_rsn = "illiquid_or_st"
+        elif _resolve_pod_quota(prim_f)["quota_action"] == "COOLDOWN_0":
+            d_rsn = "pod_cooldown_0"
+        elif _is_unexecutable(x, sizing_enabled_any) != 0:
+            d_rsn = "zero_exec_shares"
+        elif state == "NEUTRAL" and not dt_f.get("track_b_eligible"):
+            d_rsn = "track_b_ineligible"
+        elif state == "RISK_ON" and not (
+            (dt_f.get("track_a_eligible") and not dt_f.get("exceeds_chase_redline") and (osr_f is None or osr_f < 0.60))
+            or dt_f.get("track_b_eligible")
+        ):
+            d_rsn = "track_ineligible_or_osr"
+        else:
+            d_rsn = "pod_max_seats_or_other"
+        funnel_drops[d_rsn] = funnel_drops.get(d_rsn, 0) + 1
+
+    pod_funnel_audit = {
+        "enriched_pod_equities": enriched_pod_cnt,
+        "clean_pool_pod_equities": clean_pod_cnt,
+        "qualified_pod_pool": len(qual_pod_syms),
+        "drop_reasons": funnel_drops,
+    }
+
     meta = {
         "regime_state": state,
         "target_track_a_slots": target_a,
@@ -1379,6 +1465,7 @@ def route_dual_track_portfolio(
             "pod_floor_target": computed_pod_floor,
             "pod_seats_filled": sum(pod_picked_cnt.values()),
             "picked_by_pod": dict(pod_picked_cnt),
+            "pod_funnel_audit": pod_funnel_audit,
             "quotas": quotas_summary,
         },
         "cash_defense_recommended": bool(state == "RISK_OFF" and (a_cnt + b_cnt) <= 1),

@@ -694,8 +694,14 @@ def build_audit_markdown(
         if mkt_lbl == "CN":
             l1_aud = summ.get("l1_pool_audit") or cn_ttl_disk
             lines.append(f"- **CN L1 Dynamic Pool & TTL Audit**: `{json.dumps(l1_aud, ensure_ascii=False)}`")
+        raw_phc = summ.get("pod_hit_counts")
+        phc_display = (
+            {k: v for k, v in raw_phc.items() if k != "pod_quota_routing"}
+            if isinstance(raw_phc, dict)
+            else {}
+        )
         lines.append(
-            f"- **Phase 3B Pod Hit Telemetry (`pod_hit_counts`)**: `{json.dumps(summ.get('pod_hit_counts') or {}, ensure_ascii=False)}`"
+            f"- **Phase 3B Pod Hit Telemetry (`pod_hit_counts`)**: `{json.dumps(phc_display, ensure_ascii=False)}`"
         )
         if summ.get("pod_quota_routing"):
             lines.append(

@@ -439,6 +439,24 @@ def _has_narrow_reversal_contract(card: Mapping[str, Any]) -> bool:
     return bool(stop_pct is not None and 0.0 < stop_pct <= 5.5)
 
 
+def _has_compact_tactical_pod_stop(card: Mapping[str, Any]) -> bool:
+    """True when an active tactical pullback/reversal Pod carries a bounded protective stop (`<= 12.5%`)."""
+    sp = card.get("strategy_pod") if isinstance(card.get("strategy_pod"), Mapping) else {}
+    tp = card.get("trade_plan") if isinstance(card.get("trade_plan"), Mapping) else {}
+    stop_pct = _sf(tp.get("stop_pct_from_now"))
+    if stop_pct is None:
+        px = _sf(tp.get("price")) or _sf(card.get("price")) or _sf(sp.get("last_close"))
+        sl = _sf(tp.get("stop_loss")) or _sf(card.get("stop_loss"))
+        if px and sl and px > sl > 0:
+            stop_pct = ((px - sl) / px) * 100.0
+    if stop_pct is None and isinstance(sp.get("exit_contract"), Mapping):
+        ec_sl = _sf(sp["exit_contract"].get("stop_price"))
+        ec_px = _sf(sp.get("last_close")) or _sf(tp.get("price"))
+        if ec_px and ec_sl and ec_px > ec_sl > 0:
+            stop_pct = ((ec_px - ec_sl) / ec_px) * 100.0
+    return bool(stop_pct is not None and 0.0 < stop_pct <= 12.5)
+
+
 def _detect_valuation_or_loss_risk(card: Mapping[str, Any]) -> bool:
     for b_key in ("valuation_risk", "high_valuation_warning", "loss_risk", "is_loss_making"):
         if bool(card.get(b_key)):
@@ -740,7 +758,8 @@ def _apply_conviction_deduction_and_tier_cap(
 
     raw_tot = _sf(card.get("raw_total_score"))
     if raw_tot is not None:
-        card["raw_total_score"] = max(min_score, int(round(raw_tot)) - int(deduct_pts))
+        eff_raw_min = min_score if int(round(raw_tot)) >= min_score else 35
+        card["raw_total_score"] = max(eff_raw_min, int(round(raw_tot)) - int(deduct_pts))
 
     tier_rank = {"A": 4, "B": 3, "C": 2, "D": 1}
     cur_tier = str(card.get("conviction_tier") or "").strip().upper()
@@ -1308,8 +1327,29 @@ def enforce_card_consistency(
         and critique_passed
     ):
         osr_deduct = 12 if osr_val >= 0.85 else (10 if osr_val >= 0.78 else 8)
+        sp_osr = out.get("strategy_pod") if isinstance(out.get("strategy_pod"), Mapping) else {}
+        pids_osr = set(sp_osr.get("pod_ids") or ([sp_osr.get("pod_id")] if sp_osr.get("pod_id") else []))
+        trk_osr = str(out.get("signal_track") or "").strip().upper()
+        pre_sc_osr = _sf(out.get("conviction_score"))
+        pre_tier_osr = str(out.get("conviction_tier") or "").strip().upper()
+        protect_b_pod_floor = bool(
+            not overhead_veto
+            and osr_val < OSR_VETO_THRESHOLD
+            and bool(pids_osr & (set(REVERSAL_POD_IDS) | {"CN_LEADER_FIRST_YIN"}))
+            and _has_compact_tactical_pod_stop(out)
+            and (trk_osr != "RIGHT_SIDE_LEADER" or bool(pids_osr & set(REVERSAL_POD_IDS)))
+            and pre_sc_osr is not None
+            and pre_sc_osr >= 62.0
+            and pre_tier_osr in {"A", "B", ""}
+        )
+        min_score_for_clean_pod = 62 if protect_b_pod_floor else 35
         if not already_osr_pen:
-            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=osr_deduct, max_tier="B")
+            _apply_conviction_deduction_and_tier_cap(
+                out,
+                deduct_pts=osr_deduct,
+                max_tier="B",
+                min_score=min_score_for_clean_pod,
+            )
             out["high_osr_tier_capped"] = True
             if isinstance(out.get("dual_track"), dict):
                 dt_osr = dict(out["dual_track"])
@@ -1320,7 +1360,7 @@ def enforce_card_consistency(
                     dt_osr["osr_tb_penalized"] = True
                 out["dual_track"] = dt_osr
         else:
-            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=0, max_tier="B")
+            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=0, max_tier="B", min_score=min_score_for_clean_pod)
         _append_resistance_note(
             out,
             f"上方密集套牢区（OSR {osr_val:.2f}），仅限快进快出博反抽（评级硬锁B级上限）",

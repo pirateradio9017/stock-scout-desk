@@ -903,6 +903,7 @@ def build_decision_plan(
     leveraged: bool = False,
     hard_veto: bool = False,
     gated_wait: bool = False,
+    force_wait_pullback: bool = False,
     breakout_vol_ok: bool = False,
     is_intraday: bool = False,
     extra_resistance_notes: list[str] | None = None,
@@ -935,6 +936,9 @@ def build_decision_plan(
     if hard_veto or str(conviction_tier).upper() == "D" or stop_breached:
         act_state: ActionState = "AVOID_EXIT"
         legacy_act = "AVOID_EXIT"
+    elif force_wait_pullback and not gated_wait and str(conviction_tier).upper() in {"A", "B"}:
+        act_state = "WAIT_PULLBACK"
+        legacy_act = "WAIT_PULLBACK"
     elif is_track_a and breakout_vol_ok and px >= piv_px * 0.998 and px <= redline_px and not gated_wait:
         act_state = "BREAKOUT_ACTION"
         legacy_act = "BUY_BREAKOUT"

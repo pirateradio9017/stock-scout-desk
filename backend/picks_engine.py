@@ -129,6 +129,7 @@ from backend.conviction_engine import (  # noqa: E402
     is_sharp_drop_gated,
     is_single_day_chase_gated,
     is_supply_fade_gated,
+    is_tactical_pullback_reclaim_wait,
     load_cn_cluster_pe_cache,
     reconcile_action_with_conviction,
     resolve_symbol_mainline,
@@ -1314,7 +1315,13 @@ def _enrich_pick_item(
         regime_state=reg_state,  # type: ignore[arg-type]
         rs_pct_rank=pre_rs_rank,
     )
-    item = {**item, "dual_track": dual_track, "signal_track": dual_track["assigned_track"], "signal_track_label": dual_track["assigned_track_label"]}
+    item = {
+        **item,
+        "net_rr_pullback": rr_pack["net_rr_pullback"],
+        "dual_track": dual_track,
+        "signal_track": dual_track["assigned_track"],
+        "signal_track_label": dual_track["assigned_track_label"],
+    }
     conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(
         market,
         item,
@@ -1350,6 +1357,12 @@ def _enrich_pick_item(
     sharp_drop_flag = is_sharp_drop_gated(item)
     single_day_chase_flag = is_single_day_chase_gated(item, market)
     multi_day_chase_flag = is_multi_day_chase_gated(item, market)
+    tactical_pb_wait_flag = bool(
+        not dual_track.get("chase_exemption_active")
+        and single_day_chase_flag
+        and not multi_day_chase_flag
+        and is_tactical_pullback_reclaim_wait(item, market, net_rr=net_rr)
+    )
     cn_ev_severe_flag, cn_ev_severe_msg = is_cn_event_severe_gated(item)
     cn_tail_spike_flag = is_cn_tail_spike_gated(item)
     if ev_gate.get("gate_action") == "HARD_VETO" and ev_gate.get("lock_d_tier"):
@@ -1405,6 +1418,7 @@ def _enrich_pick_item(
         tail_spike=cn_tail_spike_flag,
         cn_ev_severe=cn_ev_severe_flag,
         net_rr=net_rr,
+        tactical_pullback_wait=tactical_pb_wait_flag,
     )
     act_for_lbl = "BREAKOUT_ACTION" if act == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if act == "BUY_NOW" else act)
     conv_label = resolve_action_consistent_conviction_label(
@@ -1557,7 +1571,18 @@ def _enrich_pick_item(
         asset_class=str(item.get("asset_class") or "equity"),
         leveraged=bool(item.get("leveraged", False)),
         hard_veto=bool(veto_obj.get("blacklist_veto") or veto_obj.get("ice_veto") or category == "avoid"),
-        gated_wait=bool((not dual_track.get("chase_exemption_active") and (overheat_flag or single_day_chase_flag or multi_day_chase_flag)) or supply_fade_flag or sharp_drop_flag or cn_ev_severe_flag or cn_tail_spike_flag or imminent_2d),
+        gated_wait=bool(
+            (
+                not dual_track.get("chase_exemption_active")
+                and (overheat_flag or (single_day_chase_flag and not tactical_pb_wait_flag) or multi_day_chase_flag)
+            )
+            or supply_fade_flag
+            or sharp_drop_flag
+            or cn_ev_severe_flag
+            or cn_tail_spike_flag
+            or imminent_2d
+        ),
+        force_wait_pullback=tactical_pb_wait_flag,
         breakout_vol_ok=bool(act == "BUY_BREAKOUT"),
         is_intraday=bool(tp.get("is_intraday_anchored", False)),
         extra_resistance_notes=core_resistance_notes,
@@ -1904,19 +1929,45 @@ def _route_production_dual_track_portfolio(
     reg_state = str(reg_res.get("regime_state") or "NEUTRAL").upper()
 
     clean_pool: list[dict[str, Any]] = []
+    etf_pod_ids_clean = {"etf_momentum", "CN_ETF_SQUEEZE_FLOW"}
+    enriched_pod_eq_cnt = 0
+    clean_pod_eq_cnt = 0
+    pre_clean_pod_drops: dict[str, int] = {}
+
+    def _is_non_etf_pod_cand(c_it: dict[str, Any], is_etf_c: bool) -> bool:
+        if is_etf_c:
+            return False
+        sp_chk = c_it.get("strategy_pod") if isinstance(c_it.get("strategy_pod"), dict) else {}
+        p_main = str(sp_chk.get("pod_id") or c_it.get("pod_id") or "").strip()
+        if p_main and p_main not in etf_pod_ids_clean:
+            return True
+        return any(str(p or "").strip() not in ("", *etf_pod_ids_clean) for p in (sp_chk.get("pod_ids") or ()))
+
+    def _rec_pod_drop(is_pod_eq: bool, rsn: str) -> None:
+        if is_pod_eq:
+            pre_clean_pod_drops[rsn] = pre_clean_pod_drops.get(rsn, 0) + 1
+
     for cand in enriched_pool:
-        if not _is_fresh(cand):
-            continue
-        if cand.get("category") == "avoid" or cand.get("conviction_tier") == "D":
-            continue
-        if cand.get("critique_passed") is False:
-            continue
-        if cand.get("leveraged", False) or (cand.get("veto") or {}).get("blacklist_veto") or cand.get("veto_ice"):
-            continue
         sym_cu = str(cand.get("symbol") or "").upper()
-        # Keep non-hedge broad/sector ETFs on dedicated `etf_top_picks` board; main `top_picks` holds equities + defensive hedges
         track_c = classify_asset_track(sym_cu, mkt_u, cand)
         is_etf_cand = bool(track_c["is_etf"])
+        is_pod_eq = _is_non_etf_pod_cand(cand, is_etf_cand)
+        if is_pod_eq:
+            enriched_pod_eq_cnt += 1
+        if not _is_fresh(cand):
+            _rec_pod_drop(is_pod_eq, "stale_as_of_date")
+            continue
+        if cand.get("category") == "avoid" or cand.get("conviction_tier") == "D":
+            _rec_pod_drop(is_pod_eq, "avoid_or_d_tier")
+            continue
+        if cand.get("critique_passed") is False:
+            v_rsn = str(cand.get("veto_reason") or "").strip()
+            _rec_pod_drop(is_pod_eq, f"critique_veto:{v_rsn}" if v_rsn else "self_critique_veto")
+            continue
+        if cand.get("leveraged", False) or (cand.get("veto") or {}).get("blacklist_veto") or cand.get("veto_ice"):
+            _rec_pod_drop(is_pod_eq, "leveraged_or_ice_or_blacklist")
+            continue
+        # Keep non-hedge broad/sector ETFs on dedicated `etf_top_picks` board; main `top_picks` holds equities + defensive hedges
         is_def_etf = bool(
             is_etf_cand
             and (
@@ -1937,8 +1988,10 @@ def _route_production_dual_track_portfolio(
             else (cand.get("net_rr_market") if cand.get("net_rr_market") is not None else cand.get("net_reward_risk"))
         )
         if cand_rr is not None and float(cand_rr) < min_rr_req:
+            _rec_pod_drop(is_pod_eq, "low_net_rr")
             continue
         if is_sharp_drop_gated(cand) or is_supply_fade_gated(cand):
+            _rec_pod_drop(is_pod_eq, "sharp_drop_or_supply_fade")
             continue
         cand_ev_g = (
             cand["event_gate"]
@@ -1946,10 +1999,13 @@ def _route_production_dual_track_portfolio(
             else evaluate_event_risk_gate(cand, market=mkt_u)
         )
         if cand_ev_g.get("gate_action") == "HARD_VETO":
+            _rec_pod_drop(is_pod_eq, "event_hard_veto")
             continue
         if mkt_u == "CN" and (is_cn_event_severe_gated(cand)[0] or is_cn_tail_spike_gated(cand)):
+            _rec_pod_drop(is_pod_eq, "cn_event_or_tail_spike")
             continue
         if is_imminent_earnings_gate(cand.get("event_risk"), max_days=2):
+            _rec_pod_drop(is_pod_eq, "imminent_earnings_2d")
             continue
         dt_c = cand.get("dual_track") if isinstance(cand.get("dual_track"), dict) else {}
         chase_exempt = bool(
@@ -1958,18 +2014,26 @@ def _route_production_dual_track_portfolio(
             and dt_c.get("chase_exemption_active")
             and not dt_c.get("exceeds_chase_redline")
         )
-        if not chase_exempt and (is_single_day_chase_gated(cand, mkt_u) or is_multi_day_chase_gated(cand, mkt_u)):
+        single_chase_blocked = (
+            is_single_day_chase_gated(cand, mkt_u)
+            and not is_tactical_pullback_reclaim_wait(cand, mkt_u)
+        )
+        if not chase_exempt and (single_chase_blocked or is_multi_day_chase_gated(cand, mkt_u)):
+            _rec_pod_drop(is_pod_eq, "chase_gated")
             continue
         if sentiment_crowded and not is_def_etf:
             if cand.get("pod_overheat_frozen"):
+                _rec_pod_drop(is_pod_eq, "sentiment_crowded_overheat")
                 continue
             sp_c = cand.get("strategy_pod")
             if isinstance(sp_c, dict) and not bool(sp_c.get("in_buy_zone", True)):
+                _rec_pod_drop(is_pod_eq, "sentiment_crowded_out_of_zone")
                 continue
             tp_c = cand.get("trade_plan") if isinstance(cand.get("trade_plan"), dict) else {}
             cur_px_c = float(tp_c.get("price") or 0.0)
             buy_hi_c = float(tp_c.get("ideal_buy_high") or 0.0)
             if cur_px_c > 0 and buy_hi_c > 0 and cur_px_c > buy_hi_c * 1.005:
+                _rec_pod_drop(is_pod_eq, "sentiment_crowded_above_buy_high")
                 continue
         if sentiment_freeze:
             is_def = bool(cand.get("category") == "hedge" or sym_cu in _DEFENSIVE_HEDGE_ETFS)
@@ -1981,7 +2045,10 @@ def _route_production_dual_track_portfolio(
                 and cand.get("critique_passed") is not False
             )
             if not (is_def or is_freeze_survivor):
+                _rec_pod_drop(is_pod_eq, "sentiment_freeze_non_survivor")
                 continue
+        if is_pod_eq:
+            clean_pod_eq_cnt += 1
         clean_pool.append(cand)
 
     pod_quotas = get_pod_dynamic_quotas(mkt_u, reg_state)
@@ -1992,6 +2059,11 @@ def _route_production_dual_track_portfolio(
         max_picks=max_picks,
         max_etf_seats=2,
         pod_quotas=pod_quotas,
+        upstream_pod_funnel={
+            "enriched_pod_equities": enriched_pod_eq_cnt,
+            "clean_pool_pod_equities": clean_pod_eq_cnt,
+            "drop_reasons": pre_clean_pod_drops,
+        },
     )
 
     synced_picks: list[dict[str, Any]] = []
@@ -5305,7 +5377,7 @@ def _run_daily_picks_locked(
             {
                 "ok": True,
                 "engine_version": "TRADING_DESK_FUSION_V4",
-                "schema_version": "phase3b",
+                "schema_version": "phase3c",
                 "snapshot_role": "OFFICIAL_BENCHMARK",
                 "official_session_phase": official_phase,
                 "execution_mode": "LIVE" if live else "OFFLINE",
@@ -5377,7 +5449,7 @@ def _run_daily_picks_locked(
                 "etf_top_picks": etf_top_picks,
                 "etf_pullback_watch": etf_pullback_watch,
                 "bottom_ignition_picks": bottom_ignition_picks,
-                "schema_version": "phase3b",
+                "schema_version": "phase3c",
                 "legacy_schema_needs_rebalance": False,
             }
         )
@@ -7163,6 +7235,13 @@ def refresh_snapshot_live_integrity(
             cn_spot_val=cn_spot_val,
             cn_cluster_pe=cn_cluster_pe.get(cluster) if mkt == "CN" else None,
         )
+        if isinstance(proto.get("strategy_pod"), dict) and not isinstance(diag.get("strategy_pod"), dict):
+            diag["strategy_pod"] = copy.deepcopy(proto["strategy_pod"])
+            if proto.get("osr") is not None:
+                diag["osr"] = proto.get("osr")
+            if proto.get("overhead_supply_veto") is not None:
+                diag["overhead_supply_veto"] = proto.get("overhead_supply_veto")
+            reconcile_pod_exit_with_trade_plan(diag, mkt)
         category, _ = classify_setup_category(diag, valuation)
         tp = diag["trade_plan"]
         is_etf_flag = asset_class.lower() == "etf"
@@ -7230,6 +7309,12 @@ def refresh_snapshot_live_integrity(
         sharp_drop_flag = is_sharp_drop_gated(diag)
         single_day_chase_flag = is_single_day_chase_gated(diag, mkt)
         multi_day_chase_flag = is_multi_day_chase_gated(diag, mkt)
+        diag["net_rr_pullback"] = rr_pack_li.get("net_rr_pullback")
+        tactical_pb_wait_li = bool(
+            single_day_chase_flag
+            and not multi_day_chase_flag
+            and is_tactical_pullback_reclaim_wait(diag, mkt, net_rr=net_rr)
+        )
         cn_ev_severe_flag, _ = is_cn_event_severe_gated(diag)
         cn_tail_spike_flag = is_cn_tail_spike_gated(diag)
         imminent_2d = is_imminent_earnings_gate(diag.get("event_risk"), max_days=2)
@@ -7249,6 +7334,7 @@ def refresh_snapshot_live_integrity(
             tail_spike=cn_tail_spike_flag,
             cn_ev_severe=cn_ev_severe_flag,
             net_rr=net_rr,
+            tactical_pullback_wait=tactical_pb_wait_li,
         )
         diag["action"] = act
         act_lbl_li = "BREAKOUT_ACTION" if act == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if act == "BUY_NOW" else act)
@@ -7289,6 +7375,7 @@ def refresh_snapshot_live_integrity(
             "supply_fade": supply_fade_flag,
             "sharp_drop": sharp_drop_flag,
             "single_day_chase": single_day_chase_flag,
+            "tactical_pullback_wait": tactical_pb_wait_li,
             "multi_day_chase": multi_day_chase_flag,
             "cn_ev_severe": cn_ev_severe_flag,
             "cn_tail_spike": cn_tail_spike_flag,
@@ -7524,7 +7611,7 @@ def refresh_snapshot_live_integrity(
                 or ev["supply_fade"]
                 or ev["overheat"]
                 or ev.get("sharp_drop")
-                or ev.get("single_day_chase")
+                or (ev.get("single_day_chase") and not ev.get("tactical_pullback_wait"))
                 or ev.get("multi_day_chase")
                 or ev.get("cn_ev_severe")
                 or ev.get("cn_tail_spike")
@@ -8913,7 +9000,7 @@ def _is_legacy_pre_phase3a_snapshot(snapshot: dict[str, Any] | None, market: str
     """Detect snapshots persisted prior to Phase 3A/3B schema (missing asset track / OSR / critique audit fields)."""
     if not isinstance(snapshot, dict):
         return False
-    if snapshot.get("schema_version") in {"phase3b", "phase3a"}:
+    if snapshot.get("schema_version") in {"phase3c", "phase3b", "phase3a"}:
         return False
     for lk in ("top_picks", "etf_top_picks", "pullback_watch"):
         arr = snapshot.get(lk)
@@ -8924,7 +9011,7 @@ def _is_legacy_pre_phase3a_snapshot(snapshot: dict[str, Any] | None, market: str
                 continue
             if "is_etf" not in it or "osr" not in it or "critique_passed" not in it:
                 return True
-    return snapshot.get("schema_version") not in {"phase3b", "phase3a", "phase3a_upgraded"}
+    return snapshot.get("schema_version") not in {"phase3c", "phase3b", "phase3a", "phase3a_upgraded"}
 
 
 def _upgrade_legacy_snapshot_in_place(snapshot: dict[str, Any], market: str) -> bool:

@@ -1651,6 +1651,86 @@ def is_multi_day_chase_gated(item: dict[str, Any], market: str | None = None) ->
     return bool((r5 is not None and r5 >= cap5) or (r20 is not None and r20 >= cap20))
 
 
+_TACTICAL_PULLBACK_RECLAIM_PODS: frozenset[str] = frozenset({
+    "CN_FREEZE_SURVIVOR",
+    "CN_LEADER_FIRST_YIN",
+    "US_CONNORS_MR",
+})
+
+
+def is_tactical_pullback_reclaim_wait(
+    item: dict[str, Any],
+    market: str | None = None,
+    *,
+    net_rr: float | None = None,
+) -> bool:
+    """True when a single-day rebound on a low-position tactical pullback/mean-reversion Pod
+    (`pos60_pct <= 62`, not multi-day parabolic, not limit-up locked, `net_rr_pullback >= 1.15` or `net_rr >= 1.15`)
+    qualifies as a B-capped `WAIT_PULLBACK` setup rather than a high-altitude C-tier chase."""
+    if str(item.get("asset_class") or "equity").lower() == "etf" or bool(item.get("is_etf", False)):
+        return False
+    if bool(item.get("leveraged", False)):
+        return False
+    sp = item.get("strategy_pod")
+    if not isinstance(sp, dict):
+        return False
+    pids = set(sp.get("pod_ids") or ([sp.get("pod_id")] if sp.get("pod_id") else []))
+    if not (pids & _TACTICAL_PULLBACK_RECLAIM_PODS):
+        return False
+    if bool(item.get("overhead_supply_veto")):
+        return False
+    osr_v = _sf(item.get("osr"))
+    if osr_v is not None and osr_v >= 0.85:
+        return False
+
+    eff_mkt = str(market or item.get("market") or "US").upper()
+    if is_multi_day_chase_gated(item, eff_mkt):
+        return False
+
+    ind = item.get("indicators") or {}
+    pos60 = _sf(ind.get("pos60_pct"))
+    if pos60 is None:
+        raw_p60 = _sf(item.get("price_pos_60d"))
+        if raw_p60 is None and isinstance(sp.get("diagnostics"), dict):
+            raw_p60 = _sf(sp["diagnostics"].get("price_pos_60d"))
+        if raw_p60 is not None:
+            pos60 = raw_p60 * 100.0 if raw_p60 <= 1.0 else raw_p60
+    if pos60 is None or pos60 > 62.0:
+        return False
+
+    r1 = _sf(ind.get("ret_1d_pct"))
+    sym_u = str(item.get("symbol") or "").upper()
+    if eff_mkt == "CN":
+        lim_cap = 15.5 if _is_cn_20cm_symbol(sym_u) else 8.8
+    else:
+        lim_cap = 15.5
+    if r1 is not None and r1 >= lim_cap:
+        return False
+
+    tp = item.get("trade_plan") if isinstance(item.get("trade_plan"), dict) else {}
+    dp = item.get("decision_plan") if isinstance(item.get("decision_plan"), dict) else {}
+    rr_pb = _sf(item.get("net_rr_pullback"))
+    if rr_pb is None:
+        rr_pb = _sf(tp.get("net_rr_pullback"))
+    if rr_pb is None:
+        rr_pb = _sf(dp.get("net_rr_pullback"))
+    if rr_pb is None and tp:
+        px_t = _sf(tp.get("price"))
+        b_lo = _sf(tp.get("ideal_buy_low")) or px_t
+        b_hi = _sf(tp.get("ideal_buy_high")) or px_t
+        sl_t = _sf(tp.get("stop_loss"))
+        t2_t = _sf(tp.get("target_2"))
+        if b_lo is not None and b_hi is not None and sl_t is not None and t2_t is not None and b_lo > 0 and b_hi > 0:
+            rr_pb = _sf(compute_net_reward_risk_detail(eff_mkt, 0.5 * (b_lo + b_hi), sl_t, t2_t, is_etf=False).get("net_rr"))
+
+    eff_rr = _sf(net_rr)
+    if eff_rr is None:
+        eff_rr = _sf(item.get("net_reward_risk"))
+    if eff_rr is None:
+        eff_rr = _sf(item.get("effective_rr")) or _sf(tp.get("effective_rr"))
+    return bool((rr_pb is not None and rr_pb >= 1.15) or (eff_rr is not None and eff_rr >= 1.15))
+
+
 def is_cn_event_severe_gated(item: dict[str, Any]) -> tuple[bool, str]:
     """Check CN hard event exclusion via unified `event_gate` SSOT + legacy `cn_event_risk` fallback."""
     ev_g = item.get("event_gate")
@@ -1694,6 +1774,7 @@ def reconcile_action_with_conviction(
     cn_ev_severe: bool = False,
     net_rr: float | None = None,
     pos_pct: float | None = None,
+    tactical_pullback_wait: bool = False,
 ) -> str:
     """Single source of truth for harmonizing raw playbook action with 5-pillar conviction & hard risk gates."""
     act = str(base_action or "NO_BUY")
@@ -1707,6 +1788,12 @@ def reconcile_action_with_conviction(
         if act in {"BUY_NOW", "BUY_BREAKOUT", "WAIT_PULLBACK"}:
             return "NO_BUY"
         return act
+    if (
+        tactical_pullback_wait
+        and conv_tier in ("A", "B")
+        and not (overheat or supply_fade or imminent_2d or sharp_drop or multi_day_chase or tail_spike)
+    ):
+        return "WAIT_PULLBACK"
     if overheat or supply_fade or imminent_2d or sharp_drop or single_day_chase or multi_day_chase or tail_spike:
         if act in {"BUY_NOW", "BUY_BREAKOUT"}:
             return "WAIT_PULLBACK"
@@ -1779,6 +1866,11 @@ def enforce_hard_risk_gates(
     sharp_drop = is_sharp_drop_gated(item)
     single_day_chase = False if eff_chase_exempt else is_single_day_chase_gated(item, eff_mkt)
     multi_day_chase = False if eff_chase_exempt else is_multi_day_chase_gated(item, eff_mkt)
+    tactical_pb_wait = bool(
+        single_day_chase
+        and not multi_day_chase
+        and is_tactical_pullback_reclaim_wait(item, eff_mkt, net_rr=net_rr)
+    )
     cn_ev_severe, cn_ev_reason = is_cn_event_severe_gated({**item, "event_gate": ev_gate, "market": eff_mkt})
     cn_tail_spike = is_cn_tail_spike_gated(item)
     gate_reasons: list[str] = []
@@ -1828,7 +1920,7 @@ def enforce_hard_risk_gates(
             gate_reasons.append("盘中偏离日内均价(VWAP)急拉门控(封顶C级观察，严禁盘中追高)")
         else:
             gate_reasons.append("尾盘14:30后偏离VWAP急拉偷袭门控(封顶C级观察，严禁尾盘追高)")
-    elif single_day_chase:
+    elif single_day_chase and not tactical_pb_wait:
         r1_u = _sf((item.get("indicators") or {}).get("ret_1d_pct"))
         r1_txt = f"当日已涨{r1_u:+.1f}%" if (r1_u is not None and r1_u >= 4.0) else "现价已超追高线"
         final_score = max(8, min(61, int(score)))
@@ -1878,9 +1970,21 @@ def enforce_hard_risk_gates(
         event_downgrade_capped = bool(is_eq_gate and item.get("event_downgrade_tier_capped"))
         if high_osr_capped:
             gate_reasons.append(f"上方密集套牢区(OSR={osr_gate:.2f}>=0.60，评级硬锁B级上限)" if osr_gate is not None else "上方密集套牢区(评级硬锁B级上限)")
+        if tactical_pb_wait:
+            r1_tpw = _sf((item.get("indicators") or {}).get("ret_1d_pct"))
+            r1_tpw_txt = f"当日反包{r1_tpw:+.1f}%" if r1_tpw is not None else "短线反包"
+            gate_reasons.append(f"低位战术反包确认({r1_tpw_txt}，锁B级上限·等回踩买区低吸)")
         if event_downgrade_capped and ev_gate.get("reason"):
             gate_reasons.append(str(ev_gate["reason"]))
-        if final_score >= 75 and net_rr >= 1.35 and not cn_ev_pending and not high_osr_capped and not crowded_ivol_capped and not event_downgrade_capped:
+        if (
+            final_score >= 75
+            and net_rr >= 1.35
+            and not cn_ev_pending
+            and not high_osr_capped
+            and not crowded_ivol_capped
+            and not event_downgrade_capped
+            and not tactical_pb_wait
+        ):
             tier = "A"
         elif final_score >= 62:
             tier = "B"
@@ -1893,6 +1997,7 @@ def enforce_hard_risk_gates(
     buy_hi_chk = _sf(tp_chk.get("ideal_buy_high"))
     is_wait_pb = (
         action_u == "WAIT_PULLBACK"
+        or tactical_pb_wait
         or (px_chk is not None and buy_hi_chk is not None and buy_hi_chk > 0 and px_chk > buy_hi_chk * 1.01 and action_u != "BUY_BREAKOUT")
     )
     eff_trk_lbl = str(item.get("signal_track") or "").upper()
@@ -1968,11 +2073,15 @@ def compute_five_pillar_conviction(
             elif 30.0 <= crowd_v <= 75.0 and rrg_q in {"LEADING", "IMPROVING"}:
                 crowd_adj = 2
     p1_pod_adj = 0
-    if not is_etf_track and eff_regime_state == "RISK_OFF":
+    if not is_etf_track and (eff_regime_state in {"RISK_OFF", "NEUTRAL"} or macro_budget_pct <= 55):
         sp_m = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
         pids_m = set(sp_m.get("pod_ids") or ([sp_m.get("pod_id")] if sp_m.get("pod_id") else []))
         osr_m = _sf(item.get("osr"))
-        if (osr_m is None or osr_m < 0.60) and (pids_m & {"US_CONNORS_MR", "US_PEAD_AVWAP", "CN_FREEZE_SURVIVOR"}):
+        if (
+            not bool(item.get("overhead_supply_veto"))
+            and (osr_m is None or osr_m < 0.85)
+            and (pids_m & {"US_CONNORS_MR", "US_PEAD_AVWAP", "CN_FREEZE_SURVIVOR", "CN_LEADER_FIRST_YIN"})
+        ):
             p1_pod_adj = 3
     p1_macro = max(0, min(15, macro_pts + ml_pts + rrg_pts + theme_adj + crowd_adj + p1_pod_adj))
 
@@ -2053,6 +2162,40 @@ def compute_five_pillar_conviction(
             t_pts += 1
         if not veto.get("ice_veto") and (qs.get("donchian_break55") or qs.get("donchian_break20")):
             t_pts += 2
+    if not is_etf_track and stage_code != "STAGE_4_DOWNTREND" and not veto.get("ice_veto"):
+        sp_p2 = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
+        pids_p2 = set(sp_p2.get("pod_ids") or ([sp_p2.get("pod_id")] if sp_p2.get("pod_id") else []))
+        is_mr_pod = bool(
+            (pids_p2 & {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"})
+            or str(sp_p2.get("track") or "").upper() == "MEAN_REVERSION"
+        )
+        macd_golden = bool(
+            macd_dif_v is not None
+            and macd_dea_v is not None
+            and macd_h_v is not None
+            and macd_dif_v >= macd_dea_v
+            and macd_h_v >= 0
+        )
+        if is_mr_pod and (ind.get("above_bbi") is False or not macd_golden):
+            sp_diag = sp_p2.get("diagnostics") if isinstance(sp_p2.get("diagnostics"), dict) else {}
+            swept_ok = bool(sp_diag.get("swept_and_reclaimed") or ind.get("liquidity_sweep_bull"))
+            rel5_v = _sf(sp_diag.get("rel_excess_5d_pct"))
+            if rel5_v is None:
+                rel5_v = _sf(ind.get("rel_excess_5d_pct"))
+            rel5_ok = bool(rel5_v is not None and rel5_v >= 2.0)
+            px_p2 = _sf(tp.get("price")) or _sf(ind.get("close")) or _sf(sp_p2.get("last_close"))
+            ma60_v = _sf(ind.get("ma60")) or _sf(ind.get("sma60"))
+            ema50_v = _sf(ind.get("ema50"))
+            sma200_v = _sf(ind.get("sma200")) or _sf(ind.get("ma200"))
+            hold_struct_ok = bool(
+                sp_diag.get("above_ma60_95")
+                or sp_diag.get("above_ema50")
+                or (px_p2 is not None and ma60_v is not None and ma60_v > 0 and px_p2 >= ma60_v * 0.95)
+                or (px_p2 is not None and ema50_v is not None and ema50_v > 0 and px_p2 >= ema50_v)
+                or (px_p2 is not None and sma200_v is not None and sma200_v > 0 and px_p2 >= sma200_v)
+            )
+            if (swept_ok or rel5_ok or hold_struct_ok) and t_pts < 18:
+                t_pts = min(18, t_pts + 6)
     p2_trend = max(0, min(25, t_pts))
 
     # Pillar 3: Volume-Price Gate & Institutional Pivot Patterns (0..20)
@@ -3034,6 +3177,11 @@ def allocate_portfolio_positions(
         sharp_drop = is_sharp_drop_gated(it)
         single_day_chase = is_single_day_chase_gated(it, market)
         multi_day_chase = is_multi_day_chase_gated(it, market)
+        tactical_pb_wait_alloc = bool(
+            single_day_chase
+            and not multi_day_chase
+            and is_tactical_pullback_reclaim_wait(it, market, net_rr=net_rr)
+        )
         cn_ev_severe, _ = is_cn_event_severe_gated(it)
         cn_tail_spike = is_cn_tail_spike_gated(it)
         imminent_2d = is_imminent_earnings_gate(it.get("event_risk"), max_days=2)
@@ -3044,6 +3192,12 @@ def allocate_portfolio_positions(
             and str(it.get("symbol") or "").upper() in DEFENSIVE_HEDGE_SYMBOLS
         )
         min_alloc_rr = 0.55 if is_defensive_hedge_etf else 1.05
+        eff_alloc_rr = (
+            max(float(net_rr or 0.0), float(_sf(it.get("net_rr_pullback")) or 0.0))
+            if (tactical_pb_wait_alloc or str(it.get("action") or "").upper() == "WAIT_PULLBACK")
+            and _sf(it.get("net_rr_pullback")) is not None
+            else net_rr
+        )
         if (
             desired_budget > 0
             and eff_max_active > 0
@@ -3053,15 +3207,15 @@ def allocate_portfolio_positions(
             and not overheat
             and not supply_fade
             and not sharp_drop
-            and not single_day_chase
+            and not (single_day_chase and not tactical_pb_wait_alloc)
             and not multi_day_chase
             and not cn_ev_severe
             and not cn_tail_spike
             and not imminent_2d
             and pchk["valid"]
             and not it.get("leveraged")
-            and net_rr is not None
-            and net_rr >= min_alloc_rr
+            and eff_alloc_rr is not None
+            and eff_alloc_rr >= min_alloc_rr
             and len(eligible_indices) < eff_max_active
         ):
             sym_u = it["symbol"].upper()
@@ -3660,7 +3814,12 @@ def compute_single_stock_position_guide(
         return 0.0, "冲高回落警戒 · 等确认 (0%)", "ochre"
     if cn_tail_spike:
         return 0.0, "尾盘急拉警惕 · 等确认 (0%)", "ochre"
-    if single_day_chase or multi_day_chase:
+    tactical_pb_wait_single = bool(
+        single_day_chase
+        and not multi_day_chase
+        and is_tactical_pullback_reclaim_wait(diag, market, net_rr=net_rr)
+    )
+    if (single_day_chase and not tactical_pb_wait_single) or multi_day_chase:
         return 0.0, "急涨忌追 · 等回踩 (0%)", "ochre"
     if overheat:
         return 0.0, "过热忌追 · 等回踩 (0%)", "ochre"

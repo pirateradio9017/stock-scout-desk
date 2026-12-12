@@ -673,3 +673,277 @@ def test_cn_neutral_and_risk_off_anti_white_horse_monopoly_routing() -> None:
         assert len(routed_cd) == 6
         assert all(x["symbol"].startswith("60090") for x in routed_cd)
         assert meta_cd["pod_quota_routing"]["picked_by_pod"].get("CN_FREEZE_SURVIVOR", 0) == 0
+
+
+def test_e2e_run_daily_picks_cn_neutral_freeze_survivor_full_funnel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Test 6 (Full Entrypoint E2E): Real `run_daily_picks("CN", top_n=6, live=False, apply_hysteresis=False)`
+    in weak CN NEUTRAL tape (6 low-PE above-BBI mega-cap white horses + 3 below-BBI above-MA60 CN_FREEZE_SURVIVORs)
+    proves all 4 upstream choke points are open end-to-end (`pod_floor_target >= 2`, `top_picks_pod_hits >= 2`)."""
+    import backend.picks_engine as pe
+    import scripts.scan_picks as scan_picks_mod
+    from backend.holding_lifecycle import classify_asset_track
+
+    monkeypatch.setattr(pe, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(pe, "PICKS_DIR", tmp_path / "daily_picks")
+    monkeypatch.setattr(pe, "SCHEDULE_CONFIG_PATH", tmp_path / "schedule_config.json")
+    monkeypatch.setattr(pe, "SCHEDULER_STATE_PATH", tmp_path / "scheduler_state.json")
+    monkeypatch.setenv("SCOUT_NO_LEDGER_WRITE", "1")
+    monkeypatch.setenv("SCOUT_NO_BRIDGE_WRITE", "1")
+    monkeypatch.setenv("SCOUT_NO_CACHE_WRITE", "1")
+
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2025-10-15", periods=170)]
+    n_bars = len(dates)
+
+    def _df_from_ohlcv(
+        o_arr: np.ndarray,
+        h_arr: np.ndarray,
+        l_arr: np.ndarray,
+        c_arr: np.ndarray,
+        amt_arr: np.ndarray,
+    ) -> pd.DataFrame:
+        v_arr = np.maximum(1000.0, amt_arr / np.maximum(c_arr, 0.01))
+        return pd.DataFrame(
+            {
+                "date_str": dates,
+                "open": np.round(o_arr, 4),
+                "high": np.round(h_arr, 4),
+                "low": np.round(l_arr, 4),
+                "close": np.round(c_arr, 4),
+                "raw_close": np.round(c_arr, 4),
+                "volume": np.round(v_arr, 1),
+                "amount": np.round(amt_arr, 2),
+            }
+        )
+
+    def _make_weak_index_df(px0: float, *, pull_5d: float = -0.022, seed: int = 11) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        # Steady rise over 158 bars so EMA20 > EMA60, then 11-bar soft pullback so close < EMA20 & 5d/10d ret <= -2.0%
+        c = np.empty(n_bars, dtype=float)
+        c[0] = px0
+        for i in range(1, n_bars - 11):
+            c[i] = c[i - 1] * (1.0 + 0.0011 + rng.normal(0.0, 0.003))
+        for i in range(n_bars - 11, n_bars - 5):
+            c[i] = c[i - 1] * (1.0 - 0.0022)
+        step5 = (1.0 + pull_5d) ** (1.0 / 5.0)
+        for i in range(n_bars - 5, n_bars):
+            c[i] = c[i - 1] * step5
+        o = c * (1.0 + rng.normal(0.0, 0.0015, size=n_bars))
+        h = np.maximum(o, c) * 1.004
+        low = np.minimum(o, c) * 0.996
+        amt = np.full(n_bars, 4.2e9, dtype=float)
+        return _df_from_ohlcv(o, h, low, c, amt)
+
+    def _make_white_horse_df(px0: float, *, seed: int) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        # Prior high 145 bars ago -> dist_high252 ~ -22% (Track B dip, not Track A breakout);
+        # low amplitude (~1.3% < 2.8%) & standing cleanly above BBI / EMA20!
+        c = np.empty(n_bars, dtype=float)
+        c[:25] = px0 * 1.30
+        c[25:80] = np.linspace(px0 * 1.28, px0 * 0.94, 55)
+        for i in range(80, n_bars):
+            c[i] = c[i - 1] * (1.0 + 0.0010 + rng.normal(0.0, 0.0022))
+        o = c * 0.998
+        h = np.maximum(o, c) * 1.005
+        low = np.minimum(o, c) * 0.994
+        amt = np.full(n_bars, 3.6e9, dtype=float)
+        return _df_from_ohlcv(o, h, low, c, amt)
+
+    def _make_freeze_survivor_df(
+        px0: float,
+        *,
+        last_ret_pct: float,
+        high_osr_band: bool = False,
+        seed: int,
+    ) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        # Healthy medium-term uptrend (0.72*px0 -> 1.025*px0 so MA60 & MA120 slope UP, stage != STAGE_4_DOWNTREND),
+        # followed by a 10-bar pullback to 0.920*px0 and [-1] rebound (`above_bbi == False`, holding above MA60!).
+        c = np.empty(n_bars, dtype=float)
+        c[:154] = np.linspace(px0 * 0.72, px0 * 0.935, 154)
+        c[154:159] = np.array([0.975, 1.000, 1.020, 1.022, 1.010]) * px0
+        c[159 : n_bars - 1] = np.array([1.005, 1.000, 0.995, 0.988, 0.980, 0.970, 0.956, 0.934, 0.908, 0.885]) * px0
+        c[-1] = c[-2] * (1.0 + last_ret_pct / 100.0)
+
+        o = c * (1.0 + rng.normal(0.0, 0.003, size=n_bars))
+        o[n_bars - 6 : n_bars - 1] = c[n_bars - 6 : n_bars - 1] * 1.012
+        o[-1] = c[-2] * 0.996
+
+        # Ensure >= 3.4% daily amplitude across trailing 20 bars while keeping pos60_pct <= 58%
+        h = np.maximum(o, c) * 1.020
+        low = np.minimum(o, c) * 0.979
+        low[-2] = c[-2] * 0.968
+        low[-1] = min(o[-1], c[-2] * 0.972)
+        h[-1] = c[-1] * 1.003
+
+        amt = np.full(n_bars, 8.5e9, dtype=float)
+        if high_osr_band:
+            # Heavy volume on the prior overhead peak [154:163] -> OSR lands cleanly in [0.60, 0.85)
+            amt[154:163] = 10.2e9
+        else:
+            # Light volume on the prior peak [154:165] -> clean OSR (< 0.45) while 20d avg amt (>5e9) > white horses (3.6e9)
+            amt[154:165] = 4.4e9
+        # Shrunk volume on [-4:-1], then ~1.30x rebound volume on [-1] (thrust ma5/ma20 < 1.35)
+        amt[-4:-1] = 4.2e9
+        amt[-1] = 8.2e9
+        return _df_from_ohlcv(o, h, low, c, amt)
+
+    def _make_weak_laggard_df(px0: float, *, seed: int) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        c = px0 * np.exp(np.cumsum(rng.normal(-0.0012, 0.009, size=n_bars)))
+        o = c * 1.003
+        h = np.maximum(o, c) * 1.010
+        low = np.minimum(o, c) * 0.988
+        amt = np.full(n_bars, 3.8e8, dtype=float)
+        return _df_from_ohlcv(o, h, low, c, amt)
+
+    frames: dict[str, pd.DataFrame] = {}
+    meta: dict[str, dict[str, Any]] = {}
+
+    for sym, nm, cl, px0, p5, sd in (
+        ("510300.SH", "沪深300ETF", "CN_INDEX", 4.0, -0.022, 11),
+        ("159915.SZ", "创业板ETF", "CN_CHINEXT", 2.3, -0.018, 12),
+        ("588000.SH", "科创50ETF", "CN_STAR", 1.05, -0.020, 13),
+        ("518880.SH", "黄金ETF", "CN_GOLD", 6.1, 0.008, 14),
+    ):
+        frames[sym] = _make_weak_index_df(px0, pull_5d=p5, seed=sd) if p5 < 0 else _make_white_horse_df(px0, seed=sd)
+        meta[sym] = {"symbol": sym, "name": nm, "market": "CN", "asset_class": "etf", "cluster": cl, "leveraged": False}
+
+    # 6 low-PE mega-cap white horses standing ABOVE BBI across 6 distinct clusters
+    wh_specs = [
+        ("600901.SH", "白马银行", "CN_BANK", 32.0, 101),
+        ("600902.SH", "白马水电", "CN_UTIL", 26.0, 102),
+        ("600903.SH", "白马煤神", "CN_ENERGY", 38.0, 103),
+        ("600904.SH", "白马运营商", "CN_TELECOM", 24.0, 104),
+        ("600905.SH", "白马高速", "CN_TRANS", 18.0, 105),
+        ("600906.SH", "白马红利", "CN_DIV", 29.0, 106),
+    ]
+    for sym, nm, cl, px0, sd in wh_specs:
+        frames[sym] = _make_white_horse_df(px0, seed=sd)
+        meta[sym] = {
+            "symbol": sym,
+            "name": nm,
+            "market": "CN",
+            "asset_class": "equity",
+            "cluster": cl,
+            "leveraged": False,
+            "market_cap_yi": 3200.0,
+            "avg_amount_20d_yi": 36.0,
+            "cn_spot_valuation": {"pe_ttm": 11.2, "pe_dyn": 10.5, "pb": 1.35, "total_cap_yi": 3200.0},
+        }
+
+    # 5 weak low-turnover background laggards so market breadth stays weak (~38%) & liquid pods rank >= 60th pct
+    for idx_w in range(1, 6):
+        w_sym = f"60370{idx_w}.SH"
+        frames[w_sym] = _make_weak_laggard_df(15.0 + idx_w, seed=300 + idx_w)
+        meta[w_sym] = {
+            "symbol": w_sym,
+            "name": f"弱势跟跌{idx_w}",
+            "market": "CN",
+            "asset_class": "equity",
+            "cluster": "CN_CONS",
+            "leveraged": False,
+            "market_cap_yi": 95.0,
+            "avg_amount_20d_yi": 3.8,
+            "cn_spot_valuation": {"pe_ttm": 38.0, "pe_dyn": 36.0, "pb": 2.4, "total_cap_yi": 95.0},
+        }
+
+    # 3 typical CN_FREEZE_SURVIVOR equities (20d amp >= 3.2%, below BBI, holding MA60, shrunk-vol reclaim):
+    # - 002601.SZ: clean OSR (<0.60), +2.9% rebound below BBI
+    # - 002602.SZ: clean OSR (<0.60), +6.2% low-position reclaim (exercises single_day_chase -> WAIT_PULLBACK B-cap!)
+    # - 300603.SZ: elevated OSR (0.60 <= osr < 0.85), +2.8% rebound (exercises B-floor=62 & OSR<0.60 priority sort!)
+    frz_specs = [
+        ("002601.SZ", "冰点活口芯一", "CN_SEMI", 28.0, 2.9, False, 201),
+        ("002602.SZ", "冰点反包设二", "CN_CHIP_EQ", 34.0, 6.0, False, 202),
+        ("300603.SZ", "冰点博弈科三", "CN_TECH", 25.0, 2.8, True, 203),
+    ]
+    for sym, nm, cl, px0, r1_p, hi_osr, sd in frz_specs:
+        frames[sym] = _make_freeze_survivor_df(px0, last_ret_pct=r1_p, high_osr_band=hi_osr, seed=sd)
+        meta[sym] = {
+            "symbol": sym,
+            "name": nm,
+            "market": "CN",
+            "asset_class": "equity",
+            "cluster": cl,
+            "leveraged": False,
+            "market_cap_yi": 460.0,
+            "avg_amount_20d_yi": 48.0,
+            "cn_spot_valuation": {"pe_ttm": 24.0, "pe_dyn": 21.5, "pb": 2.8, "total_cap_yi": 460.0},
+        }
+
+    class _StubFund:
+        def get_snapshot(self, market: str, symbol: str, as_of_date: str | None = None) -> dict[str, Any]:
+            if classify_asset_track(symbol, market)["is_etf"]:
+                return {"available": False}
+            is_wh = symbol.startswith("60090")
+            return {
+                "available": True,
+                "source": "PHASE3C_E2E",
+                "ttm_roe_pct": 15.5 if is_wh else 17.5,
+                "roe_pct": 15.5 if is_wh else 17.5,
+                "gross_prof": 0.32 if is_wh else 0.38,
+                "cfo_to_ni_pct": 1.15,
+                "rev_yoy_pct": 8.0 if is_wh else 24.0,
+                "ni_yoy_pct": 10.0 if is_wh else 26.0,
+                "net_margin_pct": 18.0 if is_wh else 15.0,
+            }
+
+    cov = {
+        "market": "CN",
+        "total_universe": len(meta),
+        "loaded_symbols": len(frames),
+        "live_mode": False,
+        "live_updated": 0,
+        "live_failed": 0,
+        "latest_date": dates[-1],
+    }
+    monkeypatch.setattr(scan_picks_mod, "load_market_universe", lambda market, **kw: (frames, meta, cov))
+    monkeypatch.setattr(pe, "_get_live_fund_and_cal", lambda: (_StubFund(), {}))
+    monkeypatch.setattr(pe, "load_cached_national_team_overview", lambda **kw: {})
+    with scan_picks_mod._EVAL_CACHE_LOCK:
+        scan_picks_mod._EVAL_CACHE_BY_MKT["CN"].clear()
+
+    snap = pe.run_daily_picks("CN", top_n=6, live=False, apply_hysteresis=False)
+    assert snap["ok"] is True
+    assert snap["schema_version"] == "phase3c"
+    reg_state = str((snap.get("regime") or {}).get("regime_state") or "")
+    assert reg_state in {"NEUTRAL", "RISK_OFF"}
+
+    pqr = (snap.get("cn_dual_track") or {}).get("pod_quota_routing") or {}
+    funnel = pqr.get("pod_funnel_audit") or {}
+    assert funnel.get("enriched_pod_equities", 0) >= 3
+    assert funnel.get("clean_pool_pod_equities", 0) >= 3
+    assert funnel.get("qualified_pod_pool", 0) >= 3
+    assert pqr.get("pod_floor_target", 0) >= 2
+
+    top_picks = snap.get("top_picks") or []
+    assert len(top_picks) == 6
+    freeze_winners = [
+        c for c in top_picks if (c.get("strategy_pod") or {}).get("pod_id") == "CN_FREEZE_SURVIVOR"
+    ]
+    assert len(freeze_winners) >= 2
+    by_pod_hits = ((snap.get("pod_hit_counts") or {}).get("by_pod") or {}).get("CN_FREEZE_SURVIVOR") or {}
+    assert int(by_pod_hits.get("top_picks_hits") or 0) >= 2
+
+    # Clean OSR (<0.60) survivors MUST win the 2 CN_FREEZE_SURVIVOR seats ahead of the 0.60<=osr<0.85 candidate,
+    # and the +6.2% low-position reclaim (`002602.SZ`) MUST survive as B-tier WAIT_PULLBACK with calibrated R:R!
+    winner_syms = {c["symbol"] for c in freeze_winners}
+    assert {"002601.SZ", "002602.SZ"} <= winner_syms
+    for c in freeze_winners:
+        assert c["indicators"]["above_bbi"] is False
+        assert 13 <= int(c["pillars"]["trend_alpha"]) <= 18
+        assert c["conviction_tier"] in {"A", "B"}
+        assert float(c["net_rr_pullback"] or c["net_reward_risk"] or 0.0) >= 1.15
+    c_reclaim = next(c for c in freeze_winners if c["symbol"] == "002602.SZ")
+    assert c_reclaim["action"] == "WAIT_PULLBACK"
+    assert c_reclaim["conviction_tier"] == "B"
+
+    # Also verify `300603.SZ` (0.60 <= osr < 0.85) kept B-tier floor >= 62 on pullback watch and backfills when needed
+    all_surfaced = (snap.get("top_picks") or []) + (snap.get("pullback_watch") or [])
+    c_hi_osr = next((c for c in all_surfaced if c["symbol"] == "300603.SZ"), None)
+    assert c_hi_osr is not None
+    assert 0.60 <= float(c_hi_osr["osr"]) < 0.85
+    assert c_hi_osr["conviction_tier"] == "B"
+    assert int(c_hi_osr["conviction_score"]) >= 62
