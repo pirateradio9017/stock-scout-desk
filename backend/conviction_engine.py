@@ -28,6 +28,7 @@ import requests
 
 from backend.decision_plan import (
     apply_five_pillar_hard_caps,
+    classify_buy_zone_status,
     compute_resistance_aware_rr,
     is_tail_session_window,
     resolve_action_consistent_conviction_label,
@@ -3624,19 +3625,32 @@ def allocate_portfolio_positions(
                 "net_rr_pullback": rr_ssot["net_rr_pullback"],
                 "effective_rr": rr_ssot["effective_rr"],
             }
-        act_st_u = (
-            "AVOID_EXIT"
-            if (g_tier == "D" or final_act_u == "AVOID_EXIT")
-            else (
-                "BREAKOUT_ACTION"
-                if final_act_u == "BUY_BREAKOUT"
-                else (
-                    "WAIT_PULLBACK"
-                    if final_act_u == "WAIT_PULLBACK"
-                    else ("IN_BUY_ZONE" if final_act_u == "BUY_NOW" else "NO_BUY")
-                )
-            )
+        bz_u = classify_buy_zone_status(
+            tp.get("price"),
+            tp.get("ideal_buy_low"),
+            tp.get("ideal_buy_high"),
+            tp.get("stop_loss"),
         )
+        zone_st_u = bz_u["zone_status"]
+        if zone_st_u == "BELOW_STOP":
+            act_st_u = "STOP_BREACHED"
+        elif g_tier == "D" or final_act_u == "AVOID_EXIT":
+            act_st_u = "AVOID_EXIT"
+        elif final_act_u == "BUY_BREAKOUT":
+            act_st_u = "BREAKOUT_ACTION"
+        elif final_act_u == "WAIT_PULLBACK":
+            act_st_u = "BELOW_BUY_ZONE_ABOVE_STOP" if (zone_st_u == "BELOW_BUY_ZONE_ABOVE_STOP" and g_tier in {"A", "B"}) else "WAIT_PULLBACK"
+        elif final_act_u == "BUY_NOW":
+            if zone_st_u == "IN_BUY_ZONE":
+                act_st_u = "IN_BUY_ZONE"
+            elif zone_st_u == "BELOW_BUY_ZONE_ABOVE_STOP":
+                act_st_u = "BELOW_BUY_ZONE_ABOVE_STOP"
+            elif zone_st_u == "ABOVE_BUY_ZONE":
+                act_st_u = "WAIT_PULLBACK"
+            else:
+                act_st_u = "NO_BUY"
+        else:
+            act_st_u = "BELOW_BUY_ZONE_WATCH" if zone_st_u == "BELOW_BUY_ZONE_ABOVE_STOP" else "NO_BUY"
         act_st_lbl, sz_conv_lbl = resolve_sizing_aware_action_labels(
             action_state=act_st_u,
             conviction_tier=g_tier,
@@ -3649,6 +3663,7 @@ def allocate_portfolio_positions(
             sizing_binding_constraint=str(sizing.get("sizing_binding_constraint") or ""),
             signal_track=upd_sig_trk,
         )
+        upd["zone_status"] = zone_st_u
         upd["action_state"] = act_st_u
         upd["action_state_label"] = act_st_lbl
         upd["conviction_label"] = sz_conv_lbl
@@ -3659,6 +3674,7 @@ def allocate_portfolio_positions(
         upd["raw_total_score"] = raw_tot_u
         if isinstance(upd.get("decision_plan"), dict):
             dp_sync = dict(upd["decision_plan"])
+            dp_sync["zone_status"] = zone_st_u
             dp_sync["action_state"] = act_st_u
             dp_sync["action_state_label"] = act_st_lbl
             dp_sync["legacy_action"] = final_act_u

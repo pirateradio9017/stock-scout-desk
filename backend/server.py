@@ -77,7 +77,9 @@ from backend.conviction_engine import (  # noqa: E402
 from backend.decision_plan import (  # noqa: E402
     TZ_CN as _SSOT_TZ_CN,
     TZ_ET as _SSOT_TZ_ET,
+    classify_buy_zone_status,
     is_tail_session_window,
+    resolve_action_consistent_conviction_label,
     resolve_sizing_aware_action_labels,
     sanitize_intraday_tail_copy,
 )
@@ -90,6 +92,8 @@ _SSOT_LIST_KEYS: tuple[str, ...] = (
     "pullback_watch",
     "tech_pullback_watch",
     "etf_pullback_watch",
+    "defensive_picks",
+    "risk_warnings",
     "watchlist_snapshot",
 )
 _CN_EOD_SETTLE_LOCK = threading.Lock()
@@ -143,22 +147,86 @@ def harmonize_stock_response(payload: dict[str, Any], *, now_dt: datetime | None
         or (eff_ext_g.get("active") and eff_ext_g.get("action_override"))
         or not bool(sz_dict.get("order_plan_valid", True))
     )
+    bz_info = classify_buy_zone_status(
+        tp.get("price"),
+        tp.get("ideal_buy_low"),
+        tp.get("ideal_buy_high"),
+        tp.get("stop_loss"),
+    )
+    zone_st = bz_info["zone_status"]
+    d["zone_status"] = zone_st
+    if isinstance(d.get("decision_plan"), dict):
+        d["decision_plan"]["zone_status"] = zone_st
+
     in_buy_zone = bool(
         not gated
         and tier in {"A", "B"}
         and cat in {"dip", "leader", "ignition", "hedge"}
-        and b_lo > 0
-        and b_hi > 0
-        and sl > 0
-        and px > sl
-        and b_lo * 0.998 <= px <= b_hi * 1.002
+        and zone_st == "IN_BUY_ZONE"
         and (net_rr is None or float(net_rr) >= 1.05)
     )
     cur_now = now_dt if now_dt is not None else datetime.now(_SSOT_TZ_CN if mkt == "CN" else _SSOT_TZ_ET)
     exec_sh = int(sz_dict.get("exec_shares", sz_dict.get("shares", d.get("exec_shares", 0))) or 0)
     camp_pct = float(sz_dict.get("campaign_max_pct", d.get("campaign_max_pct", d.get("position_pct", 0.0))) or 0.0)
+    hard_bad_d = bool(
+        veto.get("ice_veto")
+        or veto.get("blacklist_veto")
+        or tier == "D"
+        or cat == "avoid"
+        or str(d.get("action") or "").upper() == "AVOID_EXIT"
+    )
 
-    if in_buy_zone and str(d.get("action") or "") in {"WAIT_PULLBACK", "NO_BUY", "BUY_NOW"}:
+    if zone_st == "BELOW_STOP":
+        stop_lbl = "已破止损 · 放弃击球"
+        conv_stop = sanitize_intraday_tail_copy(
+            resolve_action_consistent_conviction_label(tier, "STOP_BREACHED", signal_track=str(d.get("signal_track") or "")),
+            mkt,
+            now_dt=cur_now,
+        )
+        d["action_state"] = "STOP_BREACHED"
+        d["action_state_label"] = stop_lbl
+        d["conviction_label"] = conv_stop
+        d["conviction_cn"] = conv_stop
+        if isinstance(d.get("decision_plan"), dict):
+            d["decision_plan"]["action_state"] = "STOP_BREACHED"
+            d["decision_plan"]["action_state_label"] = stop_lbl
+            d["decision_plan"]["conviction_label"] = conv_stop
+        r["action_short"] = stop_lbl
+        r["conviction_cn"] = conv_stop
+    elif zone_st == "BELOW_BUY_ZONE_ABOVE_STOP":
+        if not hard_bad_d:
+            if tier in {"A", "B"} and not cn_ev_sev and not is_sharp_drop_gated(d) and str(d.get("action") or "").upper() != "NO_BUY":
+                act_lbl_b, conv_lbl_b = resolve_sizing_aware_action_labels(
+                    action_state="BELOW_BUY_ZONE_ABOVE_STOP",
+                    conviction_tier=tier,
+                    symbol=str(d.get("symbol") or ""),
+                    market=mkt,
+                    asset_class=str(d.get("asset_class") or "equity"),
+                    exec_shares=exec_sh,
+                    campaign_max_pct=camp_pct,
+                    zero_share_reason_code=sz_dict.get("zero_share_reason_code"),
+                    sizing_binding_constraint=str(sz_dict.get("sizing_binding_constraint") or ""),
+                    signal_track=str(d.get("signal_track") or ""),
+                )
+                act_st_b = "BELOW_BUY_ZONE_ABOVE_STOP"
+            else:
+                act_st_b = "BELOW_BUY_ZONE_WATCH"
+                act_lbl_b = "跌破买区·守止损观察"
+                conv_lbl_b = resolve_action_consistent_conviction_label(
+                    tier, act_st_b, signal_track=str(d.get("signal_track") or "")
+                )
+            conv_lbl_b = sanitize_intraday_tail_copy(conv_lbl_b, mkt, now_dt=cur_now)
+            d["action_state"] = act_st_b
+            d["action_state_label"] = act_lbl_b
+            d["conviction_label"] = conv_lbl_b
+            d["conviction_cn"] = conv_lbl_b
+            if isinstance(d.get("decision_plan"), dict):
+                d["decision_plan"]["action_state"] = act_st_b
+                d["decision_plan"]["action_state_label"] = act_lbl_b
+                d["decision_plan"]["conviction_label"] = conv_lbl_b
+            r["action_short"] = act_lbl_b
+            r["conviction_cn"] = conv_lbl_b
+    elif in_buy_zone and str(d.get("action") or "") in {"WAIT_PULLBACK", "NO_BUY", "BUY_NOW"}:
         from backend.engine import ACTION_LABELS, build_cio_reasoning
 
         act_lbl, conv_lbl = resolve_sizing_aware_action_labels(
@@ -226,7 +294,39 @@ def harmonize_stock_response(payload: dict[str, Any], *, now_dt: datetime | None
                 f"现价位于买区 {cur}{b_lo:.{nd}f}~{cur}{b_hi:.{nd}f}，但最小申报一手止损额超当前账户风险预算，"
                 f"小账户观望不强开，破 {cur}{sl:.{nd}f} 止损"
             )
-    elif d.get("action_state") in {"IN_BUY_ZONE", "BREAKOUT_ACTION"} and d.get("action_state_label"):
+    elif zone_st == "ABOVE_BUY_ZONE" and (
+        str(d.get("action_state") or "") == "IN_BUY_ZONE"
+        or "已入买区" in str(d.get("action_state_label") or "")
+        or "已入买区" in str(r.get("action_short") or "")
+    ):
+        wait_lbl = "好票等回踩"
+        conv_wait = sanitize_intraday_tail_copy(
+            resolve_action_consistent_conviction_label(tier, "WAIT_PULLBACK", signal_track=str(d.get("signal_track") or "")),
+            mkt,
+            now_dt=cur_now,
+        )
+        d["action_state"] = "WAIT_PULLBACK"
+        d["action_state_label"] = wait_lbl
+        d["conviction_label"] = conv_wait
+        d["conviction_cn"] = conv_wait
+        if isinstance(d.get("decision_plan"), dict):
+            d["decision_plan"]["action_state"] = "WAIT_PULLBACK"
+            d["decision_plan"]["action_state_label"] = wait_lbl
+            d["decision_plan"]["conviction_label"] = conv_wait
+        r["action_short"] = wait_lbl
+        r["conviction_cn"] = conv_wait
+    elif zone_st == "UNKNOWN" and (
+        str(d.get("action_state") or "") == "IN_BUY_ZONE"
+        or "已入买区" in str(d.get("action_state_label") or "")
+    ):
+        unk_lbl = bz_info["zone_label"] or "观察等待"
+        d["action_state"] = "NO_BUY"
+        d["action_state_label"] = unk_lbl
+        if isinstance(d.get("decision_plan"), dict):
+            d["decision_plan"]["action_state"] = "NO_BUY"
+            d["decision_plan"]["action_state_label"] = unk_lbl
+        r["action_short"] = unk_lbl
+    elif d.get("action_state") in {"IN_BUY_ZONE", "BELOW_BUY_ZONE_ABOVE_STOP", "BREAKOUT_ACTION"} and d.get("action_state_label"):
         r["action_short"] = str(d["action_state_label"])
         if d.get("conviction_label"):
             d["conviction_cn"] = str(d["conviction_label"])
@@ -277,14 +377,82 @@ def harmonize_picks_response(payload: dict[str, Any], *, now_dt: datetime | None
                 or cn_ev_sev
                 or is_cn_tail_spike_gated(it)
             )
-            if (
+            bz_it = classify_buy_zone_status(
+                tp.get("price"),
+                tp.get("ideal_buy_low"),
+                tp.get("ideal_buy_high"),
+                tp.get("stop_loss"),
+            )
+            zone_st_it = bz_it["zone_status"]
+            it["zone_status"] = zone_st_it
+            if isinstance(it.get("decision_plan"), dict):
+                it["decision_plan"]["zone_status"] = zone_st_it
+            hard_bad_it = bool(
+                it.get("veto_ice")
+                or veto_obj.get("ice_veto")
+                or veto_obj.get("blacklist_veto")
+                or tier == "D"
+                or cat == "avoid"
+                or str(it.get("action") or "").upper() == "AVOID_EXIT"
+            )
+            if zone_st_it == "BELOW_STOP":
+                stop_lbl = "已破止损 · 放弃击球"
+                conv_stop = sanitize_intraday_tail_copy(
+                    resolve_action_consistent_conviction_label(tier, "STOP_BREACHED", signal_track=str(it.get("signal_track") or "")),
+                    mkt,
+                    now_dt=cur_now,
+                )
+                it["action_state"] = "STOP_BREACHED"
+                it["action_state_label"] = stop_lbl
+                it["action_short"] = stop_lbl
+                it["conviction_label"] = conv_stop
+                it["conviction_cn"] = conv_stop
+                if isinstance(it.get("decision_plan"), dict):
+                    it["decision_plan"]["action_state"] = "STOP_BREACHED"
+                    it["decision_plan"]["action_state_label"] = stop_lbl
+                    it["decision_plan"]["conviction_label"] = conv_stop
+            elif zone_st_it == "BELOW_BUY_ZONE_ABOVE_STOP":
+                if not hard_bad_it:
+                    if (
+                        tier in {"A", "B"}
+                        and not cn_ev_sev
+                        and not is_sharp_drop_gated(it)
+                        and str(it.get("action") or "").upper() != "NO_BUY"
+                    ):
+                        act_lbl_b, conv_lbl_b = resolve_sizing_aware_action_labels(
+                            action_state="BELOW_BUY_ZONE_ABOVE_STOP",
+                            conviction_tier=tier,
+                            symbol=str(it.get("symbol") or ""),
+                            market=mkt,
+                            asset_class=str(it.get("asset_class") or "equity"),
+                            exec_shares=exec_sh,
+                            campaign_max_pct=camp_pct,
+                            zero_share_reason_code=sz.get("zero_share_reason_code"),
+                            sizing_binding_constraint=str(sz.get("sizing_binding_constraint") or ""),
+                            signal_track=str(it.get("signal_track") or ""),
+                        )
+                        act_st_b = "BELOW_BUY_ZONE_ABOVE_STOP"
+                    else:
+                        act_st_b = "BELOW_BUY_ZONE_WATCH"
+                        act_lbl_b = "跌破买区·守止损观察"
+                        conv_lbl_b = resolve_action_consistent_conviction_label(
+                            tier, act_st_b, signal_track=str(it.get("signal_track") or "")
+                        )
+                    conv_lbl_b = sanitize_intraday_tail_copy(conv_lbl_b, mkt, now_dt=cur_now)
+                    it["action_state"] = act_st_b
+                    it["action_state_label"] = act_lbl_b
+                    it["action_short"] = act_lbl_b
+                    it["conviction_label"] = conv_lbl_b
+                    it["conviction_cn"] = conv_lbl_b
+                    if isinstance(it.get("decision_plan"), dict):
+                        it["decision_plan"]["action_state"] = act_st_b
+                        it["decision_plan"]["action_state_label"] = act_lbl_b
+                        it["decision_plan"]["conviction_label"] = conv_lbl_b
+            elif (
                 not gated
                 and tier in {"A", "B"}
                 and cat in {"dip", "leader", "ignition", "hedge"}
-                and b_lo > 0
-                and b_hi > 0
-                and (sl <= 0 or px > sl)
-                and b_lo * 0.998 <= px <= b_hi * 1.002
+                and zone_st_it == "IN_BUY_ZONE"
                 and (net_rr is None or float(net_rr) >= 1.05)
                 and str(it.get("action") or "") in {"WAIT_PULLBACK", "BUY_NOW"}
             ):
@@ -326,7 +494,37 @@ def harmonize_picks_response(payload: dict[str, Any], *, now_dt: datetime | None
                 rg = it.get("reasoning")
                 if isinstance(rg, dict) and isinstance(rg.get("short_why"), str):
                     rg["short_why"] = _rewrite_in_zone_pullback_copy(rg["short_why"], b_lo, b_hi, cur, nd)
-            elif str(it.get("action_state") or "") in {"IN_BUY_ZONE", "BREAKOUT_ACTION"} and it.get("action_state_label"):
+            elif zone_st_it == "ABOVE_BUY_ZONE" and (
+                str(it.get("action_state") or "") == "IN_BUY_ZONE"
+                or "已入买区" in str(it.get("action_state_label") or "")
+            ):
+                wait_lbl = "好票等回踩"
+                conv_wait = sanitize_intraday_tail_copy(
+                    resolve_action_consistent_conviction_label(tier, "WAIT_PULLBACK", signal_track=str(it.get("signal_track") or "")),
+                    mkt,
+                    now_dt=cur_now,
+                )
+                it["action_state"] = "WAIT_PULLBACK"
+                it["action_state_label"] = wait_lbl
+                it["action_short"] = wait_lbl
+                it["conviction_label"] = conv_wait
+                it["conviction_cn"] = conv_wait
+                if isinstance(it.get("decision_plan"), dict):
+                    it["decision_plan"]["action_state"] = "WAIT_PULLBACK"
+                    it["decision_plan"]["action_state_label"] = wait_lbl
+                    it["decision_plan"]["conviction_label"] = conv_wait
+            elif zone_st_it == "UNKNOWN" and (
+                str(it.get("action_state") or "") == "IN_BUY_ZONE"
+                or "已入买区" in str(it.get("action_state_label") or "")
+            ):
+                unk_lbl = bz_it["zone_label"] or "观察等待"
+                it["action_state"] = "NO_BUY"
+                it["action_state_label"] = unk_lbl
+                it["action_short"] = unk_lbl
+                if isinstance(it.get("decision_plan"), dict):
+                    it["decision_plan"]["action_state"] = "NO_BUY"
+                    it["decision_plan"]["action_state_label"] = unk_lbl
+            elif str(it.get("action_state") or "") in {"IN_BUY_ZONE", "BELOW_BUY_ZONE_ABOVE_STOP", "BREAKOUT_ACTION"} and it.get("action_state_label"):
                 it["action_short"] = str(it["action_state_label"])
 
             if outside_tail:

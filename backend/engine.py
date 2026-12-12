@@ -3954,6 +3954,7 @@ def analyze_stock(
         )
         dp_dict = dp_obj.to_dict()
         diag["decision_plan"] = dp_dict
+        diag["zone_status"] = dp_dict.get("zone_status", "UNKNOWN")
         diag["action_state"] = dp_dict["action_state"]
         diag["action_state_label"] = dp_dict["action_state_label"]
         diag["conviction_label"] = dp_dict["conviction_label"]

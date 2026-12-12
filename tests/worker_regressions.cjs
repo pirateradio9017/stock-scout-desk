@@ -216,6 +216,24 @@ function loadWorkerModule(sampleHtml = '<!doctype html><html><body>Scout Desk Te
   vm.runInContext(mHumanize[0], feCtx);
   assert.equal(feCtx.humanizeText('NIGHT_SESSION 深V反转 · AI算力链集体修复'), '夜盘 深V反转 · AI算力链集体修复');
   assert.equal(feCtx.humanizeText('23H夜盘 NIGHT_SESSION 回落，PRE_MARKET 观察'), '23H夜盘 回落，盘前 观察');
+  assert.equal(feCtx.humanizeText('状态 BELOW_BUY_ZONE_ABOVE_STOP'), '状态 买区下沿 · 贴止损博弈');
+
+  const mActCn = spaHtml.match(/const ACTION_CN = \{[\s\S]*?\n      \};/);
+  const mBzCls = spaHtml.match(/function classifyBuyZoneStatus\([\s\S]*?\n      \}/);
+  const mBzRes = spaHtml.match(/function resolveCardBuyZoneDisplay\([\s\S]*?\n      \}/);
+  assert.ok(mActCn && mBzCls && mBzRes, 'Expected 4-interval buy-zone helpers in frontend/index.html');
+  const bzCtx = vm.createContext({});
+  vm.runInContext(`${mActCn[0]}\n${mBzCls[0]}\n${mBzRes[0]}`, bzCtx);
+  const mrshDisp = bzCtx.resolveCardBuyZoneDisplay({
+    conviction_tier: 'A',
+    action: 'BUY_NOW',
+    action_state: 'IN_BUY_ZONE',
+    action_state_label: '已入买区·分批击球',
+    trade_plan: { price: 210.65, ideal_buy_low: 211.18, ideal_buy_high: 222.01, stop_loss: 206.51 },
+  });
+  assert.equal(mrshDisp.zoneStatus, 'BELOW_BUY_ZONE_ABOVE_STOP');
+  assert.equal(mrshDisp.actionLabel, '买区下沿 · 贴止损博弈');
+  assert.equal(mrshDisp.podSuffix, ' · 下沿博弈');
 
   const spaJsRaw = fs.readFileSync(WORKER_SPA_PATH, 'utf8');
   const spaJsMatch = spaJsRaw.match(/const\s+INDEX_HTML\s*=\s*("[\s\S]*");\s*\nexport\s+default\s+INDEX_HTML;\s*$/)

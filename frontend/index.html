@@ -795,6 +795,8 @@
     .sk-val { font-family: var(--mono); font-size: 13.5px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .sk-val-rr { font-size: 13px; letter-spacing: -0.025em; }
     .sk-sub { font-size: 10.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sk-sub.is-zone-warn { color: var(--ochre); font-weight: 600; letter-spacing: -0.02em; }
+    .sk-sub.is-zone-stop { color: var(--terra); font-weight: 700; letter-spacing: -0.02em; }
     .setup-ext-row {
       grid-column: 1 / -1;
       display: flex; align-items: center; justify-content: space-between; gap: 5px 10px; flex-wrap: wrap;
@@ -1079,6 +1081,7 @@
       box-shadow: 0 1px 2px rgba(30, 35, 32, 0.04);
     }
     .pod-tactical-pill.tone-ochre { border-color: rgba(184, 125, 43, 0.36) !important; }
+    .pod-tactical-pill.tone-terra { border-color: rgba(182, 74, 58, 0.36) !important; }
     .pod-contract-box {
       margin-top: 3px; padding: 6px 8px; border-radius: 8px;
       background: rgba(255, 255, 255, 0.78); border: 1px dashed rgba(46, 111, 94, 0.28);
@@ -3466,7 +3469,88 @@
         HOLD_TRIM: "逢高减仓",
         NO_BUY: "观望不买",
         AVOID_EXIT: "坚决回避",
+        BREAKOUT_ACTION: "右侧突破击球",
+        IN_BUY_ZONE: "已入买区·分批击球",
+        BELOW_BUY_ZONE_ABOVE_STOP: "买区下沿 · 贴止损博弈",
+        BELOW_BUY_ZONE_WATCH: "跌破买区·守止损观察",
+        STOP_BREACHED: "已破止损 · 放弃击球",
+        BELOW_STOP: "已破止损 · 放弃击球",
       };
+
+      function classifyBuyZoneStatus(price, buyLow, buyHigh, stopLoss) {
+        const toPos = (v) => {
+          if (v === null || v === undefined || v === "" || typeof v === "boolean") return null;
+          const n = Number(v);
+          return Number.isFinite(n) && n > 0 ? n : null;
+        };
+        const px = toPos(price);
+        const lo = toPos(buyLow);
+        const rawHi = toPos(buyHigh);
+        const hi = lo !== null && rawHi !== null ? Math.max(lo, rawHi) : rawHi;
+        const sl = toPos(stopLoss);
+        const EPS = 1e-9;
+
+        if (px === null) {
+          return { zoneStatus: "UNKNOWN", label: "观察等待", podSuffix: "", podTone: "tone-ochre" };
+        }
+        if (sl !== null && px <= sl + EPS) {
+          return { zoneStatus: "BELOW_STOP", label: "已破止损 · 放弃击球", podSuffix: "", podTone: "tone-terra" };
+        }
+        if (hi !== null && px > hi + EPS) {
+          return { zoneStatus: "ABOVE_BUY_ZONE", label: "好票等回踩", podSuffix: "", podTone: "tone-ochre" };
+        }
+        if (lo !== null && hi !== null && px >= lo - EPS && px <= hi + EPS) {
+          return { zoneStatus: "IN_BUY_ZONE", label: "已入买区·分批击球", podSuffix: " · 击球区", podTone: "tone-sage" };
+        }
+        if (lo !== null && px < lo - EPS) {
+          if (sl !== null) {
+            return { zoneStatus: "BELOW_BUY_ZONE_ABOVE_STOP", label: "买区下沿 · 贴止损博弈", podSuffix: " · 下沿博弈", podTone: "tone-ochre" };
+          }
+          return { zoneStatus: "UNKNOWN", label: "跌破买区 · 观望", podSuffix: "", podTone: "tone-ochre" };
+        }
+        return { zoneStatus: "UNKNOWN", label: "观察等待", podSuffix: "", podTone: "tone-ochre" };
+      }
+
+      function resolveCardBuyZoneDisplay(x, fallbackLabel = "") {
+        const tp = (x && x.trade_plan) || {};
+        const bz = classifyBuyZoneStatus(tp.price, tp.ideal_buy_low, tp.ideal_buy_high, tp.stop_loss);
+        const rawLbl = String(fallbackLabel || (x && (x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action)) || "").trim();
+        const tier = String((x && x.conviction_tier) || "").trim().toUpperCase();
+        const actState = String((x && x.action_state) || "").trim().toUpperCase();
+        const act = String((x && x.action) || "").trim().toUpperCase();
+        const isHardAvoid = tier === "D" || (x && x.category === "avoid") || act === "AVOID_EXIT" || actState === "AVOID_EXIT";
+        const hasFalseInZoneCopy = /已入买区|分批击球|可分批买/.test(rawLbl);
+
+        if (bz.zoneStatus === "BELOW_STOP") {
+          return { zoneStatus: "BELOW_STOP", actionLabel: "已破止损 · 放弃击球", podSuffix: "", podTone: "tone-terra", subCls: " is-zone-stop" };
+        }
+        if (bz.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP") {
+          if (isHardAvoid) {
+            return { zoneStatus: bz.zoneStatus, actionLabel: rawLbl || "风控回避·禁手", podSuffix: "", podTone: "tone-ochre", subCls: "" };
+          }
+          if (actState === "BELOW_BUY_ZONE_WATCH" || (tier === "C" && act === "NO_BUY")) {
+            return { zoneStatus: bz.zoneStatus, actionLabel: "跌破买区·守止损观察", podSuffix: "", podTone: "tone-ochre", subCls: " is-zone-warn" };
+          }
+          const lbl = rawLbl && rawLbl.startsWith("买区下沿") ? rawLbl : "买区下沿 · 贴止损博弈";
+          return { zoneStatus: bz.zoneStatus, actionLabel: lbl, podSuffix: " · 下沿博弈", podTone: "tone-ochre", subCls: " is-zone-warn" };
+        }
+        if (bz.zoneStatus === "IN_BUY_ZONE") {
+          if (isHardAvoid) {
+            return { zoneStatus: bz.zoneStatus, actionLabel: rawLbl || "风控回避·禁手", podSuffix: "", podTone: "tone-ochre", subCls: "" };
+          }
+          const allowHitZone = actState === "IN_BUY_ZONE" || (!actState && act === "BUY_NOW" && tier !== "C");
+          if (allowHitZone) {
+            return { zoneStatus: bz.zoneStatus, actionLabel: rawLbl || "已入买区·分批击球", podSuffix: " · 击球区", podTone: "tone-sage", subCls: "" };
+          }
+          return { zoneStatus: bz.zoneStatus, actionLabel: rawLbl || "好票等回踩", podSuffix: "", podTone: "tone-ochre", subCls: "" };
+        }
+        if (bz.zoneStatus === "ABOVE_BUY_ZONE") {
+          const lbl = hasFalseInZoneCopy ? "好票等回踩" : (rawLbl || "好票等回踩");
+          return { zoneStatus: bz.zoneStatus, actionLabel: lbl, podSuffix: "", podTone: "tone-ochre", subCls: "" };
+        }
+        const unkLbl = hasFalseInZoneCopy ? (bz.label || "观察等待") : (rawLbl || bz.label || "观察等待");
+        return { zoneStatus: "UNKNOWN", actionLabel: unkLbl, podSuffix: "", podTone: "tone-ochre", subCls: "" };
+      }
 
       const REGIME_CN = {
         RISK_ON: "顺风进攻",
@@ -3664,6 +3748,11 @@
           .replace(/\bOPENING_BUFFER\b/g, "开盘防抖观察")
           .replace(/\bBUY_NOW\b/g, "可分批买")
           .replace(/\bBUY_BREAKOUT\b/g, "等突破买")
+          .replace(/\bBREAKOUT_ACTION\b/g, "右侧突破击球")
+          .replace(/\bIN_BUY_ZONE\b/g, "已入买区·分批击球")
+          .replace(/\bBELOW_BUY_ZONE_ABOVE_STOP\b/g, "买区下沿 · 贴止损博弈")
+          .replace(/\bBELOW_BUY_ZONE_WATCH\b/g, "跌破买区·守止损观察")
+          .replace(/\bSTOP_BREACHED\b/g, "已破止损 · 放弃击球")
           .replace(/\bWAIT_PULLBACK\b/g, "好票等回踩")
           .replace(/\bHOLD_TRIM\b/g, "逢高减仓")
           .replace(/\bNO_BUY\b/g, "观望不买")
@@ -3717,9 +3806,9 @@
       }
 
       function actionBucket(action) {
-        if (action === "BUY_NOW" || action === "BUY_BREAKOUT") return "buy";
-        if (action === "WAIT_PULLBACK" || action === "HOLD_TRIM") return "wait";
-        if (action === "AVOID_EXIT") return "avoid";
+        if (action === "BUY_NOW" || action === "BUY_BREAKOUT" || action === "IN_BUY_ZONE" || action === "BREAKOUT_ACTION") return "buy";
+        if (action === "WAIT_PULLBACK" || action === "HOLD_TRIM" || action === "BELOW_BUY_ZONE_ABOVE_STOP" || action === "BELOW_BUY_ZONE_WATCH") return "wait";
+        if (action === "AVOID_EXIT" || action === "STOP_BREACHED" || action === "BELOW_STOP") return "avoid";
         return "neutral";
       }
 
@@ -4358,11 +4447,14 @@
 
         // Verdict pill (Trading-Desk Conviction Tier + Score + Action)
         const vPill = $("verdictPill");
-        const vTone = d.conviction_tier === "A" ? "buy" : d.conviction_tier === "D" ? "avoid" : d.conviction_tier === "B" ? (bucket === "buy" ? "buy" : "wait") : bucket;
+        const detailBzDisp = resolveCardBuyZoneDisplay(d, r.action_short || d.action_state_label || ACTION_CN[d.action] || d.action);
+        const vTone = detailBzDisp.zoneStatus === "BELOW_STOP"
+          ? "avoid"
+          : (d.conviction_tier === "A" ? "buy" : d.conviction_tier === "D" ? "avoid" : d.conviction_tier === "B" ? (bucket === "buy" ? "buy" : "wait") : bucket);
         vPill.className = "conv-pill conv-" + vTone;
         $("verdictLabel").textContent = d.conviction_tier
-          ? `${d.conviction_tier}级 · ${r.action_short || ACTION_CN[d.action] || d.action}`
-          : (r.action_short || ACTION_CN[d.action] || d.action);
+          ? `${d.conviction_tier}级 · ${detailBzDisp.actionLabel}`
+          : detailBzDisp.actionLabel;
         $("scoreVal").textContent = `${d.conviction_score ?? d.fusion_score}分`;
 
         // Watchlist toggle
@@ -4455,7 +4547,12 @@
         const podTag = sp.tactical_tag || sp.pod_label || sp.pod_id;
         const podReasons = [];
         if (Number.isFinite(Number(sp.buy_zone_low)) && Number.isFinite(Number(sp.buy_zone_high))) {
-          podReasons.push(`战术买区 ${fmtPx(sp.buy_zone_low, cur)}~${fmtPx(sp.buy_zone_high, cur)}（${sp.in_buy_zone ? "击球区内" : "等回踩买区"}）`);
+          const tpForPod = d.trade_plan || {};
+          const podBz = classifyBuyZoneStatus(tpForPod.price, sp.buy_zone_low, sp.buy_zone_high, tpForPod.stop_loss);
+          const podBzTxt = podBz.zoneStatus === "BELOW_STOP"
+            ? "已破止损"
+            : (podBz.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP" ? "下沿贴止损博弈" : (podBz.zoneStatus === "IN_BUY_ZONE" ? "击球区内" : "等回踩买区"));
+          podReasons.push(`战术买区 ${fmtPx(sp.buy_zone_low, cur)}~${fmtPx(sp.buy_zone_high, cur)}（${podBzTxt}）`);
         }
         if (Number.isFinite(Number(ec.stop_price))) {
           podReasons.push(`退场契约：止损 ${fmtPx(ec.stop_price, cur)}${ec.stop_rule ? `（${ec.stop_rule}）` : ""}`);
@@ -4654,11 +4751,18 @@
         const singlePodHtml = spSingle ? (() => {
           const ecS = spSingle.exit_contract || {};
           const stopRelS = formatPodStopHierarchy(ecS, tp, cur);
+          const cardBzS = resolveCardBuyZoneDisplay(d, d.action_state_label || d.action_short || ACTION_CN[d.action] || d.action);
+          const podOwnBz = classifyBuyZoneStatus(tp.price, spSingle.buy_zone_low, spSingle.buy_zone_high, tp.stop_loss);
+          const podZoneBadgeHtml = podOwnBz.zoneStatus === "IN_BUY_ZONE" && cardBzS.zoneStatus === "IN_BUY_ZONE"
+            ? ' <span class="pill tone-sage" style="padding:0.5px 6px;font-size:10px;">击球区内</span>'
+            : (cardBzS.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP"
+                ? ' <span class="pill tone-ochre" style="padding:0.5px 6px;font-size:10px;">下沿博弈</span>'
+                : "");
           return `
           <div class="single-pod-bar">
             <div class="single-pod-left">
-              <span class="pill ${spSingle.in_buy_zone ? "tone-sage" : "tone-ochre"} pod-tactical-pill">◆ ${spSingle.resonance_count > 1 ? "多战术共振 · " : "正交战术 · "}${esc(spSingle.tactical_tag || "")} (${Number(spSingle.pod_score || 0).toFixed(0)}分)</span>
-              <span>战术买区 <b class="mono" style="color:var(--sage);">${fmtPx(spSingle.buy_zone_low, cur)} ~ ${fmtPx(spSingle.buy_zone_high, cur)}</b>${spSingle.in_buy_zone ? ' <span class="pill tone-sage" style="padding:0.5px 6px;font-size:10px;">击球区内</span>' : ""}</span>
+              <span class="pill ${cardBzS.podTone} pod-tactical-pill">◆ ${spSingle.resonance_count > 1 ? "多战术共振 · " : "正交战术 · "}${esc(spSingle.tactical_tag || "")} (${Number(spSingle.pod_score || 0).toFixed(0)}分)</span>
+              <span>战术买区 <b class="mono" style="color:var(--sage);">${fmtPx(spSingle.buy_zone_low, cur)} ~ ${fmtPx(spSingle.buy_zone_high, cur)}</b>${podZoneBadgeHtml}</span>
             </div>
             <div class="single-pod-right">
               <span class="pod-c-stop">${esc(stopRelS.badge)}${stopRelS.detail ? `（${esc(stopRelS.detail)}）` : ""}</span>
@@ -8309,11 +8413,15 @@
           const anchorTag = x.anchor_badge
             ? `<span class="m-session-pill ${x.anchor_retained ? "tone-slate" : "tone-ochre"}" title="${x.anchor_retained ? "延续上期官方基准核心标的（强滞回防抖锁保护）" : "本批新晋核心标的"}">${esc(x.anchor_badge)}</span>`
             : "";
+          const bzDisp = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action);
           const spCard = (!isRiskContrast && tier !== "D" && x.strategy_pod && x.strategy_pod.pod_id) ? x.strategy_pod : null;
           const isEtfMomCard = Boolean(spCard && spCard.pod_id === "etf_momentum");
           const podDispTag = spCard ? (spCard.tactical_tag || spCard.pod_label || (isEtfMomCard ? "ETF动量轮动" : "")) : "";
+          const podPillTone = isEtfMomCard
+            ? (bzDisp.zoneStatus === "BELOW_STOP" ? "tone-terra" : "tone-sage")
+            : bzDisp.podTone;
           const podTagHtml = (spCard && podDispTag)
-            ? `<span class="m-session-pill pod-tactical-pill ${isEtfMomCard ? "tone-sage" : (spCard.in_buy_zone ? "tone-sage" : "tone-ochre")}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : (isEtfMomCard ? "" : "战术·")}${esc(podDispTag)}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
+            ? `<span class="m-session-pill pod-tactical-pill ${podPillTone}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : (isEtfMomCard ? "" : "战术·")}${esc(podDispTag)}${bzDisp.podSuffix}</span>`
             : "";
           const critiqueItemsRaw = formatCritiqueAdjustmentsCn(x.critique_adjustments);
           const critiqueItems = critiqueItemsRaw.filter((ci) => {
@@ -8425,7 +8533,7 @@
           const chg = x.indicators && x.indicators.ret_1d_pct !== null && x.indicators.ret_1d_pct !== undefined
             ? `<span class="${x.indicators.ret_1d_pct >= 0 ? "up-txt" : "down-txt"} mono" style="font-size:11.5px;">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
             : "";
-          const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
+          const actCn = bzDisp.actionLabel;
           const activeUsSess = (snap.market === "US" && isLatestView && STATE.usSession) ? STATE.usSession : (snap.us_session || null);
           const isUsNonRegular = x.market === "US" && Boolean(activeUsSess && activeUsSess.session && activeUsSess.session !== "REGULAR");
           const eqPick = x.extended_quote;
@@ -8569,7 +8677,7 @@
                 <div class="sk-col">
                   <span class="sk-lbl">${x.market === "US" && (hasExtQuote || isUsNonRegular) ? "常规收盘" : "现价"}</span>
                   <strong class="sk-val">${fmtPx(tp.price, cur)} ${chg}</strong>
-                  <span class="sk-sub">${esc(actCn)}</span>
+                  <span class="sk-sub${bzDisp.subCls}" title="${esc(actCn)}">${esc(actCn)}</span>
                 </div>
                 <div class="sk-col">
                   <span class="sk-lbl">距52周高</span>
@@ -8660,11 +8768,12 @@
         const pbRows = filteredPullbackList.length
           ? filteredPullbackList.map((x) => {
               const tp = x.trade_plan;
-              const bkt = x.conviction_tier === "D" ? "avoid" : actionBucket(x.action);
+              const bzPb = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action);
+              const bkt = x.conviction_tier === "D" || bzPb.zoneStatus === "BELOW_STOP" ? "avoid" : (bzPb.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP" ? "wait" : actionBucket(x.action_state || x.action));
               const chg = x.indicators && x.indicators.ret_1d_pct !== null && x.indicators.ret_1d_pct !== undefined
                 ? ` <span class="${x.indicators.ret_1d_pct >= 0 ? "up-txt" : "down-txt"}">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
                 : "";
-              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = bzPb.actionLabel;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               const podPrefix = (x.strategy_pod && x.strategy_pod.tactical_tag) ? `◆${x.strategy_pod.tactical_tag}` : ""; const baseTags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · "); const tags = [podPrefix, baseTags].filter(Boolean).join(" · ");
               return `<tr>
@@ -8682,11 +8791,12 @@
         const pbMobCards = filteredPullbackList.length
           ? filteredPullbackList.map((x) => {
               const tp = x.trade_plan;
-              const bkt = x.conviction_tier === "D" ? "avoid" : actionBucket(x.action);
+              const bzPbM = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action);
+              const bkt = x.conviction_tier === "D" || bzPbM.zoneStatus === "BELOW_STOP" ? "avoid" : (bzPbM.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP" ? "wait" : actionBucket(x.action_state || x.action));
               const chg = x.indicators && x.indicators.ret_1d_pct !== null && x.indicators.ret_1d_pct !== undefined
                 ? ` <span class="${x.indicators.ret_1d_pct >= 0 ? "up-txt" : "down-txt"}">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
                 : "";
-              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
+              const actCn = bzPbM.actionLabel;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               const podPrefix = (x.strategy_pod && x.strategy_pod.tactical_tag) ? `◆${x.strategy_pod.tactical_tag}` : ""; const baseTags = x.valuation_tag || (x.short_playbooks || x.triggered_labels || []).slice(0, 2).map((t) => t.replace(/^P\d+·/, "")).join(" · "); const tags = [podPrefix, baseTags].filter(Boolean).join(" · ");
               return `
@@ -8714,8 +8824,9 @@
         const wlRows = wlList.length
           ? wlList.map((x) => {
               const tp = x.trade_plan;
-              const bkt = x.conviction_tier === "D" ? "avoid" : actionBucket(x.action);
-              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
+              const bzWl = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action);
+              const bkt = x.conviction_tier === "D" || bzWl.zoneStatus === "BELOW_STOP" ? "avoid" : (bzWl.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP" ? "wait" : actionBucket(x.action_state || x.action));
+              const actCn = bzWl.actionLabel;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               return `<tr>
                 <td class="tbl-sym-cell"><button type="button" class="sym-jump" style="font-size:13.5px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button><span class="tbl-sub">${esc(x.name)}</span></td>
@@ -8732,8 +8843,9 @@
         const wlMobCards = wlList.length
           ? wlList.map((x) => {
               const tp = x.trade_plan;
-              const bkt = x.conviction_tier === "D" ? "avoid" : actionBucket(x.action);
-              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
+              const bzWlM = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action);
+              const bkt = x.conviction_tier === "D" || bzWlM.zoneStatus === "BELOW_STOP" ? "avoid" : (bzWlM.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP" ? "wait" : actionBucket(x.action_state || x.action));
+              const actCn = bzWlM.actionLabel;
               const scoreLbl = x.conviction_tier ? `${x.conviction_tier}级 ${x.conviction_score} · ${actCn}` : `${actCn} · ${x.fusion_score}`;
               const rrgStr = x.category_label || x.rrg_short || RRG_CN[x.rrg_quadrant] || x.rrg_quadrant;
               const riskTxt = humanizeText((x.reasoning && x.reasoning.risk_guard) || "-");
@@ -8772,8 +8884,9 @@
         const ignRows = ignList.length
           ? ignList.map((x) => {
               const tp = x.trade_plan;
-              const bkt = actionBucket(x.action);
-              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
+              const bzIgn = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action);
+              const bkt = bzIgn.zoneStatus === "BELOW_STOP" ? "avoid" : (bzIgn.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP" ? "wait" : actionBucket(x.action_state || x.action));
+              const actCn = bzIgn.actionLabel;
               return `<tr>
                 <td class="tbl-sym-cell"><button type="button" class="sym-jump" style="font-size:13.5px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button><span class="tbl-sub">${esc(x.name)}</span></td>
                 <td><span class="pill ${bkt === "buy" ? "tone-sage" : bkt === "wait" ? "tone-ochre" : "tone-slate"}">${esc(actCn)} · ${x.fusion_score}</span></td>
@@ -8788,8 +8901,9 @@
         const ignMobCards = ignList.length
           ? ignList.map((x) => {
               const tp = x.trade_plan;
-              const bkt = actionBucket(x.action);
-              const actCn = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action;
+              const bzIgnM = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action);
+              const bkt = bzIgnM.zoneStatus === "BELOW_STOP" ? "avoid" : (bzIgnM.zoneStatus === "BELOW_BUY_ZONE_ABOVE_STOP" ? "wait" : actionBucket(x.action_state || x.action));
+              const actCn = bzIgnM.actionLabel;
               return `<div class="mob-row-card">
                 <div class="mob-row-top">
                   <div class="mob-row-id"><button type="button" class="sym-jump" style="font-size:14px;" data-jump="${esc(x.symbol)}">${esc(x.symbol)}</button><span class="mob-row-name">${esc(x.name)}</span></div>
@@ -9208,7 +9322,7 @@
                 const chgE = x.indicators && isNumSafe(x.indicators.ret_1d_pct)
                   ? ` <span class="${Number(x.indicators.ret_1d_pct) >= 0 ? "up-txt" : "down-txt"}">${fmtSigned(x.indicators.ret_1d_pct, 1, "%")}</span>`
                   : "";
-                const actCnE = x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action || "";
+                const actCnE = resolveCardBuyZoneDisplay(x, x.action_state_label || x.action_short || ACTION_CN[x.action] || x.action || "").actionLabel;
                 const noteE = humanizeText(x.valuation_tag || x.catalyst_note || "ETF专属三维评分 · 免单票PE估值/财报雷");
                 return `
                   <div class="etf-rot-card${inMain ? " is-in-main" : ""}">

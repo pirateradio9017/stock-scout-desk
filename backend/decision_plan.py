@@ -43,17 +43,29 @@ TZ_ET = ZoneInfo("America/New_York")
 ActionState = Literal[
     "BREAKOUT_ACTION",
     "IN_BUY_ZONE",
+    "BELOW_BUY_ZONE_ABOVE_STOP",
     "WAIT_PULLBACK",
     "BELOW_BUY_ZONE_WATCH",
+    "STOP_BREACHED",
     "NO_BUY",
     "AVOID_EXIT",
+]
+
+BuyZoneStatus = Literal[
+    "ABOVE_BUY_ZONE",
+    "IN_BUY_ZONE",
+    "BELOW_BUY_ZONE_ABOVE_STOP",
+    "BELOW_STOP",
+    "UNKNOWN",
 ]
 
 ACTION_STATE_LABELS_CN: dict[ActionState, str] = {
     "BREAKOUT_ACTION": "右侧突破击球",
     "IN_BUY_ZONE": "已入买区·分批击球",
+    "BELOW_BUY_ZONE_ABOVE_STOP": "买区下沿 · 贴止损博弈",
     "WAIT_PULLBACK": "好票等回踩",
     "BELOW_BUY_ZONE_WATCH": "跌破买区·守止损观察",
+    "STOP_BREACHED": "已破止损 · 放弃击球",
     "NO_BUY": "观察等待",
     "AVOID_EXIT": "风控回避·禁手",
 }
@@ -223,6 +235,76 @@ def _sf(val: Any) -> float | None:
         return None
 
 
+def classify_buy_zone_status(
+    price: Any,
+    buy_zone_low: Any,
+    buy_zone_high: Any,
+    stop_loss: Any,
+) -> dict[str, str]:
+    """Classify `price` into 4 strictly mutually exclusive geometric buy-zone intervals.
+
+    Intervals (with safe degradation when `buy_zone_low`, `buy_zone_high`, or `stop_loss` is missing):
+      1. `ABOVE_BUY_ZONE`            (`price > buy_zone_high`)
+      2. `IN_BUY_ZONE`               (`buy_zone_low <= price <= buy_zone_high`, and `price > stop_loss` when present)
+      3. `BELOW_BUY_ZONE_ABOVE_STOP` (`stop_loss < price < buy_zone_low`)
+      4. `BELOW_STOP`                (`price <= stop_loss`)
+    """
+    eps = 1e-9
+    px_raw = _sf(price)
+    lo_raw = _sf(buy_zone_low)
+    hi_raw = _sf(buy_zone_high)
+    sl_raw = _sf(stop_loss)
+
+    px = px_raw if (px_raw is not None and px_raw > 0.0) else None
+    lo = lo_raw if (lo_raw is not None and lo_raw > 0.0) else None
+    hi = hi_raw if (hi_raw is not None and hi_raw > 0.0) else None
+    if lo is not None and hi is not None and hi < lo:
+        hi = lo
+    sl = sl_raw if (sl_raw is not None and sl_raw > 0.0) else None
+
+    if px is None:
+        return {
+            "zone_status": "UNKNOWN",
+            "zone_label": "观察等待",
+            "pod_suffix": "",
+        }
+    if sl is not None and px <= sl + eps:
+        return {
+            "zone_status": "BELOW_STOP",
+            "zone_label": "已破止损 · 放弃击球",
+            "pod_suffix": "",
+        }
+    if hi is not None and px > hi + eps:
+        return {
+            "zone_status": "ABOVE_BUY_ZONE",
+            "zone_label": "好票等回踩",
+            "pod_suffix": "",
+        }
+    if lo is not None and hi is not None and (lo - eps) <= px <= (hi + eps):
+        return {
+            "zone_status": "IN_BUY_ZONE",
+            "zone_label": "已入买区·分批击球",
+            "pod_suffix": " · 击球区",
+        }
+    if lo is not None and px < lo - eps:
+        if sl is not None:
+            return {
+                "zone_status": "BELOW_BUY_ZONE_ABOVE_STOP",
+                "zone_label": "买区下沿 · 贴止损博弈",
+                "pod_suffix": " · 下沿博弈",
+            }
+        return {
+            "zone_status": "UNKNOWN",
+            "zone_label": "跌破买区 · 观望",
+            "pod_suffix": "",
+        }
+    return {
+        "zone_status": "UNKNOWN",
+        "zone_label": "观察等待",
+        "pod_suffix": "",
+    }
+
+
 # ---------------------------------------------------------------------------
 # 1. Exact Lot Rounder (`round_ashare_shares` & `round_market_shares`)
 # ---------------------------------------------------------------------------
@@ -334,7 +416,7 @@ def resolve_action_consistent_conviction_label(tier: str, action_state: str, *, 
     st = str(action_state or "NO_BUY").upper()
     trk = str(signal_track or "").upper()
     is_pb_track = trk == "PULLBACK_DIP"
-    if t == "D" or st == "AVOID_EXIT":
+    if t == "D" or st in {"AVOID_EXIT", "STOP_BREACHED"}:
         return "D级 · 风控否决回避"
     if t == "C":
         return "C级 · 等待确认信号"
@@ -342,6 +424,8 @@ def resolve_action_consistent_conviction_label(tier: str, action_state: str, *, 
         return "A级 · 优质标的等回踩" if t == "A" else "B级 · 跟踪等待回踩"
     if st in {"NO_BUY", "BELOW_BUY_ZONE_WATCH"}:
         return "A级 · 高质标的待确认" if t == "A" else ("B级 · 回踩企稳观察" if is_pb_track else "B级 · 右侧试错观察")
+    if st == "BELOW_BUY_ZONE_ABOVE_STOP":
+        return "A级 · 下沿贴止损博弈" if t == "A" else "B级 · 下沿贴止损观察"
     if st == "BREAKOUT_ACTION":
         return "A级 · 右侧突破击球" if t == "A" else "B级 · 右侧突破试错"
     # IN_BUY_ZONE / BUY_NOW
@@ -378,7 +462,7 @@ def resolve_sizing_aware_action_labels(
     base_act_lbl = ACTION_STATE_LABELS_CN.get(st, st)  # type: ignore[arg-type]
     base_conv_lbl = resolve_action_consistent_conviction_label(t, st, signal_track=signal_track)
 
-    if exec_shares is None or st not in {"IN_BUY_ZONE", "BREAKOUT_ACTION"}:
+    if exec_shares is None or st not in {"IN_BUY_ZONE", "BELOW_BUY_ZONE_ABOVE_STOP", "BREAKOUT_ACTION"}:
         return base_act_lbl, base_conv_lbl
 
     sh = int(exec_shares)
@@ -399,7 +483,11 @@ def resolve_sizing_aware_action_labels(
         )
     )
     if over_budget_zero:
-        act_lbl = "已入买区·一手超预算" if st == "IN_BUY_ZONE" else "右侧突破·一手超预算"
+        act_lbl = (
+            "已入买区·一手超预算"
+            if st == "IN_BUY_ZONE"
+            else ("买区下沿·一手超预算" if st == "BELOW_BUY_ZONE_ABOVE_STOP" else "右侧突破·一手超预算")
+        )
         conv_lbl = f"{t}级 · 一手超预算(0股)" if t in {"A", "B"} else base_conv_lbl
         return act_lbl, conv_lbl
 
@@ -868,6 +956,7 @@ class DecisionPlan:
     sizing_binding_constraint: str = ""
     min_lot_risk_pct: float = 0.0
     raw_total_score: int = 0
+    zone_status: str = "UNKNOWN"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -929,51 +1018,67 @@ def build_decision_plan(
     piv_px = round(float(breakout_pivot), nd)
     redline_px = round(float(chase_redline), nd)
 
-    # 1. Pure Geometric Action State Resolution
-    stop_breached = px <= sl_px + 1e-9
+    # 1. Pure Geometric Action State Resolution (4 strictly mutually exclusive buy-zone intervals;
+    #    legacy_act & sizing_entry remain 100% invariant for zero scoring / sizing / R:R drift)
+    stop_breached = sl_px > 0 and px <= sl_px + 1e-9
     is_track_a = str(signal_track).upper() == "RIGHT_SIDE_LEADER"
+    bz_info = classify_buy_zone_status(px, b_lo, b_hi, sl_px)
+    zone_status = bz_info["zone_status"]
 
     if hard_veto or str(conviction_tier).upper() == "D" or stop_breached:
-        act_state: ActionState = "AVOID_EXIT"
         legacy_act = "AVOID_EXIT"
     elif force_wait_pullback and not gated_wait and str(conviction_tier).upper() in {"A", "B"}:
-        act_state = "WAIT_PULLBACK"
         legacy_act = "WAIT_PULLBACK"
     elif is_track_a and breakout_vol_ok and px >= piv_px * 0.998 and px <= redline_px and not gated_wait:
-        act_state = "BREAKOUT_ACTION"
         legacy_act = "BUY_BREAKOUT"
-    elif px > b_hi * 1.01:
-        act_state = "WAIT_PULLBACK"
+    elif b_hi > 0 and px > b_hi * 1.01:
         legacy_act = "WAIT_PULLBACK"
-    elif b_lo <= px <= b_hi * 1.01:
+    elif b_lo > 0 and b_hi > 0 and b_lo <= px <= b_hi * 1.01:
         if gated_wait:
-            act_state = "NO_BUY"
             legacy_act = "NO_BUY"
         elif str(conviction_tier).upper() in {"A", "B"}:
-            act_state = "IN_BUY_ZONE"
             legacy_act = "BUY_NOW"
         else:
-            act_state = "NO_BUY"
             legacy_act = "NO_BUY"
     else:
-        # Below buy_zone_low but still above stop_loss
         if gated_wait or str(conviction_tier).upper() not in {"A", "B"}:
-            act_state = "BELOW_BUY_ZONE_WATCH"
             legacy_act = "NO_BUY"
         else:
-            act_state = "IN_BUY_ZONE"
             legacy_act = "BUY_NOW"
 
-    # Consistent conviction label (NEVER "真金白银击球" when WAIT_PULLBACK!)
+    if stop_breached:
+        act_state: ActionState = "STOP_BREACHED"
+    elif hard_veto or str(conviction_tier).upper() == "D":
+        act_state = "AVOID_EXIT"
+    elif force_wait_pullback and not gated_wait and str(conviction_tier).upper() in {"A", "B"}:
+        act_state = "WAIT_PULLBACK"
+    elif is_track_a and breakout_vol_ok and px >= piv_px * 0.998 and px <= redline_px and not gated_wait:
+        act_state = "BREAKOUT_ACTION"
+    elif zone_status == "ABOVE_BUY_ZONE":
+        act_state = "WAIT_PULLBACK"
+    elif zone_status == "IN_BUY_ZONE":
+        if gated_wait or str(conviction_tier).upper() not in {"A", "B"}:
+            act_state = "NO_BUY"
+        else:
+            act_state = "IN_BUY_ZONE"
+    elif zone_status == "BELOW_BUY_ZONE_ABOVE_STOP":
+        if gated_wait or str(conviction_tier).upper() not in {"A", "B"}:
+            act_state = "BELOW_BUY_ZONE_WATCH"
+        else:
+            act_state = "BELOW_BUY_ZONE_ABOVE_STOP"
+    else:
+        act_state = "NO_BUY"
+
+    # Consistent conviction label (NEVER "真金白银击球" when WAIT_PULLBACK or outside buy zone!)
     conv_label = resolve_action_consistent_conviction_label(conviction_tier, act_state, signal_track=signal_track)
 
     # 2. Unified Campaign Max % vs First-Tranche Executable % & Rounded Shares
-    eff_campaign_pct = 0.0 if act_state in {"AVOID_EXIT", "NO_BUY"} else max(0.0, float(campaign_max_pct or 0.0))
-    # First-tranche execution sizing: WAIT_PULLBACK plans entry at buy_zone_mid; IN_BUY_ZONE / BREAKOUT at current_price/pivot
-    if act_state == "BREAKOUT_ACTION":
+    eff_campaign_pct = 0.0 if legacy_act in {"AVOID_EXIT", "NO_BUY"} else max(0.0, float(campaign_max_pct or 0.0))
+    # First-tranche execution sizing: driven by legacy_act so sizing & R:R stay 100% drift-free
+    if legacy_act == "BUY_BREAKOUT":
         sizing_entry = max(px, piv_px)
         entry_basis = "breakout_trigger"
-    elif act_state == "WAIT_PULLBACK":
+    elif legacy_act == "WAIT_PULLBACK":
         sizing_entry = b_mid
         entry_basis = "pullback_mid"
     else:
@@ -1119,4 +1224,5 @@ def build_decision_plan(
         sizing_binding_constraint=bind_c,
         min_lot_risk_pct=round(min_lot_risk_pct, 2),
         raw_total_score=raw_total_sc,
+        zone_status=zone_status,
     )

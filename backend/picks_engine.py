@@ -152,6 +152,7 @@ from backend.cn_market_intel import (  # noqa: E402
 )
 from backend.decision_plan import (  # noqa: E402
     build_decision_plan,
+    classify_buy_zone_status,
     compute_resistance_aware_rr,
     is_tail_session_window,
     resolve_action_consistent_conviction_label,
@@ -1640,6 +1641,7 @@ def _enrich_pick_item(
         "full_universe_rs_pct_rank": item.get("full_universe_rs_pct_rank"),
         "track_a_liquidity_ok": item.get("track_a_liquidity_ok"),
         "decision_plan": dp_dict,
+        "zone_status": dp_dict.get("zone_status", "UNKNOWN"),
         "action_state": dp_dict["action_state"],
         "action_state_label": dp_dict["action_state_label"],
         "invalidation_rule": dp_dict["invalidation_rule"],
@@ -7863,9 +7865,38 @@ def refresh_snapshot_live_integrity(
         it["executable_position_pct"] = float(sz["account_notional_pct"])
         it["min_lot_risk_pct"] = float(sz.get("min_lot_risk_pct") or 0.0)
         it["sizing"] = sz
+        bz_li = classify_buy_zone_status(
+            tp.get("price"),
+            tp.get("ideal_buy_low"),
+            tp.get("ideal_buy_high"),
+            tp.get("stop_loss"),
+        )
+        zone_st_li = bz_li["zone_status"]
+        ev_act_u = str(ev["action"] or "").upper()
+        ev_tier_u = str(ev["conv_tier"] or "C").upper()
+        if zone_st_li == "BELOW_STOP":
+            li_act_state = "STOP_BREACHED"
+        elif ev_tier_u == "D" or ev_act_u == "AVOID_EXIT":
+            li_act_state = "AVOID_EXIT"
+        elif ev_act_u == "BUY_BREAKOUT":
+            li_act_state = "BREAKOUT_ACTION"
+        elif ev_act_u == "WAIT_PULLBACK":
+            li_act_state = "BELOW_BUY_ZONE_ABOVE_STOP" if (zone_st_li == "BELOW_BUY_ZONE_ABOVE_STOP" and ev_tier_u in {"A", "B"}) else "WAIT_PULLBACK"
+        elif ev_act_u == "BUY_NOW":
+            if zone_st_li == "IN_BUY_ZONE":
+                li_act_state = "IN_BUY_ZONE"
+            elif zone_st_li == "BELOW_BUY_ZONE_ABOVE_STOP":
+                li_act_state = "BELOW_BUY_ZONE_ABOVE_STOP"
+            elif zone_st_li == "ABOVE_BUY_ZONE":
+                li_act_state = "WAIT_PULLBACK"
+            else:
+                li_act_state = "NO_BUY"
+        else:
+            li_act_state = "BELOW_BUY_ZONE_WATCH" if zone_st_li == "BELOW_BUY_ZONE_ABOVE_STOP" else "NO_BUY"
+        it["zone_status"] = zone_st_li
+        it["action_state"] = li_act_state
         if isinstance(it.get("decision_plan"), dict):
             dp_li = dict(it["decision_plan"])
-            li_act_state = str(it.get("action_state") or dp_li.get("action_state") or "NO_BUY")
             li_act_lbl, li_conv_lbl = resolve_sizing_aware_action_labels(
                 action_state=li_act_state,
                 conviction_tier=str(ev["conv_tier"]),
@@ -7882,6 +7913,8 @@ def refresh_snapshot_live_integrity(
             it["action_state_label"] = li_act_lbl
             it["conviction_label"] = li_conv_lbl
             it["conviction_cn"] = li_conv_lbl
+            dp_li["zone_status"] = zone_st_li
+            dp_li["action_state"] = li_act_state
             dp_li["current_price"] = float(tp.get("price") or dp_li.get("current_price") or 0.0)
             dp_li["buy_zone_low"] = float(tp.get("ideal_buy_low") or dp_li.get("buy_zone_low") or 0.0)
             dp_li["buy_zone_high"] = float(tp.get("ideal_buy_high") or dp_li.get("buy_zone_high") or 0.0)
