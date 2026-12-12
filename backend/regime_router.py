@@ -892,23 +892,14 @@ def route_dual_track_portfolio(
         return False
 
     def _extract_exec_shares(x: dict[str, Any]) -> int | None:
-        dp = x.get("decision_plan") if isinstance(x.get("decision_plan"), dict) else None
-        sz = x.get("sizing") if isinstance(x.get("sizing"), dict) else None
-        dp_sh = int(dp["exec_shares"]) if (dp is not None and dp.get("exec_shares") is not None) else None
-        top_sh = int(x["exec_shares"]) if x.get("exec_shares") is not None else None
-        sz_exec_sh = int(sz["exec_shares"]) if (sz is not None and sz.get("exec_shares") is not None) else None
-        sz_base_sh = int(sz["shares"]) if (sz is not None and sz.get("shares") is not None) else None
-
-        for v in (dp_sh, top_sh, sz_exec_sh):
-            if v is not None and v > 0:
-                return v
-        # Pre-allocation `_enrich_pick_item` cards carry placeholder `exec_shares=0` (`executable_position_pct=0.0`)
-        # before `allocate_portfolio_positions` runs, while single-stock risk sizing lives in `sizing["shares"]`.
-        if sz_exec_sh is None and float(x.get("executable_position_pct") or 0.0) <= 0.0 and sz_base_sh is not None:
-            return sz_base_sh
-        for v in (dp_sh, top_sh, sz_exec_sh, sz_base_sh):
-            if v is not None:
-                return v
+        dp = x.get("decision_plan")
+        if isinstance(dp, dict) and dp.get("exec_shares") is not None:
+            return int(dp["exec_shares"])
+        if x.get("exec_shares") is not None:
+            return int(x["exec_shares"])
+        sz = x.get("sizing")
+        if isinstance(sz, dict) and sz.get("exec_shares") is not None:
+            return int(sz["exec_shares"])
         return None
 
     def _extract_raw_total_score(x: dict[str, Any]) -> float:

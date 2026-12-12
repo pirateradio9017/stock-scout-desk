@@ -621,7 +621,9 @@ def test_cn_neutral_and_risk_off_anti_white_horse_monopoly_routing() -> None:
         fp["exec_shares"] = 0
         fp["executable_position_pct"] = 0.0
         fp["decision_plan"] = {"exec_shares": 0}
-        fp["sizing"] = {"shares": 200}
+        # WAIT_PULLBACK cards in `_enrich_pick_item` legitimately have `sizing.shares == 0` pre-allocation
+        fp["action"] = "WAIT_PULLBACK"
+        fp["sizing"] = {"shares": 0}
         freeze_pods.append(fp)
 
     pool = white_horses + freeze_pods
