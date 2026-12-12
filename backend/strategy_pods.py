@@ -67,6 +67,10 @@ class SymbolMeta:
     sector_rrg_quadrant: RRGQuadrant = "LEADING"
     sector_turnover_pct_rank: float = 50.0
     is_intraday_t0: bool | None = None
+    regime_state: RegimeType = "NEUTRAL"
+    sentiment_level: str = "NEUTRAL"
+    sentiment_crowded: bool = False
+    sentiment_freeze: bool = False
 
 
 @dataclass(frozen=True)
@@ -304,6 +308,132 @@ def is_utad_distribution_bar(
     return bool(made_20d_high and vol_ratio >= 2.1 and upper_wick_ratio >= 0.62 and bearish_close)
 
 
+def compute_rs_line_lead_metrics(
+    close: np.ndarray,
+    benchmark_close: np.ndarray | None,
+    lookback: int = 60,
+) -> dict[str, Any]:
+    """Causal Relative Strength (RS = close / benchmark) breakout & RS-leads-price detector.
+
+    Detects institutional stealth accumulation where the RS line hits a 60-day new high BEFORE
+    price itself breaks its 60-day high (classic forced institutional bidding during pullbacks/bases).
+    """
+    if benchmark_close is None:
+        return {
+            "available": False,
+            "rs_new_high_60d": False,
+            "price_new_high_60d": False,
+            "rs_leads_price_60d": False,
+            "rs_line_pct_of_high": 1.0,
+            "rs_line_slope_20d": 0.0,
+        }
+    m = min(len(close), len(benchmark_close))
+    eff_lb = max(20, int(lookback))
+    if m < eff_lb + 1:
+        return {
+            "available": False,
+            "rs_new_high_60d": False,
+            "price_new_high_60d": False,
+            "rs_leads_price_60d": False,
+            "rs_line_pct_of_high": 1.0,
+            "rs_line_slope_20d": 0.0,
+        }
+    c_al = close[-m:]
+    b_al = benchmark_close[-m:]
+    if np.any(b_al[-eff_lb:] <= EPS) or np.any(c_al[-eff_lb:] <= EPS):
+        return {
+            "available": False,
+            "rs_new_high_60d": False,
+            "price_new_high_60d": False,
+            "rs_leads_price_60d": False,
+            "rs_line_pct_of_high": 1.0,
+            "rs_line_slope_20d": 0.0,
+        }
+    rs_line = c_al / np.maximum(b_al, EPS)
+    prior_rs_hi = float(np.max(rs_line[-eff_lb:-1]))
+    rs_now = float(rs_line[-1])
+    rs_recent_hi = float(np.max(rs_line[-3:]))
+    rs_pct_of_hi = rs_now / max(prior_rs_hi, EPS)
+    rs_new_high = bool(rs_now >= prior_rs_hi * 0.998 or (rs_recent_hi >= prior_rs_hi * 0.999 and rs_pct_of_hi >= 0.992))
+
+    prior_px_hi = float(np.max(c_al[-eff_lb:-1]))
+    px_now = float(c_al[-1])
+    px_new_high = bool(px_now >= prior_px_hi * 0.998)
+    rs_leads_price = bool(rs_new_high and not px_new_high)
+    rs_slope_20d = float(rs_now / max(float(rs_line[-21]), EPS) - 1.0) if m >= 21 else 0.0
+    return {
+        "available": True,
+        "rs_new_high_60d": rs_new_high,
+        "price_new_high_60d": px_new_high,
+        "rs_leads_price_60d": rs_leads_price,
+        "rs_line_pct_of_high": round(rs_pct_of_hi, 4),
+        "rs_line_slope_20d": round(rs_slope_20d, 4),
+    }
+
+
+def detect_liquidity_sweep_reclaim(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    lookback: int = 10,
+) -> dict[str, Any]:
+    """Detect institutional stop-run Liquidity Sweep & Reclaim/Engulfing bar (causal, non-repainting).
+
+    Triggered when today's intraday low undercuts the prior N-day swing low (forcing stop-loss
+    liquidation) yet closes decisively back above that prior low with strong CLV / bullish engulfing.
+    """
+    n = len(close)
+    lb = max(5, int(lookback))
+    if n < max(lb + 2, 22):
+        return {
+            "swept_and_reclaimed": False,
+            "prior_swing_low": 0.0,
+            "sweep_depth_pct": 0.0,
+            "lower_wick_ratio": 0.0,
+            "vol_ratio20": 0.0,
+            "bullish_engulfing": False,
+            "clv": 0.0,
+        }
+    prior_swing_low = float(np.min(low[-(lb + 1) : -1]))
+    cur_low = float(low[-1])
+    cur_open = float(open_[-1])
+    cur_high = float(high[-1])
+    cur_close = float(close[-1])
+    bar_span = max(cur_high - cur_low, EPS)
+    clv_now = float(compute_clv(high[-2:], low[-2:], close[-2:])[-1])
+    lower_wick = max(0.0, min(cur_open, cur_close) - cur_low)
+    lower_wick_ratio = lower_wick / bar_span
+
+    vol_ma20 = float(np.mean(volume[-21:-1]))
+    vol_ratio20 = float(volume[-1]) / max(vol_ma20, EPS) if vol_ma20 > EPS else 1.0
+
+    undercut = prior_swing_low > EPS and cur_low < prior_swing_low * 0.999
+    reclaimed = cur_close > prior_swing_low
+    sweep_depth_pct = ((prior_swing_low - cur_low) / max(prior_swing_low, EPS)) * 100.0 if undercut else 0.0
+    prev_body_top = max(float(open_[-2]), float(close[-2]))
+    bullish_engulf = bool(cur_close > cur_open and cur_close >= prev_body_top and cur_close > float(close[-2]))
+    hammer_reclaim = bool(lower_wick_ratio >= 0.42 and clv_now >= 0.35)
+    strong_bull_reclaim = bool(cur_close > cur_open and clv_now >= 0.45)
+
+    swept_ok = bool(
+        undercut
+        and reclaimed
+        and (bullish_engulf or hammer_reclaim or strong_bull_reclaim)
+        and vol_ratio20 >= 1.10
+    )
+    return {
+        "swept_and_reclaimed": swept_ok,
+        "prior_swing_low": round(prior_swing_low, 4),
+        "sweep_depth_pct": round(sweep_depth_pct, 2),
+        "lower_wick_ratio": round(lower_wick_ratio, 3),
+        "vol_ratio20": round(vol_ratio20, 2),
+        "bullish_engulfing": bullish_engulf,
+        "clv": round(clv_now, 3),
+    }
+
+
 def compute_sector_rrg_snapshot(
     sector_closes: Mapping[str, np.ndarray],
     benchmark_close: np.ndarray,
@@ -461,7 +591,7 @@ def eval_us_pead_avwap(
     volume: np.ndarray,
     meta: SymbolMeta,
 ) -> PodSignal | None:
-    """US-1: Post-Earnings / Episodic Pivot Drift + Anchored VWAP Tight Flag."""
+    """US-1: Gap + Volume Surge Catalyst (PEAD/EP) + Anchored VWAP Low-Volume Pullback Stabilization."""
     n = len(close)
     if n < MIN_BARS_REQUIRED or meta.is_etf:
         return None
@@ -474,6 +604,7 @@ def eval_us_pead_avwap(
 
     best_anchor: int | None = None
     best_vol_mult = 0.0
+    best_gap_pct = 0.0
 
     max_lookback = min(15, n - 22)
     for k in range(3, max_lookback + 1):
@@ -487,9 +618,10 @@ def eval_us_pead_avwap(
         if vol_base <= EPS:
             continue
         vol_mult = float(volume[t0]) / vol_base
-        if gap_pct >= min_gap and day_ret >= 0.06 and vol_mult >= 2.8 and clv[t0] >= 0.35:
+        if gap_pct >= min_gap and day_ret >= 0.055 and vol_mult >= 2.5 and clv[t0] >= 0.35:
             if vol_mult > best_vol_mult:
                 best_vol_mult = vol_mult
+                best_gap_pct = float(gap_pct)
                 best_anchor = t0
 
     if best_anchor is None:
@@ -508,13 +640,40 @@ def eval_us_pead_avwap(
 
     recent_vol3 = float(np.mean(volume[-3:]))
     vol_contraction = recent_vol3 / max(float(volume[t0]), EPS)
-    if vol_contraction > 0.50:
+    if vol_contraction > 0.52:
         return None
 
-    tightness_score = max(0.0, 1.0 - abs(dist_to_avwap) / 0.045) * 30.0
-    vol_score = min(30.0, (best_vol_mult / 5.0) * 30.0)
-    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 40.0
-    score = round(float(np.clip(tightness_score + vol_score + rs_score, 55.0, 100.0)), 2)
+    # Phase 3B Pullback Stabilization confirmation: reject heavy-volume breakdown bars through AVWAP
+    cur_bar_bear_dump = bool(
+        last_c < float(open_[-1]) * 0.992
+        and float(clv[-1]) < -0.25
+        and float(volume[-1]) > recent_vol3 * 1.15
+    )
+    if cur_bar_bear_dump:
+        return None
+    stabilized_bar = bool(
+        float(clv[-1]) >= -0.10
+        or last_c >= float(open_[-1]) * 0.995
+        or (float(low[-1]) <= avwap_now * 1.015 and last_c >= avwap_now * 0.995)
+    )
+    if not stabilized_bar:
+        return None
+
+    # Institutional AVWAP defense fingerprint: pulled back to kiss AVWAP and held on closing basis
+    post_lows = low[t0 + 1 :]
+    post_closes = close[t0 + 1 :]
+    avwap_post = avwap_series[1:]
+    avwap_retest_held = bool(
+        len(post_lows) >= 2
+        and np.any(post_lows <= avwap_post * 1.018)
+        and np.all(post_closes >= avwap_post * 0.985)
+    )
+
+    tightness_score = max(0.0, 1.0 - abs(dist_to_avwap) / 0.045) * 28.0
+    vol_score = min(28.0, (best_vol_mult / 5.0) * 28.0)
+    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 38.0
+    defense_bonus = 6.0 if avwap_retest_held else 0.0
+    score = round(float(np.clip(tightness_score + vol_score + rs_score + defense_bonus, 55.0, 100.0)), 2)
 
     stop_px = round(min(float(low[t0]), avwap_now * 0.98), 4)
     return PodSignal(
@@ -524,7 +683,7 @@ def eval_us_pead_avwap(
         is_etf=False,
         pod_id="US_PEAD_AVWAP",
         pod_ids=("US_PEAD_AVWAP",),
-        tactical_tag="财报漂移窄旗形",
+        tactical_tag="跳空AVWAP回踩企稳" if avwap_retest_held else "财报漂移窄旗形",
         track="OFFENSIVE",
         pod_score=score,
         last_close=round(last_c, 4),
@@ -539,8 +698,11 @@ def eval_us_pead_avwap(
         ),
         diagnostics={
             "anchor_bars_ago": int(n - 1 - t0),
+            "gap_pct": round(best_gap_pct * 100.0, 2),
             "gap_vol_mult": round(best_vol_mult, 2),
+            "vol_contraction": round(vol_contraction, 3),
             "avwap": round(avwap_now, 4),
+            "avwap_retest_held": avwap_retest_held,
             "ema20": round(float(ema20[-1]), 4),
         },
     )
@@ -553,8 +715,9 @@ def eval_us_vcp_pivot(
     close: np.ndarray,
     volume: np.ndarray,
     meta: SymbolMeta,
+    benchmark_close: np.ndarray | None = None,
 ) -> PodSignal | None:
-    """US-2: Minervini VCP Volatility Contraction + Gil Morales Pocket Pivot."""
+    """US-2: RS-Line 60D New High Leading Price + Minervini VCP Volatility Contraction Breakout."""
     n = len(close)
     if n < 120 or meta.is_etf or meta.rs_pct_rank < 78.0:
         return None
@@ -580,6 +743,14 @@ def eval_us_vcp_pivot(
     if last_c < 0.85 * high_52w:
         return None
 
+    rs_lead = compute_rs_line_lead_metrics(close, benchmark_close, lookback=60)
+    if rs_lead["available"]:
+        # Reject breakouts whose RS line is lagging badly below its 60d peak
+        if (not rs_lead["rs_new_high_60d"]) and (
+            rs_lead["rs_line_pct_of_high"] < 0.95 or rs_lead["rs_line_slope_20d"] <= -0.02
+        ):
+            return None
+
     def _seg_depth(h_seg: np.ndarray, l_seg: np.ndarray) -> float:
         pk = float(np.max(h_seg))
         return (pk - float(np.min(l_seg))) / max(pk, EPS)
@@ -597,7 +768,8 @@ def eval_us_vcp_pivot(
 
     strict_3wave = (d1 > d2 > d3) and (d3 <= 0.12)
     compressed_2wave = (d3 <= 0.10) and (d3 < d1 * 0.65) and (atr_rank <= 25.0)
-    if not (strict_3wave or compressed_2wave):
+    rs_lead_vcp = bool(rs_lead["rs_leads_price_60d"] and d3 <= 0.11 and d3 < d1 * 0.80 and atr_rank <= 32.0)
+    if not (strict_3wave or compressed_2wave or rs_lead_vcp):
         return None
 
     clv = compute_clv(high, low, close)
@@ -607,7 +779,8 @@ def eval_us_vcp_pivot(
     ema10 = compute_ema(close, 10)
     ema20 = compute_ema(close, 20)
     near_ma = min(abs(float(low[-1]) - float(ema10[-1])), abs(float(low[-1]) - float(ema20[-1]))) / last_c
-    if near_ma > 0.022 or last_c < float(ema10[-1]):
+    breaks_short_pivot = last_c >= float(np.max(high[-11:-1])) * 0.995
+    if (near_ma > 0.022 and not (rs_lead["rs_leads_price_60d"] and breaks_short_pivot)) or last_c < float(ema10[-1]):
         return None
 
     prior_closes = close[-12:-1]
@@ -624,10 +797,11 @@ def eval_us_vcp_pivot(
             return None
         vol_ratio = float(volume[-1]) / max(avg_vol10, EPS)
 
-    contraction_quality = max(0.0, (0.12 - d3) / 0.12) * 30.0
-    vol_score = min(25.0, (vol_ratio - 1.0) * 25.0)
-    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 45.0
-    score = round(float(np.clip(contraction_quality + vol_score + rs_score, 60.0, 100.0)), 2)
+    contraction_quality = max(0.0, (0.12 - d3) / 0.12) * 28.0
+    vol_score = min(24.0, (vol_ratio - 1.0) * 24.0)
+    rs_score = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 42.0
+    rs_lead_bonus = 8.0 if rs_lead["rs_leads_price_60d"] else (4.0 if rs_lead["rs_new_high_60d"] else 0.0)
+    score = round(float(np.clip(contraction_quality + vol_score + rs_score + rs_lead_bonus, 60.0, 100.0)), 2)
 
     stop_px = round(min(float(low[-1]), float(ema20[-1])) * 0.99, 4)
     return PodSignal(
@@ -637,7 +811,7 @@ def eval_us_vcp_pivot(
         is_etf=False,
         pod_id="US_VCP_PIVOT",
         pod_ids=("US_VCP_PIVOT",),
-        tactical_tag="VCP口袋支点",
+        tactical_tag="RS领先·VCP支点" if rs_lead["rs_leads_price_60d"] else "VCP口袋支点",
         track="OFFENSIVE",
         pod_score=score,
         last_close=round(last_c, 4),
@@ -654,6 +828,9 @@ def eval_us_vcp_pivot(
             "d1_d2_d3": f"{d1:.3f}>{d2:.3f}>{d3:.3f}",
             "atr_pct_rank": round(atr_rank, 1),
             "pivot_vol_ratio": round(vol_ratio, 2),
+            "rs_new_high_60d": bool(rs_lead["rs_new_high_60d"]),
+            "rs_leads_price_60d": bool(rs_lead["rs_leads_price_60d"]),
+            "rs_line_pct_of_high": float(rs_lead["rs_line_pct_of_high"]),
         },
     )
 
@@ -666,36 +843,69 @@ def eval_us_connors_mr(
     volume: np.ndarray,
     meta: SymbolMeta,
 ) -> PodSignal | None:
-    """US-3: Long-Term Uptrend (>MA200) Extreme Panic Pullback (Connors RSI-2 < 10)."""
+    """US-3: Bull-Trend Liquidity Sweep Reclaim + Connors RSI(2) Extreme Mean Reversion."""
     n = len(close)
-    if n < 200 or meta.is_hedge_etf:
+    if n < 120 or meta.is_hedge_etf:
         return None
-    if not (meta.is_etf or meta.liquidity_pct_rank >= 80.0):
+    if not (meta.is_etf or meta.liquidity_pct_rank >= 75.0):
         return None
 
     last_c = float(close[-1])
-    ma200 = compute_sma(close, 200)
-    if last_c <= float(ma200[-1]):
+    if n >= 200:
+        trend_ma = compute_sma(close, 200)
+        trend_ma_now = float(trend_ma[-1])
+        trend_label = "MA200"
+    else:
+        trend_ma = compute_sma(close, 100)
+        trend_ma_now = float(trend_ma[-1])
+        trend_label = "MA100"
+    if not np.isfinite(trend_ma_now) or last_c <= trend_ma_now:
         return None
 
     rsi2 = compute_wilder_rsi(close, period=2)
+    rsi2_now = float(rsi2[-1])
+    rsi2_prev = float(rsi2[-2]) if n >= 2 else rsi2_now
+    rsi2_min2 = min(rsi2_now, rsi2_prev)
     ema20 = compute_ema(close, 20)
     atr14 = compute_atr(high, low, close, period=14)
     if np.isnan(atr14[-1]) or float(atr14[-1]) <= EPS:
         return None
+    atr_now = float(atr14[-1])
 
     three_down = bool(close[-1] < close[-2] < close[-3] < close[-4])
-    atr_stretch = (float(ema20[-1]) - last_c) / float(atr14[-1])
-    if float(rsi2[-1]) >= 10.0 or not (three_down or atr_stretch >= 2.0):
+    atr_stretch = (float(ema20[-1]) - last_c) / atr_now
+    connors_panic_hit = bool(
+        n >= 200
+        and (meta.is_etf or meta.liquidity_pct_rank >= 80.0)
+        and rsi2_now < 10.0
+        and (three_down or atr_stretch >= 2.0)
+    )
+
+    sweep_info = detect_liquidity_sweep_reclaim(open_, high, low, close, volume, lookback=10)
+    sweep_rsi_hit = bool(
+        sweep_info["swept_and_reclaimed"]
+        and rsi2_min2 <= 18.0
+    )
+
+    if not (connors_panic_hit or sweep_rsi_hit):
         return None
 
-    oversold_intensity = (10.0 - float(rsi2[-1])) / 10.0 * 50.0
-    stretch_bonus = min(30.0, max(0.0, atr_stretch - 1.5) * 15.0)
-    liq_bonus = (meta.liquidity_pct_rank / 100.0) * 20.0
-    score = round(float(np.clip(oversold_intensity + stretch_bonus + liq_bonus + 15.0, 55.0, 98.0)), 2)
+    oversold_intensity = max(0.0, (18.0 - rsi2_min2) / 18.0) * 42.0 if sweep_rsi_hit else (10.0 - rsi2_now) / 10.0 * 50.0
+    sweep_bonus = 22.0 if sweep_rsi_hit else 0.0
+    stretch_bonus = min(26.0, max(0.0, atr_stretch - 1.2) * 14.0)
+    liq_bonus = (meta.liquidity_pct_rank / 100.0) * 18.0
+    score = round(float(np.clip(oversold_intensity + sweep_bonus + stretch_bonus + liq_bonus + 14.0, 58.0, 99.0)), 2)
 
     track: TrackType = "ETF_CORE" if meta.is_etf else "MEAN_REVERSION"
-    stop_px = round(last_c - 1.8 * float(atr14[-1]), 4)
+    if sweep_rsi_hit:
+        stop_px = round(min(float(low[-1]) * 0.992, last_c - 1.5 * atr_now), 4)
+        stop_rule = f"跌破扫损反包针尖低点({float(low[-1]):.2f})或1.5倍ATR即刻止损，或连续2日收于{trend_label}下方"
+        tag_lbl = "扫损反包·RSI2回归"
+    else:
+        stop_px = round(last_c - 1.8 * atr_now, 4)
+        stop_rule = f"继续下杀破1.8倍ATR硬止损，或连续2日收于{trend_label}下方"
+        tag_lbl = "慢牛恐慌反抽"
+
     return PodSignal(
         symbol=meta.symbol,
         market="US",
@@ -703,29 +913,33 @@ def eval_us_connors_mr(
         is_etf=meta.is_etf,
         pod_id="US_CONNORS_MR",
         pod_ids=("US_CONNORS_MR",),
-        tactical_tag="慢牛恐慌反抽",
+        tactical_tag=tag_lbl,
         track=track,
         pod_score=score,
         last_close=round(last_c, 4),
         buy_zone_low=round(last_c * 0.985, 4),
-        buy_zone_high=round(last_c * 1.005, 4),
+        buy_zone_high=round(last_c * 1.008 if sweep_rsi_hit else last_c * 1.005, 4),
         chase_allowed=False,
         exit_contract=ExitContract(
             stop_price=stop_px,
-            stop_rule="继续下杀破1.8倍ATR硬止损，或连续2日收于MA200下方",
+            stop_rule=stop_rule,
             target_rule="收盘价重新站回MA5当日即刻止盈（短平快）",
             max_hold_days=7,
         ),
         diagnostics={
-            "rsi2": round(float(rsi2[-1]), 2),
+            "rsi2": round(rsi2_now, 2),
+            "rsi2_prev": round(rsi2_prev, 2),
             "atr_stretch": round(atr_stretch, 2),
-            "ma200": round(float(ma200[-1]), 4),
+            "ma200": round(trend_ma_now, 4),
+            "liquidity_sweep_reclaim": bool(sweep_rsi_hit),
+            "swept_prior_low": float(sweep_info["prior_swing_low"]),
+            "sweep_vol_ratio20": float(sweep_info["vol_ratio20"]),
         },
     )
 
 
 # ============================================================================
-# 3. CN (A-Share) Orthogonal Strategy Pods (3 Pods)
+# 3. CN (A-Share) Orthogonal Strategy Pods (3 Equity Pods + ETF Pods)
 # ============================================================================
 
 
@@ -737,26 +951,103 @@ def eval_cn_leader_first_yin(
     volume: np.ndarray,
     meta: SymbolMeta,
 ) -> PodSignal | None:
-    """CN-1: Leading Sector Capacity Leader First Volume-Contracted Pullback ('主线中军首阴')."""
+    """CN-1: Warmup/Uptrend RRG Leader First-Yin Pullback & Divergence-to-Consensus (auto-frozen in overheat)."""
     n = len(close)
     if n < MIN_BARS_REQUIRED or meta.is_etf:
         return None
-    if meta.sector_rrg_quadrant not in ("LEADING", "IMPROVING_CROSS"):
+    if meta.sector_rrg_quadrant not in ("LEADING", "IMPROVING_CROSS", "IMPROVING"):
         return None
     if meta.sector_turnover_pct_rank > 92.0:
         return None
-    if meta.liquidity_pct_rank < 82.0 or meta.rs_pct_rank < 82.0:
+    if is_utad_distribution_bar(open_, high, low, close, volume):
         return None
 
+    min_rs_liq = 85.0 if meta.sector_rrg_quadrant == "IMPROVING" else 82.0
+    if meta.liquidity_pct_rank < min_rs_liq or meta.rs_pct_rank < min_rs_liq:
+        return None
+
+    overheat_active = bool(meta.sentiment_crowded or str(meta.sentiment_level or "").upper() == "OVERHEAT")
     last_c = float(close[-1])
     clv = compute_clv(high, low, close)
-    is_pullback_bar = (last_c < float(open_[-1])) or (last_c < float(close[-2]))
     day_change = last_c / max(float(close[-2]), EPS) - 1.0
-    if not is_pullback_bar or clv[-1] < -0.35 or day_change <= -0.065:
+
+    # --- Mode A: Classic First-Yin Volume-Contracted Pullback ('主线中军首阴') ---
+    is_pullback_bar = (last_c < float(open_[-1])) or (last_c < float(close[-2]))
+    if is_pullback_bar and clv[-1] >= -0.35 and day_change > -0.065:
+        anchor_t0: int | None = None
+        for k in range(1, 5):
+            t0 = n - 1 - k
+            if t0 < 21:
+                continue
+            ret_t0 = close[t0] / max(close[t0 - 1], EPS) - 1.0
+            vol_ma20 = float(np.mean(volume[t0 - 20 : t0]))
+            if vol_ma20 <= EPS:
+                continue
+            vol_mult = float(volume[t0]) / vol_ma20
+            prior_20d_high = float(np.max(high[t0 - 20 : t0]))
+            if ret_t0 >= 0.055 and vol_mult >= 1.75 and close[t0] >= prior_20d_high * 0.98:
+                prior_yin_exists = any(
+                    (close[j] < open_[j] or close[j] < close[j - 1]) for j in range(t0 + 1, n - 1)
+                )
+                if not prior_yin_exists:
+                    anchor_t0 = t0
+                    break
+
+        if anchor_t0 is not None:
+            t0 = anchor_t0
+            vol_ratio_vs_t0 = float(volume[-1]) / max(float(volume[t0]), EPS)
+            avwap_now = float(compute_anchored_vwap(high, low, close, volume, t0)[-1])
+            midpoint_t0 = 0.5 * float(open_[t0] + close[t0])
+            support_floor = min(midpoint_t0, avwap_now)
+            if vol_ratio_vs_t0 <= 0.68 and last_c >= support_floor and float(low[-1]) >= float(low[t0]):
+                shrink_bonus = max(0.0, (0.68 - vol_ratio_vs_t0) / 0.68) * 25.0
+                rrg_bonus = 15.0 if meta.sector_rrg_quadrant == "IMPROVING_CROSS" else (10.0 if meta.sector_rrg_quadrant == "LEADING" else 7.0)
+                rs_liq_score = (0.5 * meta.rs_pct_rank + 0.5 * meta.liquidity_pct_rank) * 0.60
+                score = round(float(np.clip(shrink_bonus + rrg_bonus + rs_liq_score, 62.0, 100.0)), 2)
+                return PodSignal(
+                    symbol=meta.symbol,
+                    market="CN",
+                    sector=meta.sector,
+                    is_etf=False,
+                    pod_id="CN_LEADER_FIRST_YIN",
+                    pod_ids=("CN_LEADER_FIRST_YIN",),
+                    tactical_tag="主线中军首阴",
+                    track="OFFENSIVE",
+                    pod_score=score,
+                    last_close=round(last_c, 4),
+                    buy_zone_low=round(min(avwap_now, last_c * 0.99), 4),
+                    buy_zone_high=round(last_c * 1.012, 4),
+                    chase_allowed=False,
+                    exit_contract=ExitContract(
+                        stop_price=round(float(low[t0]) * 0.99, 4),
+                        stop_rule="跌破倍量启动阳线最低价，或板块单日炸板率超40%退潮",
+                        target_rule="反包前高分批止盈，余仓沿EMA10趋势持有",
+                        max_hold_days=12,
+                    ),
+                    diagnostics={
+                        "mode": "FIRST_YIN_PULLBACK",
+                        "launch_bars_ago": int(n - 1 - t0),
+                        "yin_vol_vs_launch": round(vol_ratio_vs_t0, 2),
+                        "avwap": round(avwap_now, 4),
+                        "overheat_chase_frozen": overheat_active,
+                    },
+                )
+
+    # --- Mode B (Phase 3B): Low-Volume Divergence-to-Consensus Reclaim ('主线分歧转一致') ---
+    # Strictly frozen during sentiment overheat (`sentiment_crowded` / `OVERHEAT`) to prevent chasing!
+    if overheat_active or meta.sentiment_freeze:
+        return None
+    if not (last_c > float(open_[-1]) and 0.015 <= day_change <= 0.095 and float(clv[-1]) >= 0.35):
+        return None
+    prev_was_yin = bool(float(close[-2]) < float(open_[-2]) or float(close[-2]) < float(close[-3]))
+    if not prev_was_yin:
+        return None
+    reclaimed_yin = last_c >= max(float(open_[-2]), float(close[-2])) * 0.998
+    if not reclaimed_yin:
         return None
 
-    anchor_t0: int | None = None
-    for k in range(1, 5):
+    anchor_d2c: int | None = None
+    for k in range(2, 6):
         t0 = n - 1 - k
         if t0 < 21:
             continue
@@ -767,31 +1058,25 @@ def eval_cn_leader_first_yin(
         vol_mult = float(volume[t0]) / vol_ma20
         prior_20d_high = float(np.max(high[t0 - 20 : t0]))
         if ret_t0 >= 0.055 and vol_mult >= 1.75 and close[t0] >= prior_20d_high * 0.98:
-            prior_yin_exists = any(
-                (close[j] < open_[j] or close[j] < close[j - 1]) for j in range(t0 + 1, n - 1)
-            )
-            if not prior_yin_exists:
-                anchor_t0 = t0
+            if float(np.min(low[t0 + 1 :])) >= float(low[t0]):
+                anchor_d2c = t0
                 break
-
-    if anchor_t0 is None:
+    if anchor_d2c is None:
         return None
 
-    t0 = anchor_t0
-    vol_ratio_vs_t0 = float(volume[-1]) / max(float(volume[t0]), EPS)
-    if vol_ratio_vs_t0 > 0.68:
+    t0 = anchor_d2c
+    yin_vol_ratio = float(volume[-2]) / max(float(volume[t0]), EPS)
+    turn_vol_ratio = float(volume[-1]) / max(float(volume[t0]), EPS)
+    if yin_vol_ratio > 0.72 or not (0.55 <= turn_vol_ratio <= 1.35):
         return None
-
     avwap_now = float(compute_anchored_vwap(high, low, close, volume, t0)[-1])
-    midpoint_t0 = 0.5 * float(open_[t0] + close[t0])
-    support_floor = min(midpoint_t0, avwap_now)
-    if last_c < support_floor or float(low[-1]) < float(low[t0]):
+    if last_c < avwap_now:
         return None
 
-    shrink_bonus = max(0.0, (0.68 - vol_ratio_vs_t0) / 0.68) * 25.0
-    rrg_bonus = 15.0 if meta.sector_rrg_quadrant == "IMPROVING_CROSS" else 10.0
-    rs_liq_score = (0.5 * meta.rs_pct_rank + 0.5 * meta.liquidity_pct_rank) * 0.60
-    score = round(float(np.clip(shrink_bonus + rrg_bonus + rs_liq_score, 62.0, 100.0)), 2)
+    rrg_bonus = 15.0 if meta.sector_rrg_quadrant == "IMPROVING_CROSS" else (11.0 if meta.sector_rrg_quadrant == "LEADING" else 7.0)
+    reclaim_bonus = min(22.0, float(clv[-1]) * 14.0 + max(0.0, 0.72 - yin_vol_ratio) * 20.0)
+    rs_liq_score = (0.5 * meta.rs_pct_rank + 0.5 * meta.liquidity_pct_rank) * 0.62
+    score = round(float(np.clip(reclaim_bonus + rrg_bonus + rs_liq_score, 64.0, 100.0)), 2)
 
     return PodSignal(
         symbol=meta.symbol,
@@ -800,23 +1085,169 @@ def eval_cn_leader_first_yin(
         is_etf=False,
         pod_id="CN_LEADER_FIRST_YIN",
         pod_ids=("CN_LEADER_FIRST_YIN",),
-        tactical_tag="主线中军首阴",
+        tactical_tag="主线分歧转一致",
         track="OFFENSIVE",
         pod_score=score,
         last_close=round(last_c, 4),
-        buy_zone_low=round(min(avwap_now, last_c * 0.99), 4),
-        buy_zone_high=round(last_c * 1.012, 4),
-        chase_allowed=False,
+        buy_zone_low=round(min(avwap_now, float(open_[-1])), 4),
+        buy_zone_high=round(last_c * 1.015, 4),
+        chase_allowed=bool(day_change <= 0.055),
         exit_contract=ExitContract(
-            stop_price=round(float(low[t0]) * 0.99, 4),
-            stop_rule="跌破倍量启动阳线最低价，或板块单日炸板率超40%退潮",
-            target_rule="反包前高分批止盈，余仓沿EMA10趋势持有",
+            stop_price=round(min(float(low[-2]), float(low[t0])) * 0.99, 4),
+            stop_rule="跌破分歧日/启动阳线低点(-1%)，或板块炸板退潮即刻退出",
+            target_rule="突破前高后沿EMA10趋势持有，高位放巨量滞涨分批止盈",
             max_hold_days=12,
         ),
         diagnostics={
+            "mode": "DIVERGENCE_TO_CONSENSUS",
             "launch_bars_ago": int(n - 1 - t0),
-            "yin_vol_vs_launch": round(vol_ratio_vs_t0, 2),
+            "yin_vol_vs_launch": round(yin_vol_ratio, 2),
+            "turn_vol_vs_launch": round(turn_vol_ratio, 2),
             "avwap": round(avwap_now, 4),
+            "overheat_chase_frozen": False,
+        },
+    )
+
+
+def eval_cn_freeze_survivor(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+    benchmark_close: np.ndarray | None = None,
+) -> PodSignal | None:
+    """CN-2B (Phase 3B): Sentiment Freeze / RISK_OFF High-Liquidity Counter-Trend Resilient Survivor & Dislocation Reclaim.
+
+    Breaks pure slow-bank inertia during defensive regimes by selecting liquid, high-elasticity
+    equities (20d ATR% >= 1.6%) that either hold strong relative alpha above EMA20/EMA50 while
+    the index sells off, or reclaim sharp panic washouts via stop-run sweep / high-CLV absorption.
+    """
+    n = len(close)
+    if n < MIN_BARS_REQUIRED or meta.is_etf:
+        return None
+    if meta.liquidity_pct_rank < 75.0:
+        return None
+    if is_utad_distribution_bar(open_, high, low, close, volume):
+        return None
+
+    bench_ret_5d: float | None = None
+    bench_ret_10d: float | None = None
+    if benchmark_close is not None and len(benchmark_close) >= 11:
+        b_now = float(benchmark_close[-1])
+        b_5 = float(benchmark_close[-6])
+        b_10 = float(benchmark_close[-11])
+        if b_now > EPS and b_5 > EPS and b_10 > EPS:
+            bench_ret_5d = (b_now / b_5 - 1.0) * 100.0
+            bench_ret_10d = (b_now / b_10 - 1.0) * 100.0
+
+    sent_lvl = str(meta.sentiment_level or "NEUTRAL").upper()
+    defensive_env = bool(
+        meta.sentiment_freeze
+        or sent_lvl in {"FREEZE", "COLD"}
+        or meta.regime_state == "RISK_OFF"
+        or (bench_ret_5d is not None and bench_ret_5d <= -1.5)
+        or (bench_ret_10d is not None and bench_ret_10d <= -2.5)
+    )
+    if not defensive_env:
+        return None
+
+    last_c = float(close[-1])
+    atr14 = compute_atr(high, low, close, period=14)
+    if np.isnan(atr14[-1]) or float(atr14[-1]) <= EPS:
+        return None
+    atr_now = float(atr14[-1])
+    atr_pct = (atr_now / max(last_c, EPS)) * 100.0
+    # Elasticity floor (>= 1.6% daily ATR%) naturally separates active survivors from ultra-low-vol slow banks
+    if atr_pct < 1.60:
+        return None
+
+    ema20 = compute_ema(close, 20)
+    ema50 = compute_ema(close, 50)
+    ma60 = compute_sma(close, 60)
+    clv = compute_clv(high, low, close)
+    rsi2 = compute_wilder_rsi(close, period=2)
+    rsi2_min2 = min(float(rsi2[-1]), float(rsi2[-2]))
+
+    ret_5d = (last_c / max(float(close[-6]), EPS) - 1.0) * 100.0
+    ret_10d = (last_c / max(float(close[-11]), EPS) - 1.0) * 100.0
+    rel_5d = (ret_5d - bench_ret_5d) if bench_ret_5d is not None else None
+    rel_10d = (ret_10d - bench_ret_10d) if bench_ret_10d is not None else None
+
+    # Path A: Counter-trend resilient survivor holding EMA20/EMA50 while market bleeds
+    resilient_alpha = bool(
+        (rel_5d is not None and rel_5d >= 2.5)
+        or (rel_10d is not None and rel_10d >= 4.0)
+        or (rel_5d is None and meta.rs_pct_rank >= 80.0 and ret_5d >= -1.0)
+    )
+    resilient_hit = bool(
+        resilient_alpha
+        and last_c >= float(ema20[-1]) * 0.985
+        and last_c >= float(ema50[-1])
+        and float(clv[-1]) >= 0.20
+        and last_c >= float(close[-2]) * 0.985
+    )
+
+    # Path B: Oversold dislocation reclaim (panic washout absorbed & reclaimed)
+    peak_5d = float(np.max(high[-6:-1]))
+    dd_5d_pct = (peak_5d - float(np.min(low[-3:]))) / max(peak_5d, EPS) * 100.0
+    sweep_cn = detect_liquidity_sweep_reclaim(open_, high, low, close, volume, lookback=10)
+    reclaim_bar = bool(
+        sweep_cn["swept_and_reclaimed"]
+        or (last_c > float(open_[-1]) and last_c >= float(close[-2]) and float(clv[-1]) >= 0.35)
+        or (float(clv[-1]) >= 0.45 and (min(float(open_[-1]), last_c) - float(low[-1])) / max(float(high[-1] - low[-1]), EPS) >= 0.40)
+    )
+    trend_intact = bool((np.isfinite(ma60[-1]) and last_c >= float(ma60[-1]) * 0.95) or meta.rs_pct_rank >= 72.0)
+    dislocation_hit = bool(
+        trend_intact
+        and ((5.5 <= dd_5d_pct <= 18.5) or rsi2_min2 <= 15.0)
+        and reclaim_bar
+    )
+
+    if not (resilient_hit or dislocation_hit):
+        return None
+
+    alpha_pts = min(28.0, max(0.0, (rel_5d if rel_5d is not None else ret_5d) * 3.5))
+    liq_pts = (np.clip(meta.liquidity_pct_rank, 0.0, 100.0) / 100.0) * 28.0
+    elastic_pts = min(18.0, max(0.0, (atr_pct - 1.4) * 5.0))
+    reclaim_pts = 16.0 if sweep_cn["swept_and_reclaimed"] else max(0.0, float(clv[-1]) * 14.0)
+    score = round(float(np.clip(alpha_pts + liq_pts + elastic_pts + reclaim_pts + 18.0, 62.0, 98.0)), 2)
+
+    low_anchor = min(float(low[-1]), float(np.min(low[-3:])))
+    stop_px = round(max(0.01, min(low_anchor * 0.988, last_c - 1.6 * atr_now)), 4)
+    mode_tag = "RESILIENT_SURVIVOR" if resilient_hit else "DISLOCATION_RECLAIM"
+    tact_lbl = "冰点逆势活口" if resilient_hit else "冰点错杀修复"
+
+    return PodSignal(
+        symbol=meta.symbol,
+        market="CN",
+        sector=meta.sector,
+        is_etf=False,
+        pod_id="CN_FREEZE_SURVIVOR",
+        pod_ids=("CN_FREEZE_SURVIVOR",),
+        tactical_tag=tact_lbl,
+        track="MEAN_REVERSION",
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=round(max(stop_px * 1.015, last_c * 0.985), 4),
+        buy_zone_high=round(last_c * 1.012, 4),
+        chase_allowed=False,
+        exit_contract=ExitContract(
+            stop_price=stop_px,
+            stop_rule="跌破冰点活口止跌低点(-1.2%)即刻止损，严禁逆势补仓",
+            target_rule="情绪回暖反抽前高/EMA10上方分批止盈兑现",
+            max_hold_days=8,
+        ),
+        diagnostics={
+            "mode": mode_tag,
+            "atr_pct_14d": round(atr_pct, 2),
+            "ret_5d_pct": round(ret_5d, 2),
+            "rel_excess_5d_pct": round(rel_5d, 2) if rel_5d is not None else 0.0,
+            "rsi2_min2": round(rsi2_min2, 2),
+            "swept_and_reclaimed": bool(sweep_cn["swept_and_reclaimed"]),
+            "sentiment_level": sent_lvl,
+            "regime_state": meta.regime_state,
         },
     )
 
@@ -987,6 +1418,149 @@ def eval_cn_lock_left_peak(
             "left_peak_price": round(left_peak_px, 4),
             "vol_vs_left_peak": round(vol_ratio, 2),
             "clv_5d_mean": round(clv_mean5, 2),
+        },
+    )
+
+
+def eval_cn_20cm_htf_breakout(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+) -> PodSignal | None:
+    """CN-3B (Phase 3B): ChiNext/STAR (300*/688* 20cm) Landmark >=9% Accumulation Bar + Upper-1/3 High-Tight Flag Breakout."""
+    n = len(close)
+    sym_u = str(meta.symbol or "").strip().upper()
+    if n < MIN_BARS_REQUIRED or meta.is_etf:
+        return None
+    if not sym_u.startswith(("300", "301", "302", "688", "689")):
+        return None
+    if meta.rs_pct_rank < 75.0 or meta.liquidity_pct_rank < 65.0:
+        return None
+    if meta.sentiment_freeze or is_utad_distribution_bar(open_, high, low, close, volume):
+        return None
+
+    last_c = float(close[-1])
+    clv = compute_clv(high, low, close)
+    if not (last_c > float(open_[-1]) and float(clv[-1]) >= 0.35):
+        return None
+
+    best_t0: int | None = None
+    best_vol_mult = 0.0
+    best_bar_ret = 0.0
+    best_upper_floor = 0.0
+    best_flag_hi = 0.0
+    best_flag_lo = 0.0
+    best_flag_vol_ratio = 1.0
+    best_break_vol_ratio = 0.0
+
+    max_k = min(12, n - 22)
+    for k in range(3, max_k + 1):
+        t0 = n - 1 - k
+        prev_c = float(close[t0 - 1])
+        if prev_c <= EPS:
+            continue
+        bar_ret = float(close[t0]) / prev_c - 1.0
+        body_lo = min(float(open_[t0]), float(close[t0]))
+        body_hi = max(float(open_[t0]), float(close[t0]))
+        body_span = body_hi - body_lo
+        if bar_ret < 0.09 or float(close[t0]) <= float(open_[t0]) or (body_span / max(body_lo, EPS)) < 0.06:
+            continue
+        if float(clv[t0]) < 0.45:
+            continue
+        vol_ma20 = float(np.mean(volume[t0 - 20 : t0]))
+        if vol_ma20 <= EPS:
+            continue
+        vol_mult = float(volume[t0]) / vol_ma20
+        if vol_mult < 1.80:
+            continue
+
+        # Upper-1/3 body consolidation floor (`High-Tight Flag` strong-hands shelf)
+        upper_third_floor = body_hi - (body_span / 3.0)
+        mid_body_floor = body_lo + 0.45 * body_span
+        flag_c = close[t0 + 1 : n - 1]
+        flag_h = high[t0 + 1 : n - 1]
+        flag_l = low[t0 + 1 : n - 1]
+        flag_v = volume[t0 + 1 : n - 1]
+        if len(flag_c) < 2:
+            continue
+        if float(np.min(flag_c)) < upper_third_floor * 0.992:
+            continue
+        if float(np.min(flag_l)) < mid_body_floor:
+            continue
+
+        flag_hi = float(np.max(flag_h))
+        flag_lo = float(np.min(flag_l))
+        flag_amp = (flag_hi - flag_lo) / max(float(close[t0]), EPS)
+        if flag_amp > 0.145:
+            continue
+        avg_flag_v = float(np.mean(flag_v))
+        flag_vol_ratio = avg_flag_v / max(float(volume[t0]), EPS)
+        if flag_vol_ratio > 0.85:
+            continue
+
+        # Breakout bar confirms exit from the upper-1/3 shelf with expanding volume
+        flag_max_c = float(np.max(flag_c))
+        break_vol_ratio = float(volume[-1]) / max(avg_flag_v, EPS)
+        if last_c < flag_max_c * 1.005 or last_c < flag_hi * 0.992 or break_vol_ratio < 1.25:
+            continue
+
+        if vol_mult > best_vol_mult:
+            best_t0 = t0
+            best_vol_mult = vol_mult
+            best_bar_ret = bar_ret
+            best_upper_floor = upper_third_floor
+            best_flag_hi = flag_hi
+            best_flag_lo = flag_lo
+            best_flag_vol_ratio = flag_vol_ratio
+            best_break_vol_ratio = break_vol_ratio
+
+    if best_t0 is None:
+        return None
+
+    buy_lo = round(max(best_upper_floor, best_flag_hi * 0.985), 4)
+    buy_hi = round(max(best_flag_hi * 1.028, buy_lo * 1.015), 4)
+    overheat_active = bool(meta.sentiment_crowded or str(meta.sentiment_level or "").upper() == "OVERHEAT")
+    if overheat_active and last_c > buy_hi:
+        return None
+
+    flag_tight_pts = max(0.0, (0.85 - best_flag_vol_ratio) / 0.85) * 24.0
+    break_pts = min(24.0, (best_break_vol_ratio - 1.0) * 18.0)
+    rs_pts = (np.clip(meta.rs_pct_rank, 0.0, 100.0) / 100.0) * 38.0
+    bar_pts = min(14.0, (best_bar_ret * 100.0 - 8.0) * 1.8)
+    score = round(float(np.clip(flag_tight_pts + break_pts + rs_pts + bar_pts + 8.0, 64.0, 100.0)), 2)
+
+    stop_px = round(max(0.01, min(best_upper_floor, best_flag_lo) * 0.99), 4)
+    return PodSignal(
+        symbol=meta.symbol,
+        market="CN",
+        sector=meta.sector,
+        is_etf=False,
+        pod_id="CN_20CM_HTF",
+        pod_ids=("CN_20CM_HTF",),
+        tactical_tag="20cm强势揉搓突破",
+        track="OFFENSIVE",
+        pod_score=score,
+        last_close=round(last_c, 4),
+        buy_zone_low=buy_lo,
+        buy_zone_high=buy_hi,
+        chase_allowed=bool(not overheat_active and last_c <= best_flag_hi * 1.045),
+        exit_contract=ExitContract(
+            stop_price=stop_px,
+            stop_rule="跌破20cm标志性建仓大阳实体上1/3揉搓平台下沿(-1%)即刻止损",
+            target_rule="突破后沿EMA10/5日线趋势持有，高位放巨量长上影分批兑现",
+            max_hold_days=15,
+        ),
+        diagnostics={
+            "landmark_bars_ago": int(n - 1 - best_t0),
+            "landmark_ret_pct": round(best_bar_ret * 100.0, 2),
+            "landmark_vol_mult": round(best_vol_mult, 2),
+            "upper_third_floor": round(best_upper_floor, 4),
+            "flag_high": round(best_flag_hi, 4),
+            "flag_vol_vs_landmark": round(best_flag_vol_ratio, 2),
+            "breakout_vol_vs_flag": round(best_break_vol_ratio, 2),
         },
     )
 
@@ -1209,15 +1783,23 @@ def evaluate_symbol_pods(
             out.append(sig_sec)
         return out
 
-    eq_pods = (
-        (eval_us_pead_avwap, eval_us_vcp_pivot, eval_us_connors_mr)
-        if eff_meta.market == "US"
-        else (eval_cn_leader_first_yin, eval_cn_lock_left_peak)
-    )
-    for pod_fn in eq_pods:
-        sig = pod_fn(o, h, low_arr, c, v, eff_meta)
-        if sig is not None:
-            out.append(sig)
+    if eff_meta.market == "US":
+        for sig in (
+            eval_us_pead_avwap(o, h, low_arr, c, v, eff_meta),
+            eval_us_vcp_pivot(o, h, low_arr, c, v, eff_meta, benchmark_close=bench_c),
+            eval_us_connors_mr(o, h, low_arr, c, v, eff_meta),
+        ):
+            if sig is not None:
+                out.append(sig)
+    else:
+        for sig in (
+            eval_cn_leader_first_yin(o, h, low_arr, c, v, eff_meta),
+            eval_cn_freeze_survivor(o, h, low_arr, c, v, eff_meta, benchmark_close=bench_c),
+            eval_cn_lock_left_peak(o, h, low_arr, c, v, eff_meta),
+            eval_cn_20cm_htf_breakout(o, h, low_arr, c, v, eff_meta),
+        ):
+            if sig is not None:
+                out.append(sig)
     return out
 
 
@@ -1525,6 +2107,11 @@ def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> Symb
     iopv_prem = float(ev.get("iopv_premium_pct") or 0.0)
     raw_share_chg = ev.get("etf_share_change_10d_pct")
     share_chg = float(raw_share_chg) if raw_share_chg is not None else None
+    raw_reg = str(ev.get("regime_state") or "NEUTRAL").strip().upper()
+    reg_norm: RegimeType = raw_reg if raw_reg in ("RISK_ON", "NEUTRAL", "RISK_OFF") else "NEUTRAL"  # type: ignore[assignment]
+    sent_lvl = str(ev.get("sentiment_level") or "NEUTRAL").strip().upper() or "NEUTRAL"
+    sent_crowd = bool(ev.get("sentiment_crowded", False))
+    sent_frz = bool(ev.get("sentiment_freeze", False) or sent_lvl == "FREEZE")
 
     return SymbolMeta(
         symbol=sym,
@@ -1542,6 +2129,10 @@ def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> Symb
         sector_rrg_quadrant=rrg_quad,
         sector_turnover_pct_rank=crowding,
         is_intraday_t0=bool(track_info["is_intraday_t0"]),
+        regime_state=reg_norm,
+        sentiment_level=sent_lvl,
+        sentiment_crowded=sent_crowd,
+        sentiment_freeze=sent_frz,
     )
 
 
@@ -1571,6 +2162,9 @@ def evaluate_and_attach_pod_contract(
     market: str,
     sentiment_crowded: bool = False,
     benchmark_df: pd.DataFrame | Mapping[str, Any] | None = None,
+    regime_state: str | None = None,
+    sentiment_level: str | None = None,
+    sentiment_freeze: bool = False,
 ) -> PodSignal | None:
     """
     Production SSOT hook called in BOTH `picks_engine.py` (pre-shortlist universe pass)
@@ -1586,12 +2180,32 @@ def evaluate_and_attach_pod_contract(
     if df is None:
         return None
     meta = build_symbol_meta_from_eval_item(ev, market)
+    eff_reg: RegimeType = (
+        str(regime_state).strip().upper()  # type: ignore[assignment]
+        if regime_state and str(regime_state).strip().upper() in ("RISK_ON", "NEUTRAL", "RISK_OFF")
+        else meta.regime_state
+    )
+    eff_sent_lvl = str(sentiment_level).strip().upper() if sentiment_level else meta.sentiment_level
+    crowded_active = bool(sentiment_crowded or ev.get("sentiment_crowded") or meta.sentiment_crowded)
+    freeze_active = bool(sentiment_freeze or ev.get("sentiment_freeze") or meta.sentiment_freeze or eff_sent_lvl == "FREEZE")
+    if (
+        eff_reg != meta.regime_state
+        or eff_sent_lvl != meta.sentiment_level
+        or crowded_active != meta.sentiment_crowded
+        or freeze_active != meta.sentiment_freeze
+    ):
+        meta = replace(
+            meta,
+            regime_state=eff_reg,
+            sentiment_level=eff_sent_lvl,
+            sentiment_crowded=crowded_active,
+            sentiment_freeze=freeze_active,
+        )
     if (not meta.is_etf) and (meta.has_earnings_within_5d or meta.has_major_unlock_or_veto):
         return None
     sigs = evaluate_symbol_pods(df, meta, benchmark_df=benchmark_df)
     if not sigs:
         return None
-    crowded_active = bool(sentiment_crowded or ev.get("sentiment_crowded"))
     if crowded_active and not meta.is_etf:
         kept_sigs: list[PodSignal] = []
         for s_item in sigs:

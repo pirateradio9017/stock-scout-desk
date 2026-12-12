@@ -1705,7 +1705,14 @@ def _route_production_dual_track_portfolio(
                 continue
         if sentiment_freeze:
             is_def = bool(cand.get("category") == "hedge" or sym_cu in _DEFENSIVE_HEDGE_ETFS)
-            if not is_def:
+            sp_frz = cand.get("strategy_pod") if isinstance(cand.get("strategy_pod"), dict) else {}
+            sp_frz_ids = set(sp_frz.get("pod_ids") or ([sp_frz.get("pod_id")] if sp_frz.get("pod_id") else []))
+            is_freeze_survivor = bool(
+                not is_etf_cand
+                and "CN_FREEZE_SURVIVOR" in sp_frz_ids
+                and cand.get("critique_passed") is not False
+            )
+            if not (is_def or is_freeze_survivor):
                 continue
         clean_pool.append(cand)
 
@@ -1903,12 +1910,17 @@ def _apply_pre_shortlist_regime_and_dual_track(
         ev["signal_track"] = dt_pre["assigned_track"]
         ev["signal_track_label"] = dt_pre["assigned_track_label"]
         ev["rank_score"] = compute_pick_rank_score(ev)
+        cn_sent_level_now = str(sent_d.get("sentiment_level") or ("FREEZE" if reg_det.get("cn_sentiment_freeze") else "NEUTRAL")).upper()
+        cn_sent_freeze_now = bool(mkt_u == "CN" and (reg_det.get("cn_sentiment_freeze") or cn_sent_level_now == "FREEZE"))
         pod_hit = evaluate_and_attach_pod_contract(
             ev,
             frames_d.get(su),
             market=mkt_u,
             sentiment_crowded=cn_sentiment_crowded,
             benchmark_df=frames_d.get(bench_sym_rrg),
+            regime_state=reg_state_now,
+            sentiment_level=cn_sent_level_now,
+            sentiment_freeze=cn_sent_freeze_now,
         )
         if pod_hit is not None and ev.get("overhead_supply_veto") and pod_hit.track == "OFFENSIVE":
             ev.pop("strategy_pod", None)
@@ -1922,6 +1934,12 @@ def _apply_pre_shortlist_regime_and_dual_track(
             pod_signals_pool.append(pod_hit)
             pod_boost = 5.5 if len(pod_hit.pod_ids) > 1 else 3.2
             ev["rank_score"] = round(min(99.5, float(ev["rank_score"]) + pod_boost), 2)
+            if any(pid in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} for pid in pod_hit.pod_ids):
+                ev["freeze_survivor_active"] = True
+                if isinstance(dt_pre, dict) and not dt_pre.get("turnaround_watch_only"):
+                    dt_pre["track_b_eligible"] = True
+                    dt_pre["freeze_survivor_pod"] = True
+                    dt_pre["track_b_score"] = round(min(100.0, float(dt_pre.get("track_b_score") or 60.0) + 9.5), 2)
 
         veto_e = ev.get("veto") if isinstance(ev.get("veto"), dict) else {}
         is_eq = not bool(track_pre["is_etf"])
@@ -4220,15 +4238,20 @@ def _run_daily_picks_locked(
                         re_eval["signal_track"] = dt_re["assigned_track"]
                         re_eval["signal_track_label"] = dt_re["assigned_track_label"]
                         re_eval["rank_score"] = compute_pick_rank_score(re_eval)
-                        stale_crowded = bool(
-                            ((raw.get("regime") or {}).get("details") or {}).get("cn_sentiment_crowded")
-                        )
+                        stale_reg_det = (raw.get("regime") or {}).get("details") or {}
+                        stale_sent_d = stale_reg_det.get("cn_sentiment") if isinstance(stale_reg_det.get("cn_sentiment"), dict) else {}
+                        stale_crowded = bool(stale_reg_det.get("cn_sentiment_crowded"))
+                        stale_freeze = bool(stale_reg_det.get("cn_sentiment_freeze"))
+                        stale_sent_lvl = str(stale_sent_d.get("sentiment_level") or ("FREEZE" if stale_freeze else "NEUTRAL")).upper()
                         pod_re = evaluate_and_attach_pod_contract(
                             re_eval,
                             df_e,
                             market="CN",
                             sentiment_crowded=stale_crowded,
                             benchmark_df=b_eval,
+                            regime_state=reg_st_r,
+                            sentiment_level=stale_sent_lvl,
+                            sentiment_freeze=stale_freeze,
                         )
                         if pod_re is not None:
                             re_eval["rank_score"] = round(min(99.5, float(re_eval["rank_score"]) + (5.5 if len(pod_re.pod_ids) > 1 else 3.2)), 2)
@@ -5118,16 +5141,21 @@ def _run_cn_fast_radar_v2(
                 "week52_low": sp.get("week52_low"),
             }
             res["rank_score"] = compute_pick_rank_score(res)
-            radar_crowded = bool(
-                ((regime_info.get("details") or {}).get("cn_sentiment_crowded"))
-                or (((cn_weather.get("cn_sentiment") or {}).get("sentiment_crowded")) if isinstance(cn_weather.get("cn_sentiment"), dict) else False)
-            )
+            radar_det = (regime_info.get("details") or {}) if isinstance(regime_info.get("details"), dict) else {}
+            radar_sent = (cn_weather.get("cn_sentiment") if isinstance(cn_weather.get("cn_sentiment"), dict) else None) or (radar_det.get("cn_sentiment") if isinstance(radar_det.get("cn_sentiment"), dict) else {})
+            radar_crowded = bool(radar_det.get("cn_sentiment_crowded") or radar_sent.get("sentiment_crowded"))
+            radar_freeze = bool(radar_det.get("cn_sentiment_freeze") or radar_sent.get("sentiment_freeze"))
+            radar_sent_lvl = str(radar_sent.get("sentiment_level") or ("FREEZE" if radar_freeze else "NEUTRAL")).upper()
+            radar_reg_st = str(regime_info.get("regime_state") or ("RISK_OFF" if str(regime_info.get("regime") or "").upper() == "DEFENSIVE" else ("RISK_ON" if str(regime_info.get("regime") or "").upper() == "RISK_ON" else "NEUTRAL"))).upper()
             pod_rd = evaluate_and_attach_pod_contract(
                 res,
                 df_s,
                 market="CN",
                 sentiment_crowded=radar_crowded,
                 benchmark_df=eff_bench,
+                regime_state=radar_reg_st,
+                sentiment_level=radar_sent_lvl,
+                sentiment_freeze=radar_freeze,
             )
             if pod_rd is not None:
                 res["rank_score"] = round(min(99.5, float(res["rank_score"]) + (5.5 if len(pod_rd.pod_ids) > 1 else 3.2)), 2)
@@ -5372,11 +5400,13 @@ def _run_us_fast_radar_v2(
             )
             res["is_watchlist"] = sym in wl_us_syms
             res["rank_score"] = compute_pick_rank_score(res)
+            us_rd_reg_st = str(regime_info.get("regime_state") or ("RISK_OFF" if str(regime_info.get("regime") or "").upper() == "DEFENSIVE" else ("RISK_ON" if str(regime_info.get("regime") or "").upper() == "RISK_ON" else "NEUTRAL"))).upper()
             pod_us_rd = evaluate_and_attach_pod_contract(
                 res,
                 df_s,
                 market="US",
                 benchmark_df=bench_eval,
+                regime_state=us_rd_reg_st,
             )
             if pod_us_rd is not None:
                 res["rank_score"] = round(min(99.5, float(res["rank_score"]) + (5.5 if len(pod_us_rd.pod_ids) > 1 else 3.2)), 2)

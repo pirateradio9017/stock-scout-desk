@@ -592,6 +592,16 @@ def evaluate_dual_track_profile(
             or overhang_pct >= 50.0
         )
     )
+    sp_cur = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
+    sp_pids = set(sp_cur.get("pod_ids") or ([sp_cur.get("pod_id")] if sp_cur.get("pod_id") else []))
+    freeze_survivor_pod = bool(
+        (not is_etf_f)
+        and (
+            "CN_FREEZE_SURVIVOR" in sp_pids
+            or "US_CONNORS_MR" in sp_pids
+            or item.get("freeze_survivor_active")
+        )
+    )
     in_uptrend_pullback = bool(
         not hard_veto
         and stage_code != "STAGE_4_DOWNTREND"
@@ -599,6 +609,7 @@ def evaluate_dual_track_profile(
             bool(ind.get("above_bbi"))
             or bool(ind.get("liquidity_sweep_bull"))
             or bool(item.get("bottom_vol_ignition"))
+            or freeze_survivor_pod
             or (ema20 is not None and price >= ema20 * 0.96)
         )
     )
@@ -615,6 +626,8 @@ def evaluate_dual_track_profile(
         tb_score = conv_sc * 0.72
         if bool((item.get("quant_signals") or {}).get("avwap_sweet_spot")):
             tb_score += 8.0
+        if freeze_survivor_pod:
+            tb_score += 9.5
         if ema20 is not None and price > 0:
             dev20 = abs(price / ema20 - 1.0)
             if dev20 <= 0.03:
@@ -664,6 +677,7 @@ def evaluate_dual_track_profile(
         "is_etf": is_etf_f,
         "is_intraday_t0": bool(track_info["is_intraday_t0"]),
         "etf_settlement_label": str(track_info["etf_settlement_label"]),
+        "freeze_survivor_pod": freeze_survivor_pod,
         "blue_sky_momentum_mode": bool(track_a_eligible and overhang_pct < 20.0),
     }
 
@@ -787,10 +801,11 @@ def route_dual_track_portfolio(
     ]
     sizing_enabled_b = any(_extract_exec_shares(x) is not None for x in track_b_pool)
     if state == "RISK_OFF":
-        # In RISK_OFF prioritize defensive hedges & high-safety-margin dips
+        # In RISK_OFF prioritize: 1) defensive hedges, 2) high-liquidity resilient survivors (`CN_FREEZE_SURVIVOR` / `US_CONNORS_MR`), 3) high-safety dips
         track_b_pool.sort(
             key=lambda x: (
                 x["dual_track"]["assigned_track"] != "DEFENSIVE_HEDGE",
+                not bool(x["dual_track"].get("freeze_survivor_pod")),
                 _is_unexecutable(x, sizing_enabled_b),
                 -float(x.get("conviction_score") or 0.0),
                 -_extract_raw_total_score(x),

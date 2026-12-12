@@ -738,6 +738,9 @@ def test_core_pipeline_modules_wired_in_production() -> None:
         ),
         "backend/universe_pool.py": (
             "compute_liquidity_visibility_metrics",
+            "count_cn_trading_days_between",
+            "apply_l0_sector_promotion_cap",
+            "update_dynamic_pullback_ttl_registry",
             "filter_cn_l0_promotion_anomalies",
             "enforce_cn_l1_pool_cap_and_eviction",
             "discover_additive_dynamic_universe",
@@ -753,6 +756,10 @@ def test_core_pipeline_modules_wired_in_production() -> None:
         "backend/strategy_pods.py": (
             "compute_sector_rrg_snapshot",
             "build_sector_rrg_map_from_frames",
+            "compute_rs_line_lead_metrics",
+            "detect_liquidity_sweep_reclaim",
+            "eval_cn_freeze_survivor",
+            "eval_cn_20cm_htf_breakout",
             "eval_etf_momentum",
             "evaluate_and_attach_pod_contract",
             "evaluate_symbol_pods",

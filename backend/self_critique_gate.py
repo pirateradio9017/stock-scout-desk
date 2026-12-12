@@ -44,8 +44,9 @@ LEADER_BREAKOUT_POD_IDS: frozenset[str] = frozenset({
     "US_VCP_PIVOT",
     "CN_LEADER_FIRST_YIN",
     "CN_LOCK_LEFT_PEAK",
+    "CN_20CM_HTF",
 })
-REVERSAL_POD_IDS: frozenset[str] = frozenset({"US_CONNORS_MR"})
+REVERSAL_POD_IDS: frozenset[str] = frozenset({"US_CONNORS_MR", "CN_FREEZE_SURVIVOR"})
 
 _OVERHEAD_BREAKOUT_RE = re.compile(
     r"突破主升|右侧主升|主升突破|上方无阻力|无明显阻力|阻力真空|蓝天行情"

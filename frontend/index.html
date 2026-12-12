@@ -7758,9 +7758,9 @@
               const pids = getPodIds(item);
               if (!key) return true;
               if (key === "pod_hit") return pids.length > 0;
-              if (key === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK");
+              if (key === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK") || pids.includes("CN_20CM_HTF");
               if (key === "pod_pead_yin") return pids.includes("US_PEAD_AVWAP") || pids.includes("CN_LEADER_FIRST_YIN");
-              if (key === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
+              if (key === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_FREEZE_SURVIVOR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
               if (key === "pod_etf_mom") return pids.includes("etf_momentum");
               if (key === "donchian") return Boolean(qs.donchian_break20 || qs.donchian_break55);
               if (key === "avwap") return Boolean(qs.avwap_sweet_spot);
@@ -7772,9 +7772,9 @@
             const stratDefs = [
               { key: "", label: "全部", tip: "显示全部候选标的", cnt: allCardsForCount.length },
               { key: "pod_hit", label: "正交战术", tip: "命中中美 3+3 正交战术子引擎（绑定专属止损与限时退场契约）", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_hit")).length },
-              { key: "pod_pead_yin", label: snap.market === "CN" ? "主线首阴" : "财报漂移", tip: snap.market === "CN" ? "主线容量中军倍量启动后首次缩量阴线分歧回踩" : "超预期跳空缺口后锚定AVWAP窄旗形整理", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_pead_yin")).length },
-              { key: "pod_vcp_lock", label: snap.market === "CN" ? "缩量过左峰" : "VCP口袋支点", tip: snap.market === "CN" ? "筹码高度锁定缩量平推突破左峰套牢区" : "VCP三次波动率递减压缩+箱体右端口袋支点放量", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_vcp_lock")).length },
-              { key: "pod_mr_etf", label: snap.market === "CN" ? "ETF潜伏挤压" : "慢牛恐慌反抽", tip: snap.market === "CN" ? "ETF份额净流入/OBV吸筹叠加布林带极度压缩突破" : "MA200上方核心资产RSI(2)<10极端超卖短平快反抽", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_mr_etf")).length },
+              { key: "pod_pead_yin", label: snap.market === "CN" ? "主线首阴/转一致" : "跳空AVWAP企稳", tip: snap.market === "CN" ? "RRG领涨/改善主线前排容量票：倍量启动后首次缩量阴线回踩或分歧转一致（过热自动冻结追高）" : "跳空倍量催化后锚定AVWAP缩量回踩企稳窄旗形", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_pead_yin")).length },
+              { key: "pod_vcp_lock", label: snap.market === "CN" ? "锁仓/20cm平台" : "RS领先·VCP支点", tip: snap.market === "CN" ? "筹码锁定缩量过左峰，或300/688 20cm标志性>=9%大阳上1/3强势揉搓平台突破" : "RS相对强度线先于股价创60日新高+VCP波动率收敛口袋支点突破", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_vcp_lock")).length },
+              { key: "pod_mr_etf", label: snap.market === "CN" ? "冰点活口/挤压" : "扫损反包·RSI2", tip: snap.market === "CN" ? "情绪冰点/防守期高流动性逆势抗跌活口错杀修复，或ETF潜伏挤压突破" : "多头趋势破前低扫损反包(Liquidity Sweep)+RSI(2)极值短平快回归", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_mr_etf")).length },
               { key: "pod_etf_mom", label: "ETF动量轮动", tip: "ETF专属物理分轨：双动量共振+波动率收敛健康度+流动性与T+0交收透明度", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_etf_mom")).length },
               { key: "donchian", label: "通道突破", tip: "20日/55日高点通道突破", cnt: allCardsForCount.filter((x) => matchStrategy(x, "donchian")).length },
               { key: "avwap", label: "机构成本甜区", tip: "现价位于60日机构成交均价(AVWAP)上方低位击球区", cnt: allCardsForCount.filter((x) => matchStrategy(x, "avwap")).length },
@@ -8052,9 +8052,9 @@
             ? sp.pod_ids
             : (sp.pod_id ? [sp.pod_id] : (Array.isArray(qs.pod_ids) ? qs.pod_ids : (qs.pod_id ? [qs.pod_id] : [])));
           if (sf === "pod_hit") return pids.length > 0;
-          if (sf === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK");
+          if (sf === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK") || pids.includes("CN_20CM_HTF");
           if (sf === "pod_pead_yin") return pids.includes("US_PEAD_AVWAP") || pids.includes("CN_LEADER_FIRST_YIN");
-          if (sf === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
+          if (sf === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_FREEZE_SURVIVOR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
           if (sf === "pod_etf_mom") return pids.includes("etf_momentum");
           if (sf === "donchian") return Boolean(qs.donchian_break20 || qs.donchian_break55);
           if (sf === "avwap") return Boolean(qs.avwap_sweet_spot);

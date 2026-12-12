@@ -3266,12 +3266,27 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         )
         if single_sentiment_crowded:
             reg_det_single["cn_sentiment_crowded"] = True
+        single_sentiment_freeze = bool(
+            market == "CN"
+            and (
+                reg_det_single.get("cn_sentiment_freeze")
+                or sent_single_obj.get("sentiment_freeze")
+                or str(sent_single_obj.get("sentiment_level") or "").upper() == "FREEZE"
+            )
+        )
+        single_sentiment_lvl = str(
+            sent_single_obj.get("sentiment_level")
+            or ("FREEZE" if single_sentiment_freeze else ("OVERHEAT" if single_sentiment_crowded else "NEUTRAL"))
+        ).upper()
         evaluate_and_attach_pod_contract(
             diag,
             df_1d,
             market=market,
             sentiment_crowded=single_sentiment_crowded,
             benchmark_df=bench_df,
+            regime_state=reg_state_single,
+            sentiment_level=single_sentiment_lvl,
+            sentiment_freeze=single_sentiment_freeze,
         )
         if diag.get("strategy_pod") is None and isinstance(snap_ssot_for_pod, dict) and isinstance(snap_ssot_for_pod.get("strategy_pod"), dict):
             diag["strategy_pod"] = snap_ssot_for_pod["strategy_pod"]
