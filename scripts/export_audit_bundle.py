@@ -47,6 +47,19 @@ def fetch_json(url, timeout=4.0):
     except Exception as exc:
         return {"status": 0, "error": f"{type(exc).__name__}: {exc}"}
 
+def read_cgroup_mem_breakdown(svc_name):
+    p = Path(f"/sys/fs/cgroup/system.slice/{svc_name}/memory.stat")
+    out = {}
+    if p.is_file():
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in {"anon", "file", "inactive_file"}:
+                try:
+                    out[parts[0]] = int(parts[1])
+                except Exception:
+                    pass
+    return out
+
 def read_systemctl():
     cmd = [
         "systemctl", "show", "stock-scout-desk", "stock-trading-desk",
@@ -58,6 +71,8 @@ def read_systemctl():
     for line in p.stdout.splitlines():
         if not line.strip():
             if cur:
+                if cur.get("Id"):
+                    cur["cgroup_stat"] = read_cgroup_mem_breakdown(cur["Id"])
                 services.append(cur)
                 cur = {}
             continue
@@ -65,6 +80,8 @@ def read_systemctl():
             k, v = line.split("=", 1)
             cur[k.strip()] = v.strip()
     if cur:
+        if cur.get("Id"):
+            cur["cgroup_stat"] = read_cgroup_mem_breakdown(cur["Id"])
         services.append(cur)
     return services
 
@@ -124,7 +141,9 @@ def summarize_snapshot_file(p):
         "etf_top_picks": [summarize_pick_card(x) for x in (obj.get("etf_top_picks") or [])],
     }
 
-data_dir = Path("/opt/stock-scout-desk/shared/data")
+data_dir = Path("/opt/stock-scout-desk/data")
+if not (data_dir / "daily_picks").is_dir():
+    data_dir = Path("/opt/stock-scout-desk/shared/data")
 ttl_p = data_dir / "l1_residency_ttl.json"
 exp_p = data_dir / "dynamic_universe_expansion_CN.json"
 ttl_summary = {}
@@ -142,7 +161,23 @@ if exp_p.is_file():
     try:
         e_obj = json.loads(exp_p.read_text(encoding="utf-8"))
         if isinstance(e_obj, dict) and isinstance(e_obj.get("ttl_sector_audit"), dict):
-            ttl_summary["ttl_sector_audit"] = e_obj["ttl_sector_audit"]
+            a_obj = e_obj["ttl_sector_audit"]
+            ttl_summary["ttl_sector_audit"] = {
+                k: a_obj.get(k)
+                for k in (
+                    "trade_date",
+                    "fresh_count",
+                    "refreshed_count",
+                    "ttl_retained_count",
+                    "early_evicted_count",
+                    "expired_count",
+                    "sector_capped_count",
+                    "accepted_count",
+                    "max_per_sector",
+                    "max_unknown_sector",
+                )
+                if k in a_obj
+            }
     except Exception:
         pass
 
@@ -241,13 +276,16 @@ def _compute_local_spa_fingerprints() -> dict[str, str]:
     raw = html_p.read_bytes()
     sha16 = hashlib.sha256(raw).hexdigest()[:16]
     text = raw.decode("utf-8", errors="replace")
+    # Match JS UTF-16 code unit indexing (`str.length` & `str.charCodeAt(i)` in worker/src/index.js)
+    u16 = text.encode("utf-16-le")
+    n_u16 = len(u16) // 2
     h1 = 0x811C9DC5
     h2 = 0x9E3779B9
-    for idx, ch in enumerate(text):
-        c = ord(ch)
+    for idx in range(n_u16):
+        c = u16[idx * 2] | (u16[idx * 2 + 1] << 8)
         h1 = ((h1 ^ c) * 0x01000193) & 0xFFFFFFFF
         h2 = ((h2 ^ ((c + idx) & 0xFFFF)) * 0x85EBCA6B) & 0xFFFFFFFF
-    etag = f'W/"scout-html-{len(text):x}-{h1:08x}{h2:08x}"'
+    etag = f'W/"scout-html-{n_u16:x}-{h1:08x}{h2:08x}"'
     return {"spa_sha256": sha16, "x_spa_etag": etag}
 
 
@@ -599,18 +637,25 @@ def build_audit_markdown(
             f"- **Scout Desk (`127.0.0.1:8799/api/health`)**: `{json.dumps(sc_h, ensure_ascii=False)}`",
             f"- **Trading Desk (`127.0.0.1:8787/api/health`)**: `{json.dumps(td_h, ensure_ascii=False)}`",
             "",
-            "| Service | ActiveState | MemoryCurrent | MemoryHigh | Usage |",
-            "|---|---|---|---|---|",
+            "| Service | ActiveState | Anon RSS | Page Cache (`file`) | MemoryCurrent (Total) | MemoryHigh | Anon / High |",
+            "|---|---|---|---|---|---|---|",
         ])
         for svc in vdata.get("systemctl") or []:
             mc_raw = svc.get("MemoryCurrent", "")
             mh_raw = svc.get("MemoryHigh", "")
+            cg = svc.get("cgroup_stat") if isinstance(svc.get("cgroup_stat"), dict) else {}
+            anon_b = cg.get("anon")
+            file_b = cg.get("file")
             try:
-                pct_s = f"{(int(mc_raw) / float(int(mh_raw))) * 100.0:.1f}%"
+                base_num = int(anon_b) if anon_b is not None else int(mc_raw)
+                pct_s = f"{(base_num / float(int(mh_raw))) * 100.0:.1f}%"
             except Exception:
                 pct_s = "-"
             lines.append(
-                f"| `{svc.get('Id', '')}` | `{svc.get('ActiveState', '')}` | {_fmt_mb(mc_raw)} | {_fmt_mb(mh_raw)} | {pct_s} |"
+                f"| `{svc.get('Id', '')}` | `{svc.get('ActiveState', '')}` | "
+                f"{_fmt_mb(anon_b) if anon_b is not None else '-'} | "
+                f"{_fmt_mb(file_b) if file_b is not None else '-'} | "
+                f"{_fmt_mb(mc_raw)} | {_fmt_mb(mh_raw)} | {pct_s} |"
             )
 
     lines.append("")
