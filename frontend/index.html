@@ -3620,6 +3620,14 @@
             pushUniq("校准 · 同业估值中枢", "传统价值/红利板块估值溢价：已校准为估值高于同业中枢", "ochre");
           } else if (s.startsWith("rule3_")) {
             pushUniq("校准 · 技术博弈严守止损", "携带高估值/基本面预警：已收敛为技术博弈·严守止损纪律", "ochre");
+          } else if (s.startsWith("event_risk_hard_veto")) {
+            const m = s.match(/\(([^)]+)\)/);
+            const code = (m && m[1]) ? m[1] : "EVENT_VETO";
+            pushUniq("事件盲盒排雷", `触发事件日历/公告排雷硬门禁（${code}），已封顶观望禁开新仓`, "terra");
+          } else if (s.startsWith("event_risk_")) {
+            const m = s.match(/\(([^)]+)\)/);
+            const code = (m && m[1]) ? m[1] : "EVENT_WINDOW";
+            pushUniq("校准 · 临近事件禁追高", `临近财报/解禁/披露窗口（${code}），已剥离右侧追高并压降回踩观察（锁<=B级）`, "ochre");
           } else if (s.startsWith("track_tactic_aligned")) {
             const m = s.match(/\(([^)]+)\)/);
             const tag = (m && m[1]) ? m[1] : "强势回踩";
@@ -9544,6 +9552,70 @@
               return;
             }
             const fmtStat = (st) => st.count ? `${fmtSigned(st.mean_pct, 2, "%")} (胜率${isNumSafe(st.win_rate_pct) ? st.win_rate_pct + "%" : "--"} · n=${st.count})` : "待满期";
+            const podEntries = (ld.by_pod && typeof ld.by_pod === "object") ? Object.values(ld.by_pod) : [];
+            const fmtQuotaPill = (qa, minS, maxS) => {
+              const code = String(qa || "PRIOR_NEUTRAL").toUpperCase();
+              const rng = (isNumSafe(minS) && isNumSafe(maxS)) ? ` (${minS}~${maxS}席)` : "";
+              if (code === "EXPANDED") return { label: `扩权${rng}`, tone: "tone-sage" };
+              if (code === "SHRUNK") return { label: `缩席${rng}`, tone: "tone-ochre" };
+              if (code === "COOLDOWN_0") return { label: "冷却 (0席)", tone: "tone-terra" };
+              if (code === "BASELINE_ACTIVE") return { label: `常态${rng}`, tone: "tone-slate" };
+              return { label: `先验常态${rng}`, tone: "tone-slate" };
+            };
+            const fmtContractExit = (rsn) => {
+              const k = String(rsn || "").toUpperCase();
+              if (k === "TARGET_HIT") return "止盈";
+              if (k === "STOP_HIT") return "止损";
+              if (k === "TIME_STOP") return "期满";
+              if (k === "LOCKED_LIMIT_DOWN") return "跌停锁仓";
+              return "";
+            };
+            const podSummaryHtml = podEntries.length ? `
+              <div style="margin-top:12px;">
+                <div style="font-size:12px;font-weight:600;margin-bottom:6px;">战术子引擎滚动胜率与动态配额</div>
+                <div class="table-scroll desk-only-tbl">
+                  <table class="clean-tbl">
+                    <thead><tr><th>Pod 名称</th><th class="num">样本数</th><th class="num">T+5 / 契约胜率</th><th class="num">后验盈亏比</th><th class="num">连胜/连败</th><th>席位状态</th></tr></thead>
+                    <tbody>
+                      ${podEntries.map((p) => {
+                        const qp = fmtQuotaPill(p.quota_action, p.min_seats, p.max_seats);
+                        const t5w = (p.t5 && isNumSafe(p.t5.win_rate_pct)) ? `${p.t5.win_rate_pct}%` : "--";
+                        const cw = (p.contract && isNumSafe(p.contract.win_rate_pct)) ? `${p.contract.win_rate_pct}%` : (isNumSafe(p.posterior_win_rate_pct) ? `后验${p.posterior_win_rate_pct}%` : "--");
+                        const streakTxt = (p.win_streak > 0) ? `连胜 ${p.win_streak}` : ((p.loss_streak > 0) ? `连败 ${p.loss_streak}` : "平稳");
+                        const streakCls = (p.win_streak >= 2) ? "up-txt" : ((p.loss_streak >= 2) ? "down-txt" : "muted");
+                        return `<tr>
+                          <td><strong>${esc(p.pod_label || p.pod_id)}</strong><span class="tbl-sub mono">${esc(p.pod_id || "")}</span></td>
+                          <td class="num mono">${p.settled_count ?? 0}<span class="muted"> / ${p.total_records ?? 0}</span></td>
+                          <td class="num">${esc(t5w)} / ${esc(cw)}</td>
+                          <td class="num mono">${isNumSafe(p.posterior_pf) ? Number(p.posterior_pf).toFixed(2) : "--"}</td>
+                          <td class="num ${streakCls}">${esc(streakTxt)}</td>
+                          <td><span class="pill ${qp.tone}" style="font-size:10.5px;">${esc(qp.label)}</span></td>
+                        </tr>`;
+                      }).join("")}
+                    </tbody>
+                  </table>
+                </div>
+                <div class="mob-row-list">
+                  ${podEntries.map((p) => {
+                    const qp = fmtQuotaPill(p.quota_action, p.min_seats, p.max_seats);
+                    const t5w = (p.t5 && isNumSafe(p.t5.win_rate_pct)) ? `${p.t5.win_rate_pct}%` : "--";
+                    const cw = (p.contract && isNumSafe(p.contract.win_rate_pct)) ? `${p.contract.win_rate_pct}%` : (isNumSafe(p.posterior_win_rate_pct) ? `后验${p.posterior_win_rate_pct}%` : "--");
+                    const streakTxt = (p.win_streak > 0) ? `连胜 ${p.win_streak}` : ((p.loss_streak > 0) ? `连败 ${p.loss_streak}` : "平稳");
+                    return `<div class="mob-row-card">
+                      <div class="mob-row-top">
+                        <div class="mob-row-id"><strong>${esc(p.pod_label || p.pod_id)}</strong><span class="mob-row-name mono">${esc(p.pod_id || "")}</span></div>
+                        <span class="pill ${qp.tone}" style="font-size:10.5px;">${esc(qp.label)}</span>
+                      </div>
+                      <div class="mob-row-nums">
+                        <span>样本 ${p.settled_count ?? 0}/${p.total_records ?? 0}</span>
+                        <span>T+5/契约 ${esc(t5w)}/${esc(cw)}</span>
+                        <span>PF ${isNumSafe(p.posterior_pf) ? Number(p.posterior_pf).toFixed(2) : "--"}</span>
+                        <span>${esc(streakTxt)}</span>
+                      </div>
+                    </div>`;
+                  }).join("")}
+                </div>
+              </div>` : "";
             targetEl.innerHTML = `
               <div class="ledger-kpi-grid">
                 <div class="ledger-kpi"><span>累计入账推票</span><strong>${sm.total_picks ?? 0} 笔</strong></div>
@@ -9551,27 +9623,36 @@
                 <div class="ledger-kpi"><span>T+20 扣费均收益</span><strong>${esc(fmtStat(t20))}</strong></div>
                 <div class="ledger-kpi"><span>触及T1 / 止损率</span><strong>${sm.t1_hit_rate_pct ?? "--"}% / ${sm.stop_hit_rate_pct ?? "--"}%</strong></div>
               </div>
+              ${podSummaryHtml}
               <div class="table-scroll desk-only-tbl" style="margin-top:10px;">
                 <table class="clean-tbl">
-                  <thead><tr><th>日期</th><th>标的</th><th>轨道/分类</th><th class="num">次日开盘</th><th class="num">T+5净收益</th><th class="num">T+20净收益</th><th class="num">最新累计</th><th>状态</th></tr></thead>
+                  <thead><tr><th>日期</th><th>标的</th><th>轨道 / Pod</th><th class="num">次日开盘</th><th class="num">契约收益</th><th class="num">T+5净收益</th><th class="num">T+20净收益</th><th class="num">最新累计</th><th>状态</th></tr></thead>
                   <tbody>
-                    ${recs.slice(0, 15).map((r) => `<tr>
+                    ${recs.slice(0, 15).map((r) => {
+                      const cExit = fmtContractExit(r.contract_exit_reason);
+                      const cTxt = isNumSafe(r.contract_ret_pct) ? `${fmtSigned(r.contract_ret_pct, 2, "%")}${cExit ? ` (${cExit})` : ""}` : "--";
+                      const podSub = r.pod_id ? `<span class="tbl-sub mono">${esc(r.pod_id)}</span>` : "";
+                      return `<tr>
                       <td class="mono">${esc(r.date)}</td>
                       <td class="tbl-sym-cell"><button type="button" class="sym-jump" style="font-size:13px;" data-jump="${esc(r.symbol)}">${esc(r.symbol)}</button><span class="tbl-sub">${esc(r.name)}</span></td>
-                      <td>${esc(snap.market === "US" ? (r.category === "hedge" ? "对冲" : "精选") : (r.cn_track === "DEFENSE" ? "防守轨" : "进攻轨"))} · ${esc(r.conviction_tier || "-")}级</td>
+                      <td>${esc(snap.market === "US" ? (r.category === "hedge" ? "对冲" : "精选") : (r.cn_track === "DEFENSE" ? "防守轨" : "进攻轨"))} · ${esc(r.conviction_tier || "-")}级${podSub}</td>
                       <td class="num">${isNumSafe(r.entry_open) ? fmtPx(r.entry_open, cur) : "待开盘"}</td>
+                      <td class="num ${isNumSafe(r.contract_ret_pct) && Number(r.contract_ret_pct) > 0 ? "up-txt" : isNumSafe(r.contract_ret_pct) && Number(r.contract_ret_pct) < 0 ? "down-txt" : ""}">${esc(cTxt)}</td>
                       <td class="num ${isNumSafe(r.ret_5d_pct) && Number(r.ret_5d_pct) > 0 ? "up-txt" : isNumSafe(r.ret_5d_pct) && Number(r.ret_5d_pct) < 0 ? "down-txt" : ""}">${isNumSafe(r.ret_5d_pct) ? fmtSigned(r.ret_5d_pct, 2, "%") : "--"}</td>
                       <td class="num ${isNumSafe(r.ret_20d_pct) && Number(r.ret_20d_pct) > 0 ? "up-txt" : isNumSafe(r.ret_20d_pct) && Number(r.ret_20d_pct) < 0 ? "down-txt" : ""}">${isNumSafe(r.ret_20d_pct) ? fmtSigned(r.ret_20d_pct, 2, "%") : "--"}</td>
                       <td class="num ${isNumSafe(r.ret_latest_pct) && Number(r.ret_latest_pct) > 0 ? "up-txt" : isNumSafe(r.ret_latest_pct) && Number(r.ret_latest_pct) < 0 ? "down-txt" : ""}">${isNumSafe(r.ret_latest_pct) ? fmtSigned(r.ret_latest_pct, 2, "%") : "--"}</td>
                       <td class="muted">${r.status === "SETTLED_20D" ? "已满20日" : r.status === "TRACKING" ? `跟踪第${r.bars_elapsed ?? "-"}日` : r.status === "UNFILLABLE_ENTRY" ? "次日一字/停牌未成交" : "待次日开盘"}</td>
-                    </tr>`).join("")}
+                    </tr>`;
+                    }).join("")}
                   </tbody>
                 </table>
               </div>
               <div class="mob-row-list" style="margin-top:10px;">
                 ${recs.slice(0, 15).map((r) => {
                   const stTxt = r.status === "SETTLED_20D" ? "已满20日" : r.status === "TRACKING" ? `跟踪第${r.bars_elapsed ?? "-"}日` : r.status === "UNFILLABLE_ENTRY" ? "次日一字/停牌未成交" : "待次日开盘";
-                  const trkTxt = `${snap.market === "US" ? (r.category === "hedge" ? "对冲" : "精选") : (r.cn_track === "DEFENSE" ? "防守轨" : "进攻轨")} · ${r.conviction_tier || "-"}级`;
+                  const trkTxt = `${snap.market === "US" ? (r.category === "hedge" ? "对冲" : "精选") : (r.cn_track === "DEFENSE" ? "防守轨" : "进攻轨")} · ${r.conviction_tier || "-"}级${r.pod_id ? ` · ${r.pod_id}` : ""}`;
+                  const cExit = fmtContractExit(r.contract_exit_reason);
+                  const rCon = isNumSafe(r.contract_ret_pct) ? `${fmtSigned(r.contract_ret_pct, 2, "%")}${cExit ? `(${cExit})` : ""}` : "--";
                   const r5 = isNumSafe(r.ret_5d_pct) ? fmtSigned(r.ret_5d_pct, 2, "%") : "--";
                   const r20 = isNumSafe(r.ret_20d_pct) ? fmtSigned(r.ret_20d_pct, 2, "%") : "--";
                   const rLat = isNumSafe(r.ret_latest_pct) ? fmtSigned(r.ret_latest_pct, 2, "%") : "--";
@@ -9583,6 +9664,7 @@
                     <div class="mob-row-nums">
                       <span class="mono">${esc(r.date)}</span>
                       <span>开盘 ${isNumSafe(r.entry_open) ? fmtPx(r.entry_open, cur) : "待开盘"}</span>
+                      <span>契约 ${esc(rCon)}</span>
                       <span>T+5 ${esc(r5)}</span>
                       <span>T+20 ${esc(r20)}</span>
                     </div>

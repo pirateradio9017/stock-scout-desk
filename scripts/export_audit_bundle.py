@@ -105,6 +105,13 @@ def summarize_pick_card(card):
     crit_pass = card.get("critique_passed")
     veto_r = card.get("veto_reason") or ""
     adjs = card.get("critique_adjustments") or []
+    ev_g = card.get("event_gate") if isinstance(card.get("event_gate"), dict) else {}
+    ev_act = ev_g.get("gate_action") or ""
+    ev_summary = (
+        f"{ev_act}:{ev_g.get('reason_code') or ''}"
+        if ev_act and ev_act != "PASS"
+        else ""
+    )
     return {
         "symbol": card.get("symbol", ""),
         "name": card.get("name", ""),
@@ -118,6 +125,7 @@ def summarize_pick_card(card):
         "critique_passed": crit_pass,
         "veto_reason": veto_r,
         "critique_adjustments": adjs[:3] if isinstance(adjs, list) else [],
+        "event_gate": ev_summary,
     }
 
 def summarize_snapshot_file(p):
@@ -140,6 +148,11 @@ def summarize_snapshot_file(p):
         or qss.get("pod_hit_counts")
         or ((opr.get("routing_audit") or {}).get("pod_trigger_counts") if isinstance(opr.get("routing_audit"), dict) else None)
     )
+    cn_dt = obj.get("cn_dual_track") if isinstance(obj.get("cn_dual_track"), dict) else {}
+    pqr = (
+        (pod_hits.get("pod_quota_routing") if isinstance(pod_hits, dict) else None)
+        or cn_dt.get("pod_quota_routing")
+    )
     return {
         "date": obj.get("date"),
         "generated_at": obj.get("generated_at"),
@@ -153,6 +166,7 @@ def summarize_snapshot_file(p):
         },
         "l1_pool_audit": l1_aud,
         "pod_hit_counts": pod_hits,
+        "pod_quota_routing": pqr,
         "top_picks": [summarize_pick_card(x) for x in (obj.get("top_picks") or [])],
         "etf_top_picks": [summarize_pick_card(x) for x in (obj.get("etf_top_picks") or [])],
     }
@@ -422,6 +436,13 @@ def _summarize_state_card(card: Any) -> dict[str, Any]:
     is_etf = bool(card.get("is_etf") or card.get("asset_class") == "etf")
     track = str(card.get("asset_track") or ("ETF" if is_etf else "EQUITY"))
     sig_track = str(card.get("signal_track") or "")
+    ev_g = card.get("event_gate") if isinstance(card.get("event_gate"), dict) else {}
+    ev_act = str(ev_g.get("gate_action") or "")
+    ev_summary = (
+        f"{ev_act}:{ev_g.get('reason_code') or ''}"
+        if ev_act and ev_act != "PASS"
+        else ""
+    )
     return {
         "symbol": str(card.get("symbol") or ""),
         "name": str(card.get("name") or ""),
@@ -435,6 +456,7 @@ def _summarize_state_card(card: Any) -> dict[str, Any]:
         "critique_passed": card.get("critique_passed"),
         "veto_reason": str(card.get("veto_reason") or ""),
         "critique_adjustments": list(card.get("critique_adjustments") or [])[:3],
+        "event_gate": ev_summary,
     }
 
 
@@ -453,6 +475,11 @@ def _extract_market_summary_from_api_state(mkt_block: Any) -> dict[str, Any] | N
         or qss.get("pod_hit_counts")
         or ((opr.get("routing_audit") or {}).get("pod_trigger_counts") if isinstance(opr.get("routing_audit"), dict) else None)
     )
+    cn_dt = snap.get("cn_dual_track") if isinstance(snap.get("cn_dual_track"), dict) else {}
+    pqr = (
+        (pod_hits.get("pod_quota_routing") if isinstance(pod_hits, dict) else None)
+        or cn_dt.get("pod_quota_routing")
+    )
     return {
         "date": snap.get("date"),
         "generated_at": snap.get("generated_at"),
@@ -466,6 +493,7 @@ def _extract_market_summary_from_api_state(mkt_block: Any) -> dict[str, Any] | N
         },
         "l1_pool_audit": snap.get("l1_pool_audit"),
         "pod_hit_counts": pod_hits,
+        "pod_quota_routing": pqr,
         "top_picks": [_summarize_state_card(x) for x in (snap.get("top_picks") or [])],
         "etf_top_picks": [_summarize_state_card(x) for x in (snap.get("etf_top_picks") or [])],
     }
@@ -498,7 +526,13 @@ def _render_picks_table(rows: list[dict[str, Any]]) -> list[str]:
         cp = r.get("critique_passed")
         adjs = ",".join(str(a) for a in (r.get("critique_adjustments") or []))
         vr = r.get("veto_reason") or ""
-        crit_s = f"osr={osr_s}, pass={cp}" + (f", veto={vr}" if vr else "") + (f", adj=[{adjs}]" if adjs else "")
+        ev_g_s = r.get("event_gate") or ""
+        crit_s = (
+            f"osr={osr_s}, pass={cp}"
+            + (f", ev={ev_g_s}" if ev_g_s else "")
+            + (f", veto={vr}" if vr else "")
+            + (f", adj=[{adjs}]" if adjs else "")
+        )
         lines.append(f"| {idx} | {sym} | {trk} | {pod_txt} | {sc_txt} | {crit_s} |")
     return lines
 
@@ -663,6 +697,10 @@ def build_audit_markdown(
         lines.append(
             f"- **Phase 3B Pod Hit Telemetry (`pod_hit_counts`)**: `{json.dumps(summ.get('pod_hit_counts') or {}, ensure_ascii=False)}`"
         )
+        if summ.get("pod_quota_routing"):
+            lines.append(
+                f"- **Phase 3C Dynamic Pod Quota Routing (`pod_quota_routing`)**: `{json.dumps(summ.get('pod_quota_routing'), ensure_ascii=False)}`"
+            )
         lines.append("")
         lines.append(f"#### {mkt_lbl} `top_picks` ({len(summ.get('top_picks') or [])})")
         lines.extend(_render_picks_table(summ.get("top_picks") or []))

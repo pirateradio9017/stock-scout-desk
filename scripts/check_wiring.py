@@ -168,73 +168,84 @@ def check_dead_imports() -> list[str]:
     return violations
 
 
+CORE_PIPELINE_ENTRYPOINTS: dict[str, tuple[str, ...]] = {
+    "backend/cn_l0_snapshot.py": (
+        "fetch_cn_l0_snapshot_and_thermometer",
+        "compute_cn_l0_thermometer",
+        "get_cached_cn_l0_thermometer",
+    ),
+    "backend/holding_lifecycle.py": (
+        "classify_asset_track",
+        "normalize_intraday_bar_volume_for_eval",
+        "is_cn_spot_limit_down_locked",
+        "evaluate_holding_lifecycle_state",
+        "evaluate_main_board_intraday_breaker",
+        "overlay_persisted_lifecycle_on_snapshot",
+    ),
+    "backend/event_calendar_gate.py": (
+        "compute_signed_trading_days_to_event",
+        "fetch_us_earnings_window_map",
+        "fetch_cn_periodic_report_schedule_map",
+        "evaluate_event_risk_gate",
+    ),
+    "backend/universe_pool.py": (
+        "compute_liquidity_visibility_metrics",
+        "count_cn_trading_days_between",
+        "load_l1_residency_ttl",
+        "save_l1_residency_ttl",
+        "apply_l0_sector_promotion_cap",
+        "update_dynamic_pullback_ttl_registry",
+        "filter_cn_l0_promotion_anomalies",
+        "enforce_cn_l1_pool_cap_and_eviction",
+        "discover_additive_dynamic_universe",
+        "expand_warm_universe_cache",
+        "get_cn_l1_pool_audit_snapshot",
+    ),
+    "backend/regime_router.py": (
+        "MarketRegimeDetector",
+        "compute_pool_ema20_breadth_and_highs",
+        "compute_cross_section_rs_ranks",
+        "evaluate_dual_track_profile",
+        "route_dual_track_portfolio",
+    ),
+    "backend/strategy_pods.py": (
+        "compute_sector_rrg_snapshot",
+        "build_sector_rrg_map_from_frames",
+        "compute_rs_line_lead_metrics",
+        "detect_liquidity_sweep_reclaim",
+        "eval_cn_freeze_survivor",
+        "eval_cn_20cm_htf_breakout",
+        "eval_etf_momentum",
+        "evaluate_and_attach_pod_contract",
+        "evaluate_symbol_pods",
+        "route_orthogonal_pods",
+        "adapt_to_scout_ssot_payload",
+    ),
+    "backend/self_critique_gate.py": (
+        "compute_overhead_supply_ratio",
+        "compute_overhead_supply_metrics",
+        "enforce_card_consistency",
+        "apply_self_critique_gate",
+    ),
+    "backend/pick_ledger.py": (
+        "record_daily_picks_to_ledger",
+        "settle_pick_ledger",
+        "compute_pod_rolling_attribution",
+        "get_pod_dynamic_quotas",
+    ),
+    "backend/decision_plan.py": (
+        "classify_cn_board_regime",
+        "round_market_shares",
+        "compute_resistance_aware_rr",
+        "apply_five_pillar_hard_caps",
+        "build_decision_plan",
+        "resolve_sizing_aware_action_labels",
+    ),
+}
+
+
 def check_core_wiring() -> list[str]:
-    core_entrypoints: dict[str, tuple[str, ...]] = {
-        "backend/cn_l0_snapshot.py": (
-            "fetch_cn_l0_snapshot_and_thermometer",
-            "compute_cn_l0_thermometer",
-            "get_cached_cn_l0_thermometer",
-        ),
-        "backend/holding_lifecycle.py": (
-            "classify_asset_track",
-            "normalize_intraday_bar_volume_for_eval",
-            "is_cn_spot_limit_down_locked",
-            "evaluate_holding_lifecycle_state",
-            "evaluate_main_board_intraday_breaker",
-            "overlay_persisted_lifecycle_on_snapshot",
-        ),
-        "backend/universe_pool.py": (
-            "compute_liquidity_visibility_metrics",
-            "count_cn_trading_days_between",
-            "load_l1_residency_ttl",
-            "save_l1_residency_ttl",
-            "apply_l0_sector_promotion_cap",
-            "update_dynamic_pullback_ttl_registry",
-            "filter_cn_l0_promotion_anomalies",
-            "enforce_cn_l1_pool_cap_and_eviction",
-            "discover_additive_dynamic_universe",
-            "expand_warm_universe_cache",
-            "get_cn_l1_pool_audit_snapshot",
-        ),
-        "backend/regime_router.py": (
-            "MarketRegimeDetector",
-            "compute_pool_ema20_breadth_and_highs",
-            "compute_cross_section_rs_ranks",
-            "evaluate_dual_track_profile",
-            "route_dual_track_portfolio",
-        ),
-        "backend/strategy_pods.py": (
-            "compute_sector_rrg_snapshot",
-            "build_sector_rrg_map_from_frames",
-            "compute_rs_line_lead_metrics",
-            "detect_liquidity_sweep_reclaim",
-            "eval_cn_freeze_survivor",
-            "eval_cn_20cm_htf_breakout",
-            "eval_etf_momentum",
-            "evaluate_and_attach_pod_contract",
-            "evaluate_symbol_pods",
-            "route_orthogonal_pods",
-            "adapt_to_scout_ssot_payload",
-        ),
-        "backend/self_critique_gate.py": (
-            "compute_overhead_supply_ratio",
-            "compute_overhead_supply_metrics",
-            "enforce_card_consistency",
-            "apply_self_critique_gate",
-        ),
-        "backend/pick_ledger.py": (
-            "record_daily_picks_to_ledger",
-            "settle_pick_ledger",
-        ),
-        "backend/decision_plan.py": (
-            "classify_cn_board_regime",
-            "round_market_shares",
-            "compute_resistance_aware_rr",
-            "apply_five_pillar_hard_caps",
-            "build_decision_plan",
-            "resolve_sizing_aware_action_labels",
-        ),
-    }
+    core_entrypoints = CORE_PIPELINE_ENTRYPOINTS
 
     trees: dict[str, ast.Module] = {}
     tc_map: dict[str, set[int]] = {}

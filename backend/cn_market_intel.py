@@ -726,7 +726,11 @@ def _fetch_cn_earnings_forecast_map() -> dict[str, dict[str, Any]]:
             except Exception:
                 continue
             if df is None or df.empty:
+                if df is not None:
+                    del df
                 continue
+            seen_newer_periods = set(mp.keys())
+
             def _metric_priority(metric_name: str) -> int:
                 mn = str(metric_name or "")
                 if "归属于上市公司股东的净利润" in mn:
@@ -741,7 +745,7 @@ def _fetch_cn_earnings_forecast_map() -> dict[str, dict[str, Any]]:
 
             for _, row in df.iterrows():
                 c6 = _code6(str(row.get("股票代码") or ""))
-                if not c6:
+                if not c6 or c6 in seen_newer_periods:
                     continue
                 ftype = str(row.get("预告类型") or "").strip()
                 metric_nm = str(row.get("预测指标") or "").strip()
@@ -749,7 +753,7 @@ def _fetch_cn_earnings_forecast_map() -> dict[str, dict[str, Any]]:
                 chg = _sf(row.get("业绩变动幅度"))
                 notice_d = str(row.get("公告日期") or "")[:10]
                 is_pos = any(k in ftype for k in ("预增", "略增", "扭亏", "续盈"))
-                is_neg = any(k in ftype for k in ("预减", "略减", "首亏", "续亏", "不确定"))
+                is_neg = any(k in ftype for k in ("预减", "略减", "首亏", "续亏", "预亏", "不确定"))
                 cand = {
                     "period": pd_str,
                     "metric": metric_nm,
@@ -770,8 +774,7 @@ def _fetch_cn_earnings_forecast_map() -> dict[str, dict[str, Any]]:
                         and prio > int(prev.get("_prio", 0))
                     ):
                         mp[c6] = cand
-            if len(mp) >= 40:
-                break
+            del df
         for v in mp.values():
             v.pop("_prio", None)
     except Exception as exc:
@@ -1069,20 +1072,46 @@ def fetch_cn_event_risk_batch(
         positive_notes: list[str] = []
 
         if un:
-            if un.get("severe"):
-                severe_reasons.append(
-                    f"未来30日巨额解禁({un['unlock_date']}，占流通{un['float_ratio_pct']:.1f}%)"
+            u_dt_s = str(un.get("unlock_date") or "")[:10]
+            try:
+                u_days = (datetime.strptime(u_dt_s, "%Y-%m-%d").date() - datetime.now(TZ_CN).date()).days
+            except Exception:
+                u_days = 30
+            u_rat = float(un.get("float_ratio_pct") or 0.0)
+            u_vyi = _sf(un.get("unlock_value_yi"))
+            is_un_sev = bool(
+                0 <= u_days <= 35
+                and (
+                    (u_days <= 15 and (u_rat >= 5.0 or (u_vyi is not None and u_vyi >= 20.0)))
+                    or u_rat >= 8.0
                 )
-            elif un.get("warn"):
+            )
+            is_un_warn = bool(
+                0 <= u_days <= 35
+                and not is_un_sev
+                and (
+                    (u_days <= 15 and (u_rat >= 2.0 or (u_vyi is not None and u_vyi >= 8.0)))
+                    or u_rat >= 3.0
+                )
+            )
+            if is_un_sev:
+                severe_reasons.append(
+                    f"近期大额解禁({un['unlock_date']}，占流通{u_rat:.1f}%)"
+                )
+            elif is_un_warn:
                 warn_reasons.append(
-                    f"近期解禁提示({un['unlock_date']}，占流通{un['float_ratio_pct']:.1f}%)"
+                    f"近期解禁提示({un['unlock_date']}，占流通{u_rat:.1f}%)"
                 )
         if fc:
-            chg_bit = f"({fc['chg_pct']:+.0f}%)" if fc.get("chg_pct") is not None else ""
-            if fc.get("negative"):
-                severe_reasons.append(f"业绩预告负向({fc['forecast_type']}{chg_bit})")
+            ftype_b = str(fc.get("forecast_type") or "")
+            fc_chg_b = _sf(fc.get("chg_pct"))
+            chg_bit = f"({fc_chg_b:+.0f}%)" if fc_chg_b is not None else ""
+            if any(k in ftype_b for k in ("首亏", "续亏", "预亏")) or (fc_chg_b is not None and fc_chg_b <= -50.0):
+                severe_reasons.append(f"业绩预告暴雷({ftype_b}{chg_bit})")
+            elif fc.get("negative"):
+                warn_reasons.append(f"业绩预告温和承压({ftype_b}{chg_bit})")
             elif fc.get("positive"):
-                positive_notes.append(f"业绩预告催化({fc['forecast_type']}{chg_bit})")
+                positive_notes.append(f"业绩预告催化({ftype_b}{chg_bit})")
         for sf_msg in (nt.get("severe_flags") or [])[:2]:
             severe_reasons.append(sf_msg)
         for wf_msg in (nt.get("warn_flags") or [])[:2]:

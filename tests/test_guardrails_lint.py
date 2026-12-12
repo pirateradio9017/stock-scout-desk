@@ -722,6 +722,13 @@ def test_zero_unused_imports_in_backend() -> None:
 
 def test_core_pipeline_modules_wired_in_production() -> None:
     """Gate 2: AST call-graph gate proving core entrypoints in universe_pool / regime_router / decision_plan are called in backend/ production code (never test/audit-only orphans)."""
+    import importlib.util
+
+    cw_spec = importlib.util.spec_from_file_location("check_wiring_mod", REPO_ROOT / "scripts" / "check_wiring.py")
+    assert cw_spec is not None and cw_spec.loader is not None
+    cw_mod = importlib.util.module_from_spec(cw_spec)
+    cw_spec.loader.exec_module(cw_mod)
+
     core_entrypoints: dict[str, tuple[str, ...]] = {
         "backend/cn_l0_snapshot.py": (
             "fetch_cn_l0_snapshot_and_thermometer",
@@ -735,6 +742,12 @@ def test_core_pipeline_modules_wired_in_production() -> None:
             "evaluate_holding_lifecycle_state",
             "evaluate_main_board_intraday_breaker",
             "overlay_persisted_lifecycle_on_snapshot",
+        ),
+        "backend/event_calendar_gate.py": (
+            "compute_signed_trading_days_to_event",
+            "fetch_us_earnings_window_map",
+            "fetch_cn_periodic_report_schedule_map",
+            "evaluate_event_risk_gate",
         ),
         "backend/universe_pool.py": (
             "compute_liquidity_visibility_metrics",
@@ -778,6 +791,8 @@ def test_core_pipeline_modules_wired_in_production() -> None:
         "backend/pick_ledger.py": (
             "record_daily_picks_to_ledger",
             "settle_pick_ledger",
+            "compute_pod_rolling_attribution",
+            "get_pod_dynamic_quotas",
         ),
         "backend/decision_plan.py": (
             "classify_cn_board_regime",
@@ -788,6 +803,9 @@ def test_core_pipeline_modules_wired_in_production() -> None:
             "resolve_sizing_aware_action_labels",
         ),
     }
+    assert core_entrypoints == cw_mod.CORE_PIPELINE_ENTRYPOINTS, (
+        "CORE_PIPELINE_ENTRYPOINTS drifted between scripts/check_wiring.py and tests/test_guardrails_lint.py"
+    )
 
     backend_files = sorted((REPO_ROOT / "backend").glob("*.py"))
     trees: dict[str, ast.Module] = {}

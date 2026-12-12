@@ -13,15 +13,18 @@ import copy
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
+
+from backend.holding_lifecycle import classify_asset_track
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = APP_ROOT / "data"
@@ -32,7 +35,33 @@ TZ_CN = timezone(timedelta(hours=8))
 _LEDGER_LOCK = threading.RLock()
 _SETTLE_CACHE: dict[tuple[Any, ...], tuple[float, int, int, str, dict[str, Any]]] = {}
 _SETTLE_CACHE_TTL_SEC = 300.0
-_SETTLE_DISK_CACHE_SCHEMA = 1
+_SETTLE_DISK_CACHE_SCHEMA = 2
+
+POD_LABELS_CN: dict[str, str] = {
+    "CN_FREEZE_SURVIVOR": "冰点缩量活口",
+    "CN_LEADER_FIRST_YIN": "主线龙头首阴反包",
+    "CN_LOCK_LEFT_PEAK": "缩量锁筹过左峰",
+    "CN_20CM_HTF": "20cm强势揉搓突破",
+    "CN_ETF_SQUEEZE_FLOW": "ETF波动压缩突破",
+    "US_PEAD_AVWAP": "财报超预期AVWAP",
+    "US_VCP_PIVOT": "VCP波动收缩突破",
+    "US_CONNORS_MR": "极度超卖均值回归",
+    "etf_momentum": "宽基/行业ETF动量",
+}
+
+CANONICAL_TACTICAL_PODS: dict[str, tuple[str, ...]] = {
+    "CN": ("CN_FREEZE_SURVIVOR", "CN_LEADER_FIRST_YIN", "CN_LOCK_LEFT_PEAK", "CN_20CM_HTF"),
+    "US": ("US_PEAD_AVWAP", "US_VCP_PIVOT", "US_CONNORS_MR"),
+}
+
+
+def _normalize_regime_state(raw_regime: Any) -> str:
+    s = str(raw_regime or "").strip().upper()
+    if s == "RISK_ON":
+        return "RISK_ON"
+    if s in {"RISK_OFF", "DEFENSIVE", "FREEZE"}:
+        return "RISK_OFF"
+    return "NEUTRAL"
 
 
 def _disk_settle_cache_path(ledger_path: Path = LEDGER_PATH) -> Path:
@@ -389,6 +418,10 @@ def record_daily_picks_to_ledger(
 
     reg = snapshot.get("regime") or {}
     reg_code = str(reg.get("regime") or "SELECTIVE")
+    reg_router = reg.get("regime_router") if isinstance(reg.get("regime_router"), dict) else {}
+    reg_state_norm = _normalize_regime_state(
+        reg.get("regime_state") or reg_router.get("regime_state") or reg_code
+    )
     reg_det = reg.get("details") or {}
     cn_track_mode = reg_det.get("cn_track_mode")
     raw_gen_at = str(snapshot.get("generated_at") or "").strip()
@@ -414,6 +447,40 @@ def record_daily_picks_to_ledger(
         tp = p.get("trade_plan") or {}
         ind = p.get("indicators") or {}
         sz = p.get("sizing") or {}
+        sp = p.get("strategy_pod") if isinstance(p.get("strategy_pod"), dict) else {}
+        pod_id = str(sp.get("pod_id") or p.get("pod_id") or "").strip()
+        raw_pids = sp.get("pod_ids") or ([pod_id] if pod_id else [])
+        pod_ids = [str(x).strip() for x in raw_pids if str(x).strip()]
+        ec_raw = sp.get("exit_contract") if isinstance(sp.get("exit_contract"), dict) else {}
+        default_hold = 4 if pod_id in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} else 7
+        raw_hold = ec_raw.get("time_stop_days") if ec_raw.get("time_stop_days") is not None else ec_raw.get("max_hold_days")
+        try:
+            hold_days = max(1, min(20, int(raw_hold) if raw_hold is not None else default_hold))
+        except (TypeError, ValueError):
+            hold_days = default_hold
+        ec_stop = _sf(ec_raw.get("stop_price"))
+        if ec_stop is None:
+            ec_stop = _sf(tp.get("stop_loss"))
+        ec_target = _sf(ec_raw.get("target_price"))
+        if ec_target is None:
+            ec_target = _sf(tp.get("target_1")) if _sf(tp.get("target_1")) is not None else _sf(tp.get("target_2"))
+        trail_ema_val: int | None = None
+        if ec_raw.get("trail_ema") is not None:
+            try:
+                trail_ema_val = int(ec_raw["trail_ema"])
+            except (TypeError, ValueError):
+                trail_ema_val = None
+        if trail_ema_val is None:
+            rule_blob = f"{ec_raw.get('stop_rule', '')} {ec_raw.get('target_rule', '')}"
+            m_ema = re.search(r"EMA\s*(\d+)", rule_blob, re.IGNORECASE)
+            if m_ema:
+                trail_ema_val = int(m_ema.group(1))
+        exit_contract = {
+            "time_stop_days": hold_days,
+            "stop_price": ec_stop,
+            "target_price": ec_target,
+            "trail_ema": trail_ema_val,
+        }
         pos_pct = float(p.get("target_position_pct", p.get("position_pct", 0.0)) or 0.0)
         as_of_d = str(p.get("as_of_date") or snap_date)[:10]
         eff_sig_date = max(as_of_d, causal_min_bar_date) if causal_min_bar_date else as_of_d
@@ -433,7 +500,12 @@ def record_daily_picks_to_ledger(
             "mainline": str(p.get("mainline") or ""),
             "cn_track": str(p.get("cn_track") or ("DEFENSE" if p.get("category") == "hedge" else "OFFENSE")),
             "cn_track_mode": cn_track_mode,
+            "signal_track": str(p.get("signal_track") or ""),
+            "pod_id": pod_id,
+            "pod_ids": pod_ids,
+            "osr": _sf(p.get("osr")),
             "regime": reg_code,
+            "regime_state": reg_state_norm,
             "regime_score": _sf(reg.get("score")),
             "category": str(p.get("category") or "watch"),
             "conviction_tier": str(p.get("conviction_tier") or "C"),
@@ -442,6 +514,7 @@ def record_daily_picks_to_ledger(
             "stop_loss": _sf(tp.get("stop_loss")),
             "target_1": _sf(tp.get("target_1")),
             "target_2": _sf(tp.get("target_2")),
+            "exit_contract": exit_contract,
             "net_rr": _sf(p.get("net_reward_risk")),
             "target_position_pct": round(pos_pct, 1),
             "executable_shares": int(sz.get("shares") or 0),
@@ -624,6 +697,9 @@ def _compute_row_roundtrip_cost_pct(
     is_etf: bool = False,
 ) -> tuple[float, float]:
     """Compute exact round-trip cost (% of entry notional, total currency cost) matching desk.backtester._calc_side_cost."""
+    qroot = str(_resolve_quant_desk_root())
+    if qroot not in sys.path:
+        sys.path.insert(0, qroot)
     from desk.backtester import _calc_side_cost
 
     mkt_t = "US" if market.upper() == "US" else "CN"
@@ -640,6 +716,424 @@ def _compute_row_roundtrip_cost_pct(
     total_c = c_buy + c_sell
     pct = (total_c / entry_notional) * 100.0 if entry_notional > 0 else 0.0
     return pct, total_c
+
+
+def _walk_forward_cn_time_or_lock_exit(
+    *,
+    wdf: pd.DataFrame,
+    start_abs_i: int,
+    ei: int,
+    ep: float,
+    symbol: str,
+    asset_class: str,
+    shares: int,
+    is_etf: bool,
+    stop_s: float | None,
+) -> tuple[float | None, str, int]:
+    cur_scan = start_abs_i + 1
+    fill_i: int | None = None
+    while cur_scan < len(wdf):
+        if not _is_cn_close_limit_down_locked(wdf, cur_scan, symbol, asset_class):
+            fill_i = cur_scan
+            break
+        cur_scan += 1
+    if fill_i is None:
+        return None, "LOCKED_LIMIT_DOWN", max(0, len(wdf) - 1 - ei)
+    fill_bar = wdf.iloc[fill_i]
+    if stop_s is not None:
+        o_fill = _sf(fill_bar.get("open")) or _sf(fill_bar.get("close"))
+        l_fill = _sf(fill_bar.get("low"))
+        if o_fill and l_fill is not None and l_fill <= stop_s:
+            px_out = min(o_fill, stop_s)
+            cost_pct, _ = _compute_row_roundtrip_cost_pct("CN", ep, px_out, shares=shares, is_etf=is_etf)
+            return round((px_out / ep - 1.0) * 100.0 - cost_pct, 2), "STOP_HIT", fill_i - ei
+    c_fill = _sf(fill_bar.get("close"))
+    if c_fill and c_fill > 0:
+        cost_pct, _ = _compute_row_roundtrip_cost_pct("CN", ep, c_fill, shares=shares, is_etf=is_etf)
+        return round((c_fill / ep - 1.0) * 100.0 - cost_pct, 2), "TIME_STOP", fill_i - ei
+    return None, "LOCKED_LIMIT_DOWN", fill_i - ei
+
+
+def _settle_row_exit_contract(
+    *,
+    market: str,
+    symbol: str,
+    asset_class: str,
+    row_in: dict[str, Any],
+    wdf: pd.DataFrame,
+    ei: int,
+    ep: float,
+    qfq_scale: float,
+    shares: int,
+    is_etf: bool,
+) -> tuple[float | None, str, int]:
+    """Causally settle `ExitContract` respecting A-share T+1 lock, gap-down open slippage & limit-down board locks."""
+    mkt = market.upper()
+    pod_id = str(row_in.get("pod_id") or "").strip()
+    ec = row_in.get("exit_contract") if isinstance(row_in.get("exit_contract"), dict) else {}
+    default_h = 4 if pod_id in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} else 7
+    raw_h = ec.get("time_stop_days") if ec.get("time_stop_days") is not None else ec.get("max_hold_days")
+    try:
+        hold_cap = max(1, min(20, int(raw_h) if raw_h is not None else default_h))
+    except (TypeError, ValueError):
+        hold_cap = default_h
+
+    raw_stop = _sf(ec.get("stop_price"))
+    if raw_stop is None:
+        raw_stop = _sf(row_in.get("stop_loss"))
+    raw_target = _sf(ec.get("target_price"))
+    if raw_target is None:
+        raw_target = _sf(row_in.get("target_1")) if _sf(row_in.get("target_1")) is not None else _sf(row_in.get("target_2"))
+
+    stop_s = (raw_stop * qfq_scale) if (raw_stop is not None and raw_stop > 0) else None
+    target_s = (raw_target * qfq_scale) if (raw_target is not None and raw_target > 0) else None
+
+    track_info = classify_asset_track(symbol, mkt, {"asset_class": asset_class})
+    is_t0_sellable = bool(mkt == "US" or track_info["is_intraday_t0"])
+    min_exit_k = 0 if is_t0_sellable else 1
+
+    total_bars_from_entry = len(wdf) - ei
+    max_k_available = total_bars_from_entry - 1
+    if max_k_available < min_exit_k:
+        return None, "OPEN_TRACKING", max(0, max_k_available)
+
+    lim_dn = _cn_limit_threshold(symbol, asset_class) if mkt == "CN" else 0.0
+
+    for k in range(min_exit_k, min(max_k_available, hold_cap) + 1):
+        abs_i = ei + k
+        bar_k = wdf.iloc[abs_i]
+        if mkt == "CN":
+            if bool(bar_k.get("is_suspended", False)):
+                if k == hold_cap:
+                    return _walk_forward_cn_time_or_lock_exit(
+                        wdf=wdf,
+                        start_abs_i=abs_i,
+                        ei=ei,
+                        ep=ep,
+                        symbol=symbol,
+                        asset_class=asset_class,
+                        shares=shares,
+                        is_etf=is_etf,
+                        stop_s=stop_s,
+                    )
+                continue
+            vol_k = _sf(bar_k.get("volume")) if "volume" in wdf.columns else 1.0
+            if vol_k is not None and vol_k <= 0.0:
+                if k == hold_cap:
+                    return _walk_forward_cn_time_or_lock_exit(
+                        wdf=wdf,
+                        start_abs_i=abs_i,
+                        ei=ei,
+                        ep=ep,
+                        symbol=symbol,
+                        asset_class=asset_class,
+                        shares=shares,
+                        is_etf=is_etf,
+                        stop_s=stop_s,
+                    )
+                continue
+            if abs_i > 0:
+                prev_c_k = _sf(wdf["close"].iloc[abs_i - 1])
+                h_check = _sf(bar_k.get("high"))
+                if prev_c_k and prev_c_k > 0 and h_check is not None and h_check <= prev_c_k * (1.0 - lim_dn):
+                    if k == hold_cap or k == max_k_available:
+                        return _walk_forward_cn_time_or_lock_exit(
+                            wdf=wdf,
+                            start_abs_i=abs_i,
+                            ei=ei,
+                            ep=ep,
+                            symbol=symbol,
+                            asset_class=asset_class,
+                            shares=shares,
+                            is_etf=is_etf,
+                            stop_s=stop_s,
+                        )
+                    continue
+
+        open_k = ep if k == 0 else (_sf(bar_k.get("open")) or _sf(bar_k.get("close")) or ep)
+        low_k = _sf(bar_k.get("low"))
+        high_k = _sf(bar_k.get("high"))
+
+        if stop_s is not None and low_k is not None and low_k <= stop_s:
+            fill_px = min(open_k, stop_s)
+            cost_pct, _ = _compute_row_roundtrip_cost_pct(mkt, ep, fill_px, shares=shares, is_etf=is_etf)
+            return round((fill_px / ep - 1.0) * 100.0 - cost_pct, 2), "STOP_HIT", k
+
+        if target_s is not None and high_k is not None and high_k >= target_s:
+            fill_px = max(open_k, target_s)
+            cost_pct, _ = _compute_row_roundtrip_cost_pct(mkt, ep, fill_px, shares=shares, is_etf=is_etf)
+            return round((fill_px / ep - 1.0) * 100.0 - cost_pct, 2), "TARGET_HIT", k
+
+        if k == hold_cap:
+            if mkt == "CN" and _is_cn_close_limit_down_locked(wdf, abs_i, symbol, asset_class):
+                return _walk_forward_cn_time_or_lock_exit(
+                    wdf=wdf,
+                    start_abs_i=abs_i,
+                    ei=ei,
+                    ep=ep,
+                    symbol=symbol,
+                    asset_class=asset_class,
+                    shares=shares,
+                    is_etf=is_etf,
+                    stop_s=None,
+                )
+            close_k = _sf(bar_k.get("close"))
+            if close_k and close_k > 0:
+                cost_pct, _ = _compute_row_roundtrip_cost_pct(mkt, ep, close_k, shares=shares, is_etf=is_etf)
+                return round((close_k / ep - 1.0) * 100.0 - cost_pct, 2), "TIME_STOP", hold_cap
+            return None, "OPEN_TRACKING", hold_cap
+
+    return None, "OPEN_TRACKING", max(0, max_k_available)
+
+
+def _resolve_settled_pod_return(row: Mapping[str, Any]) -> float | None:
+    c_ret = _sf(row.get("contract_ret_pct"))
+    c_rsn = str(row.get("contract_exit_reason") or "").upper()
+    if c_ret is not None and c_rsn in {"STOP_HIT", "TARGET_HIT", "TIME_STOP"}:
+        return c_ret
+    r5 = _sf(row.get("ret_5d_pct"))
+    if r5 is not None:
+        return r5
+    r3 = _sf(row.get("ret_3d_pct"))
+    if r3 is not None:
+        return r3
+    return None
+
+
+def _horizon_win_pf(rows: list[dict[str, Any]], key: str, *, require_closed_contract: bool = False) -> dict[str, Any]:
+    vals: list[float] = []
+    for r in rows:
+        if require_closed_contract and str(r.get("contract_exit_reason") or "").upper() not in {"STOP_HIT", "TARGET_HIT", "TIME_STOP"}:
+            continue
+        v = _sf(r.get(key))
+        if v is not None:
+            vals.append(v)
+    if not vals:
+        return {"count": 0, "win_rate_pct": None, "mean_pct": None, "profit_factor": None}
+    arr = np.asarray(vals, dtype=float)
+    pos = float(arr[arr > 0].sum())
+    neg = float(abs(arr[arr < 0].sum()))
+    pf = round(pos / neg, 2) if neg > 1e-9 else (None if pos <= 1e-9 else 9.99)
+    return {
+        "count": int(len(arr)),
+        "win_rate_pct": round(float(np.mean(arr > 0) * 100.0), 1),
+        "mean_pct": round(float(np.mean(arr)), 2),
+        "profit_factor": pf,
+    }
+
+
+def _compute_bayesian_quota_metrics(
+    in_samples: list[float],
+    cross_samples: list[float] | None = None,
+) -> dict[str, Any]:
+    """Compute Beta(4.16, 3.84) + PF(5.0/4.0) posterior attribution, streaks & dynamic seat quota."""
+    alpha0 = 4.16  # N0 = 8.0, p0 = 0.52
+    beta0 = 3.84
+    g0 = 5.0       # PF0 = 1.25
+    l0 = 4.0
+
+    n_in = len(in_samples)
+    w_in = sum(1.0 for x in in_samples if x > 0.0)
+    g_in = sum(x for x in in_samples if x > 0.0)
+    l_in = sum(abs(x) for x in in_samples if x < 0.0)
+
+    if n_in < 8 and cross_samples:
+        n_cr = float(len(cross_samples))
+        w_cr = sum(1.0 for x in cross_samples if x > 0.0)
+        g_cr = sum(x for x in cross_samples if x > 0.0)
+        l_cr = sum(abs(x) for x in cross_samples if x < 0.0)
+        w_eff = w_in + 0.35 * w_cr
+        n_eff = float(n_in) + 0.35 * n_cr
+        g_eff = g_in + 0.35 * g_cr
+        l_eff = l_in + 0.35 * l_cr
+    else:
+        w_eff = w_in
+        n_eff = float(n_in)
+        g_eff = g_in
+        l_eff = l_in
+
+    p_post = (alpha0 + w_eff) / (alpha0 + beta0 + n_eff)
+    pf_post = (g0 + g_eff) / max(1e-9, l0 + l_eff)
+
+    win_streak = 0
+    loss_streak = 0
+    for ret_v in reversed(in_samples):
+        if ret_v > 0.0:
+            if loss_streak > 0:
+                break
+            win_streak += 1
+        elif ret_v < 0.0:
+            if win_streak > 0:
+                break
+            loss_streak += 1
+        else:
+            break
+
+    if n_in < 3:
+        quota_action = "PRIOR_NEUTRAL"
+        min_seats = 1
+        max_seats = 2
+        a_tier_82_exception_seats = 0
+        score_tilt = 0.0
+    elif loss_streak >= 4 or (n_in >= 5 and p_post < 0.38 and pf_post < 0.85):
+        quota_action = "COOLDOWN_0"
+        min_seats = 0
+        max_seats = 0
+        a_tier_82_exception_seats = 1 if loss_streak == 4 else 0
+        score_tilt = -6.0
+    elif loss_streak == 3 or (n_in >= 4 and (p_post < 0.44 or pf_post < 0.95)):
+        quota_action = "SHRUNK"
+        min_seats = 0
+        max_seats = 1
+        a_tier_82_exception_seats = 0
+        score_tilt = -3.5
+    elif win_streak >= 3 or (n_in >= 5 and p_post >= 0.58 and pf_post >= 1.45):
+        quota_action = "EXPANDED"
+        min_seats = 2
+        max_seats = 3
+        a_tier_82_exception_seats = 0
+        score_tilt = 4.0
+    else:
+        quota_action = "BASELINE_ACTIVE"
+        min_seats = 1
+        max_seats = 2
+        a_tier_82_exception_seats = 0
+        score_tilt = 0.0
+
+    raw_wr = round((w_in / float(n_in)) * 100.0, 1) if n_in > 0 else None
+    return {
+        "settled_count": n_in,
+        "effective_sample_n": round(n_eff, 2),
+        "raw_win_rate_pct": raw_wr,
+        "posterior_win_rate": round(p_post, 4),
+        "posterior_win_rate_pct": round(p_post * 100.0, 1),
+        "posterior_pf": round(pf_post, 2),
+        "win_streak": win_streak,
+        "loss_streak": loss_streak,
+        "quota_action": quota_action,
+        "min_seats": min_seats,
+        "max_seats": max_seats,
+        "a_tier_82_exception_seats": a_tier_82_exception_seats,
+        "score_tilt": score_tilt,
+    }
+
+
+def compute_pod_rolling_attribution(
+    settled_rows: Iterable[dict[str, Any]],
+    *,
+    market: str = "CN",
+    rolling_window: int = 30,
+) -> dict[str, Any]:
+    """Compute per-Pod & per-(Pod, RegimeState) rolling Bayesian attribution & seat quotas."""
+    mkt = "US" if str(market or "CN").strip().upper() == "US" else "CN"
+    win = max(5, int(rolling_window))
+    mkt_rows = [
+        r for r in settled_rows
+        if isinstance(r, dict) and str(r.get("market") or mkt).strip().upper() == mkt
+    ]
+    mkt_rows.sort(
+        key=lambda x: (
+            str(x.get("entry_date") or x.get("date") or ""),
+            str(x.get("symbol") or ""),
+            str(x.get("published_at") or x.get("generated_at") or ""),
+        )
+    )
+
+    rows_by_pod: dict[str, list[dict[str, Any]]] = {}
+    for r in mkt_rows:
+        pid = str(r.get("pod_id") or "").strip()
+        if not pid and isinstance(r.get("pod_ids"), list) and r["pod_ids"]:
+            pid = str(r["pod_ids"][0] or "").strip()
+        if not pid:
+            continue
+        rows_by_pod.setdefault(pid, []).append(r)
+
+    ordered_pids: list[str] = list(CANONICAL_TACTICAL_PODS[mkt])
+    for obs_p in rows_by_pod:
+        if obs_p not in ordered_pids:
+            ordered_pids.append(obs_p)
+
+    by_pod: dict[str, dict[str, Any]] = {}
+    by_pod_regime: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for pid in ordered_pids:
+        p_rows = rows_by_pod.get(pid, [])
+        p_settled_pairs: list[tuple[str, float, dict[str, Any]]] = []
+        for r in p_rows:
+            reg_s = _normalize_regime_state(r.get("regime_state") or r.get("regime"))
+            ret_v = _resolve_settled_pod_return(r)
+            if ret_v is not None:
+                p_settled_pairs.append((reg_s, ret_v, r))
+
+        recent_all_pairs = p_settled_pairs[-win:]
+        recent_all_rets = [rv for _, rv, _ in recent_all_pairs]
+        recent_all_rows = [rw for _, _, rw in recent_all_pairs]
+        overall_m = _compute_bayesian_quota_metrics(recent_all_rets, cross_samples=None)
+        if p_rows or overall_m["settled_count"] > 0:
+            by_pod[pid] = {
+                "pod_id": pid,
+                "pod_label": POD_LABELS_CN.get(pid, pid),
+                "total_records": len(p_rows),
+                **overall_m,
+                "t3": _horizon_win_pf(recent_all_rows or p_rows[-win:], "ret_3d_pct"),
+                "t5": _horizon_win_pf(recent_all_rows or p_rows[-win:], "ret_5d_pct"),
+                "contract": _horizon_win_pf(
+                    recent_all_rows or p_rows[-win:],
+                    "contract_ret_pct",
+                    require_closed_contract=True,
+                ),
+            }
+
+        reg_map: dict[str, dict[str, Any]] = {}
+        for reg_target in ("RISK_ON", "NEUTRAL", "RISK_OFF"):
+            in_reg_rets = [rv for rg, rv, _ in p_settled_pairs if rg == reg_target][-win:]
+            cross_reg_rets = [rv for rg, rv, _ in p_settled_pairs if rg != reg_target][-win:]
+            reg_m = _compute_bayesian_quota_metrics(in_reg_rets, cross_samples=cross_reg_rets)
+            reg_map[reg_target] = {
+                "pod_id": pid,
+                "pod_label": POD_LABELS_CN.get(pid, pid),
+                "regime_state": reg_target,
+                **reg_m,
+            }
+        by_pod_regime[pid] = reg_map
+
+    return {
+        "market": mkt,
+        "rolling_window": win,
+        "by_pod": by_pod,
+        "by_pod_regime": by_pod_regime,
+    }
+
+
+def get_pod_dynamic_quotas(
+    market: str,
+    regime_state: str,
+    *,
+    ledger_path: Path = LEDGER_PATH,
+    frames: dict[str, pd.DataFrame] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Fast (<2ms disk-fingerprint cached) lookup of dynamic tactical Pod seat quotas for `(market, regime_state)`."""
+    mkt = "US" if str(market or "CN").strip().upper() == "US" else "CN"
+    reg_norm = _normalize_regime_state(regime_state)
+    settled = settle_pick_ledger(mkt, frames=frames, ledger_path=ledger_path)
+    by_pod_reg = settled.get("by_pod_regime")
+    if not isinstance(by_pod_reg, dict) or not by_pod_reg:
+        by_pod_reg = compute_pod_rolling_attribution([], market=mkt)["by_pod_regime"]
+
+    quotas: dict[str, dict[str, Any]] = {}
+    for pid, reg_dict in by_pod_reg.items():
+        if isinstance(reg_dict, dict) and isinstance(reg_dict.get(reg_norm), dict):
+            quotas[str(pid)] = dict(reg_dict[reg_norm])
+    for c_pid in CANONICAL_TACTICAL_PODS[mkt]:
+        if c_pid not in quotas:
+            base_m = _compute_bayesian_quota_metrics([])
+            quotas[c_pid] = {
+                "pod_id": c_pid,
+                "pod_label": POD_LABELS_CN.get(c_pid, c_pid),
+                "regime_state": reg_norm,
+                **base_m,
+            }
+    return quotas
 
 
 def settle_pick_ledger(
@@ -700,6 +1194,8 @@ def settle_pick_ledger(
             "by_regime": {},
             "by_track": {},
             "by_category": {},
+            "by_pod": {},
+            "by_pod_regime": {},
             "recent_records": [],
         }
     total_raw_rows = len(raw_rows)
@@ -777,6 +1273,8 @@ def settle_pick_ledger(
 
         rec_out = dict(r)
         rec_out["signal_bar_date"] = sig_date
+        rec_out["pod_id"] = str(r.get("pod_id") or "").strip()
+        rec_out["regime_state"] = _normalize_regime_state(r.get("regime_state") or r.get("regime"))
         rec_out.update(
             {
                 "entry_date": None,
@@ -813,6 +1311,9 @@ def settle_pick_ledger(
                 "stop_hit": None,
                 "t1_hit": None,
                 "intraday_order_unknown": False,
+                "contract_ret_pct": None,
+                "contract_exit_reason": "PENDING_ENTRY",
+                "contract_hold_days": None,
                 "status": "PENDING_ENTRY",
             }
         )
@@ -844,6 +1345,7 @@ def settle_pick_ledger(
                 if cn_unfillable:
                     rec_out["status"] = "UNFILLABLE_ENTRY"
                     rec_out["exit_status"] = "UNFILLABLE_ENTRY"
+                    rec_out["contract_exit_reason"] = "UNFILLABLE_ENTRY"
                 elif ep and ep > 0:
                     entry_dt_str = str(dts[ei])
                     rec_out["entry_date"] = entry_dt_str
@@ -947,8 +1449,24 @@ def settle_pick_ledger(
                             if wh is not None and wl is not None and wl <= sl_s and wh >= t1_s:
                                 rec_out["intraday_order_unknown"] = True
                                 break
+                    c_ret_v, c_rsn_v, c_hold_v = _settle_row_exit_contract(
+                        market=mkt,
+                        symbol=sym,
+                        asset_class=ac,
+                        row_in=r,
+                        wdf=wdf,
+                        ei=ei,
+                        ep=ep,
+                        qfq_scale=qfq_scale,
+                        shares=sh_r,
+                        is_etf=is_etf_r,
+                    )
+                    rec_out["contract_ret_pct"] = c_ret_v
+                    rec_out["contract_exit_reason"] = c_rsn_v
+                    rec_out["contract_hold_days"] = c_hold_v
         settled_rows.append(rec_out)
 
+    pod_attribution = compute_pod_rolling_attribution(settled_rows, market=mkt, rolling_window=30)
     settled_rows.sort(key=lambda x: (str(x.get("date") or ""), int(x.get("conviction_score") or 0)), reverse=True)
 
     by_regime: dict[str, list[dict[str, Any]]] = {}
@@ -978,6 +1496,8 @@ def settle_pick_ledger(
         "by_regime": {k: _summarize_group(v) for k, v in by_regime.items()},
         "by_track": {k: _summarize_group(v) for k, v in by_track.items()},
         "by_category": {k: _summarize_group(v) for k, v in by_category.items()},
+        "by_pod": pod_attribution["by_pod"],
+        "by_pod_regime": pod_attribution["by_pod_regime"],
         "recent_records": settled_rows[:40],
     }
     if cache_key is not None and file_sig is not None:

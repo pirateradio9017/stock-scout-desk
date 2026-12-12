@@ -87,6 +87,11 @@ from backend.holding_lifecycle import (  # noqa: E402
     normalize_intraday_bar_volume_for_eval,
     overlay_persisted_lifecycle_on_snapshot,
 )
+from backend.event_calendar_gate import (  # noqa: E402
+    evaluate_event_risk_gate,
+    fetch_cn_periodic_report_schedule_map,
+    fetch_us_earnings_window_map,
+)
 from backend.self_critique_gate import (  # noqa: E402
     apply_self_critique_gate,
     compute_overhead_supply_metrics,
@@ -190,7 +195,11 @@ from backend.cn_national_team import (  # noqa: E402
     fetch_cn_stock_national_team_holders_batch,
     load_cached_national_team_overview,
 )
-from backend.pick_ledger import record_daily_picks_to_ledger, trim_pick_ledger_memory  # noqa: E402
+from backend.pick_ledger import (  # noqa: E402
+    get_pod_dynamic_quotas,
+    record_daily_picks_to_ledger,
+    trim_pick_ledger_memory,
+)
 from backend.engine import (  # noqa: E402
     ACTION_SHORT_CN,
     PLAYBOOK_SHORT_CN,
@@ -1146,6 +1155,8 @@ def _enrich_pick_item(
     cn_flow_map: dict[str, dict[str, Any]] | None = None,
     cn_event_map: dict[str, dict[str, Any]] | None = None,
     cn_event_audit_required: bool = False,
+    us_earnings_map: dict[str, dict[str, Any]] | None = None,
+    cn_report_map: dict[str, str] | None = None,
     now_dt: datetime | None = None,
     ohlcv_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
@@ -1212,17 +1223,49 @@ def _enrich_pick_item(
             "etf_settlement_label": track_info["etf_settlement_label"],
         }
     if market == "CN":
+        c6_u = sym_u.split(".", 1)[0]
+        rep_dt_cn = (cn_report_map or {}).get(c6_u) or (cn_report_map or {}).get(sym_u)
         if cn_ev_risk is not None:
-            item = {**item, "cn_event_risk": cn_ev_risk, "cn_event_audit_pending": False}
-        elif cn_event_audit_required and is_equity_item and not isinstance(item.get("cn_event_risk"), dict):
-            # Anti fail-open: live CN equity missing event risk payload cannot be blindly promoted to A-tier
-            item = {**item, "cn_event_audit_pending": True}
+            eff_cn_ev = dict(cn_ev_risk)
+            if rep_dt_cn and not eff_cn_ev.get("periodic_report_date"):
+                eff_cn_ev["periodic_report_date"] = rep_dt_cn
+                cn_ev_risk = eff_cn_ev
+            item = {**item, "cn_event_risk": eff_cn_ev, "cn_event_audit_pending": False}
+        else:
+            if rep_dt_cn:
+                item = {**item, "periodic_report_date": rep_dt_cn}
+            if cn_event_audit_required and is_equity_item and not isinstance(item.get("cn_event_risk"), dict):
+                # Anti fail-open: live CN equity missing event risk payload cannot be blindly promoted to A-tier
+                item = {**item, "cn_event_audit_pending": True}
     elif market == "US" and is_equity_item:
-        existing_ev = item.get("event_risk") if isinstance(item.get("event_risk"), dict) else {}
-        if existing_ev.get("days_to_earnings") is None:
+        existing_ev = dict(item.get("event_risk")) if isinstance(item.get("event_risk"), dict) else {}
+        cal_ev = (us_earnings_map or {}).get(sym_u)
+        if isinstance(cal_ev, dict) and cal_ev.get("earnings_date"):
+            td_cal = cal_ev.get("td_delta")
+            existing_ev.update(
+                {
+                    "next_earnings_date": str(cal_ev["earnings_date"])[:10],
+                    "td_to_earnings": td_cal,
+                    "imminent_earnings": bool(td_cal is not None and 0 <= int(td_cal) <= 4),
+                    "source": str(cal_ev.get("source") or "NASDAQ_PUBLIC_CAL"),
+                }
+            )
+            if existing_ev.get("days_to_earnings") is None and td_cal is not None:
+                existing_ev["days_to_earnings"] = int(td_cal)
+            item = {**item, "event_risk": existing_ev}
+        elif existing_ev.get("days_to_earnings") is None:
             inferred_ev = resolve_us_event_risk_from_val((us_val_map or {}).get(sym_u))
             if inferred_ev is not None:
                 item = {**item, "event_risk": {**existing_ev, **inferred_ev}}
+
+    ev_gate = evaluate_event_risk_gate(
+        item,
+        market=market,
+        ref_date=now_dt,
+        us_earnings_map=us_earnings_map,
+        cn_report_map=cn_report_map,
+    )
+    item = {**item, "event_gate": ev_gate}
     theme_ctx = lookup_symbol_theme_context(market, sym_u, session_rotation)
     is_spec_hv = sym_u in HIGH_VOL_SPECULATIVE_SYMBOLS
     valuation = build_setup_valuation(
@@ -1298,7 +1341,10 @@ def _enrich_pick_item(
     # above the deterministic 5-pillar score used by single-stock diagnosis (`analyze_stock`).
     # LLM still controls PM thesis, explicit avoidance vetoes, and priority weights within qualified A/B picks.
     veto_obj = item.get("veto") or {}
-    imminent_2d = is_imminent_earnings_gate(item.get("event_risk"), max_days=2)
+    imminent_2d = bool(
+        (market == "US" and ev_gate.get("gate_action") == "HARD_VETO")
+        or is_imminent_earnings_gate(item.get("event_risk"), max_days=2)
+    )
     overheat_flag = is_overheat_gated(item, ext_g)
     supply_fade_flag = is_supply_fade_gated(item)
     sharp_drop_flag = is_sharp_drop_gated(item)
@@ -1306,6 +1352,9 @@ def _enrich_pick_item(
     multi_day_chase_flag = is_multi_day_chase_gated(item, market)
     cn_ev_severe_flag, cn_ev_severe_msg = is_cn_event_severe_gated(item)
     cn_tail_spike_flag = is_cn_tail_spike_gated(item)
+    if ev_gate.get("gate_action") == "HARD_VETO" and ev_gate.get("lock_d_tier"):
+        category = "avoid"
+        conv_score = min(conv_score, 35)
     if hint_alloc == 0 and any(k in hint_role for k in ("规避", "淘汰", "禁")):
         category = "avoid"
         conv_score = min(conv_score, 35)
@@ -1614,6 +1663,7 @@ def _enrich_pick_item(
         "rr_missing_reason": rr_missing_reason,
         "hard_gate_reasons": gate_reasons,
         "event_risk": item.get("event_risk") or {},
+        "event_gate": ev_gate,
         "calibrated_edge": item.get("calibrated_edge"),
         "entry_zone": entry_zone,
         "action_plan": action_plan,
@@ -1890,6 +1940,13 @@ def _route_production_dual_track_portfolio(
             continue
         if is_sharp_drop_gated(cand) or is_supply_fade_gated(cand):
             continue
+        cand_ev_g = (
+            cand["event_gate"]
+            if isinstance(cand.get("event_gate"), dict) and cand["event_gate"].get("gate_action")
+            else evaluate_event_risk_gate(cand, market=mkt_u)
+        )
+        if cand_ev_g.get("gate_action") == "HARD_VETO":
+            continue
         if mkt_u == "CN" and (is_cn_event_severe_gated(cand)[0] or is_cn_tail_spike_gated(cand)):
             continue
         if is_imminent_earnings_gate(cand.get("event_risk"), max_days=2):
@@ -1927,12 +1984,14 @@ def _route_production_dual_track_portfolio(
                 continue
         clean_pool.append(cand)
 
+    pod_quotas = get_pod_dynamic_quotas(mkt_u, reg_state)
     routed_picks, router_meta = route_dual_track_portfolio(
         clean_pool,
         market=mkt_u,
         regime_result=reg_res,
         max_picks=max_picks,
         max_etf_seats=2,
+        pod_quotas=pod_quotas,
     )
 
     synced_picks: list[dict[str, Any]] = []
@@ -2449,7 +2508,10 @@ def _build_us_incumbent_tracking(
                 fade_or_tail=is_supply_fade_gated(cand),
                 ice_veto=bool(veto_u_inc.get("ice_veto")),
                 sharp_drop=is_sharp_drop_gated(cand),
-                imminent_earnings_2d=is_imminent_earnings_gate(cand.get("event_risk"), max_days=2),
+                imminent_earnings_2d=bool(
+                    is_imminent_earnings_gate(cand.get("event_risk"), max_days=2)
+                    or ((cand.get("event_gate") or {}).get("reason_code") == "US_EARNINGS_BLINDBOX_T2_T0")
+                ),
                 reason_hint=_clean_text(reason_raw_us),
                 trade_date=trade_date,
                 now_utc=now_utc,
@@ -4434,12 +4496,25 @@ def _run_daily_picks_locked(
             and not x.get("leveraged", False)
             and not (x.get("veto") or {}).get("blacklist_veto")
         ]
+        cur_reg_short = str(
+            (raw.get("regime") or {}).get("regime_state")
+            or (((raw.get("regime") or {}).get("regime_router") or {}).get("regime_state"))
+            or (
+                "RISK_ON"
+                if str((raw.get("regime") or {}).get("regime") or "").upper() == "RISK_ON"
+                else ("RISK_OFF" if str((raw.get("regime") or {}).get("regime") or "").upper() == "DEFENSIVE" else "NEUTRAL")
+            )
+        ).upper()
         pod_eq_shortlist.sort(
             key=lambda x: (
                 float(x.get("osr") or 0.0) < 0.60,
                 bool(set((x.get("strategy_pod") or {}).get("pod_ids") or []) & {"US_CONNORS_MR", "US_PEAD_AVWAP"})
-                if (mkt == "US" and str((raw.get("regime") or {}).get("regime_state") or "").upper() == "RISK_OFF")
-                else False,
+                if (mkt == "US" and cur_reg_short in {"NEUTRAL", "RISK_OFF"})
+                else (
+                    bool(set((x.get("strategy_pod") or {}).get("pod_ids") or []) & {"CN_FREEZE_SURVIVOR", "CN_LEADER_FIRST_YIN"})
+                    if (mkt == "CN" and cur_reg_short in {"NEUTRAL", "RISK_OFF"})
+                    else False
+                ),
                 float(x.get("rank_score") or 0.0),
             ),
             reverse=True,
@@ -4589,8 +4664,10 @@ def _run_daily_picks_locked(
         us_sess = classify_us_session() if mkt == "US" else None
         ext_map: dict[str, dict[str, Any]] = {}
         us_val_map: dict[str, dict[str, Any]] = {}
+        us_earnings_map: dict[str, dict[str, Any]] = {}
         cn_flow_map: dict[str, dict[str, Any]] = {}
         cn_event_map: dict[str, dict[str, Any]] = {}
+        cn_report_map: dict[str, str] = {}
         cn_nt_overview: dict[str, Any] = {}
         cn_nt_summary: dict[str, Any] | None = None
 
@@ -4622,7 +4699,7 @@ def _run_daily_picks_locked(
                 it["symbol"] for it in shortlist_items
                 if it.get("asset_class") == "equity"
             ][:52]
-            s2_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="us_rebal_s2")
+            s2_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="us_rebal_s2")
             try:
                 f_ext = (
                     s2_pool.submit(fetch_us_extended_quotes_batch, surfaced_syms, force=True, allow_fallback=True)
@@ -4631,6 +4708,11 @@ def _run_daily_picks_locked(
                 )
                 f_val = (
                     s2_pool.submit(fetch_us_valuations_batch, eq_val_syms, max_workers=10, batch_timeout=12.0)
+                    if eq_val_syms
+                    else None
+                )
+                f_earn = (
+                    s2_pool.submit(fetch_us_earnings_window_map, eq_val_syms, allow_network=True)
                     if eq_val_syms
                     else None
                 )
@@ -4644,15 +4726,28 @@ def _run_daily_picks_locked(
                         us_val_map = f_val.result(timeout=14.0) or {}
                     except Exception:
                         us_val_map = {}
+                if f_earn is not None:
+                    try:
+                        us_earnings_map = f_earn.result(timeout=8.0) or {}
+                    except Exception:
+                        us_earnings_map = {}
+                if eq_val_syms and us_val_map:
+                    us_earnings_map = {
+                        **fetch_us_earnings_window_map(eq_val_syms, allow_network=False, us_val_map=us_val_map),
+                        **us_earnings_map,
+                    }
             finally:
                 s2_pool.shutdown(wait=False, cancel_futures=False)
+        elif mkt == "US":
+            eq_val_syms_off = [it["symbol"] for it in shortlist_items if it.get("asset_class") == "equity"][:52]
+            us_earnings_map = fetch_us_earnings_window_map(eq_val_syms_off, allow_network=False, us_val_map=us_val_map)
         elif mkt == "CN" and live:
-            # Filter equities FIRST (so ETFs don't consume quota); parallelize capital flow + bulk event risk + NT overview
+            # Filter equities FIRST (so ETFs don't consume quota); parallelize capital flow + bulk event risk + periodic schedule + NT overview
             cn_eq_syms = [
                 it["symbol"] for it in shortlist_items
                 if it.get("asset_class") == "equity"
             ][:60]
-            s2_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="cn_rebal_s2")
+            s2_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cn_rebal_s2")
             try:
                 f_flow = s2_pool.submit(fetch_cn_em_capital_flow, cn_eq_syms[:50], force=False) if cn_eq_syms else None
                 f_ev = (
@@ -4660,6 +4755,7 @@ def _run_daily_picks_locked(
                     if cn_eq_syms
                     else None
                 )
+                f_rep = s2_pool.submit(fetch_cn_periodic_report_schedule_map, allow_network=True)
                 f_nt = s2_pool.submit(fetch_cn_national_team_overview, force=False, market_context=nt_mkt_ctx)
                 if f_flow is not None:
                     try:
@@ -4672,6 +4768,10 @@ def _run_daily_picks_locked(
                     except Exception:
                         cn_event_map = {}
                 try:
+                    cn_report_map = f_rep.result(timeout=6.0) or {}
+                except Exception:
+                    cn_report_map = {}
+                try:
                     cn_nt_overview = f_nt.result(timeout=8.0) or {}
                     cn_nt_summary = build_compact_national_team_summary(cn_nt_overview)
                 except Exception:
@@ -4680,6 +4780,7 @@ def _run_daily_picks_locked(
             finally:
                 s2_pool.shutdown(wait=False, cancel_futures=False)
         elif mkt == "CN":
+            cn_report_map = fetch_cn_periodic_report_schedule_map(allow_network=False)
             try:
                 cn_nt_overview = load_cached_national_team_overview(market_context=nt_mkt_ctx)
                 cn_nt_summary = build_compact_national_team_summary(cn_nt_overview)
@@ -4704,6 +4805,8 @@ def _run_daily_picks_locked(
                 session_rotation=session_rotation,
                 cn_flow_map=cn_flow_map,
                 cn_event_map=cn_event_map,
+                us_earnings_map=us_earnings_map,
+                cn_report_map=cn_report_map,
                 ohlcv_df=frames.get(it["symbol"]),
             )
 
@@ -4810,6 +4913,8 @@ def _run_daily_picks_locked(
                             session_rotation=session_rotation,
                             cn_flow_map=cn_flow_map,
                             cn_event_map=cn_event_map,
+                            us_earnings_map=us_earnings_map,
+                            cn_report_map=cn_report_map,
                             ohlcv_df=frames.get(d_sym),
                         )
                 prelim_picks, prelim_avoids, cn_dual_meta = _route_production_dual_track_portfolio(
@@ -4916,10 +5021,13 @@ def _run_daily_picks_locked(
                 session_rotation=session_rotation,
                 cn_flow_map=cn_flow_map,
                 cn_event_map=cn_event_map,
+                us_earnings_map=us_earnings_map,
+                cn_report_map=cn_report_map,
                 ohlcv_df=frames.get(sym),
             )
 
         incumbent_tracking: list[dict[str, Any]] = []
+        final_us_meta: dict[str, Any] = {}
         if mkt == "CN":
             selected_picks, risk_warnings, cn_dual_meta = _route_production_dual_track_portfolio(
                 list(enriched_map.values()),
@@ -5157,6 +5265,9 @@ def _run_daily_picks_locked(
             etf_top_picks=etf_top_picks,
             surfaced_items=surfaced_for_telemetry,
         )
+        active_dual_meta = cn_dual_meta if mkt == "CN" else final_us_meta
+        if isinstance(active_dual_meta, dict) and active_dual_meta.get("pod_quota_routing"):
+            pod_hit_counts["pod_quota_routing"] = active_dual_meta["pod_quota_routing"]
         quant_strategy_summary = _build_quant_strategy_summary(
             mkt,
             raw["regime"],
@@ -5528,12 +5639,14 @@ def _run_cn_fast_radar_v2(
     on_progress("valuing_and_news", 0, len(shortlist_items))
     cn_flow_map: dict[str, dict[str, Any]] = {}
     cn_event_map: dict[str, dict[str, Any]] = {}
+    cn_report_map_rd: dict[str, str] = {}
     cn_eq_syms = [it["symbol"] for it in shortlist_items if it.get("asset_class") == "equity"][:28]
     cn_event_audit_req = bool(live and cn_eq_syms)
     if cn_event_audit_req:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="cn_radar_ev") as pool:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="cn_radar_ev") as pool:
             f_fl = pool.submit(fetch_cn_em_capital_flow, cn_eq_syms, force=False)
             f_ev = pool.submit(fetch_cn_event_risk_batch, cn_eq_syms, include_notices_and_vwap=True, max_workers=8)
+            f_rp = pool.submit(fetch_cn_periodic_report_schedule_map, allow_network=True)
             try:
                 cn_flow_map = f_fl.result(timeout=6.0) or {}
             except Exception:
@@ -5542,6 +5655,12 @@ def _run_cn_fast_radar_v2(
                 cn_event_map = f_ev.result(timeout=10.5) or {}
             except Exception:
                 cn_event_map = {}
+            try:
+                cn_report_map_rd = f_rp.result(timeout=5.0) or {}
+            except Exception:
+                cn_report_map_rd = {}
+    else:
+        cn_report_map_rd = fetch_cn_periodic_report_schedule_map(allow_network=False)
 
     now_hhmm = now_cn.strftime("%H:%M")
     enriched: list[dict[str, Any]] = []
@@ -5561,12 +5680,14 @@ def _run_cn_fast_radar_v2(
             cn_flow_map=cn_flow_map,
             cn_event_map=cn_event_map,
             cn_event_audit_required=cn_event_audit_req,
+            cn_report_map=cn_report_map_rd,
             ohlcv_df=cache.get_overlaid_frame(it["symbol"], spot_map),
         )
         if (
             en.get("conviction_tier") in ("A", "B")
             and en.get("category") != "avoid"
             and en.get("critique_passed") is not False
+            and (en.get("event_gate") or {}).get("gate_action") != "HARD_VETO"
             and not en.get("leveraged", False)
             and not en.get("veto_ice", False)
             and not is_sharp_drop_gated(en)
@@ -5779,12 +5900,14 @@ def _run_us_fast_radar_v2(
     us_sess = classify_us_session(now_et)
     ext_map: dict[str, dict[str, Any]] = {}
     us_val_map: dict[str, dict[str, Any]] = {}
+    us_earnings_map_rd: dict[str, dict[str, Any]] = {}
+    eq_syms = [it["symbol"] for it in shortlist_items if it.get("asset_class") == "equity"][:26]
     if live and shortlist_items:
-        eq_syms = [it["symbol"] for it in shortlist_items if it.get("asset_class") == "equity"][:26]
         all_short_syms = [it["symbol"] for it in shortlist_items]
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="us_radar_val") as pool:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="us_radar_val") as pool:
             f_ext = pool.submit(fetch_us_extended_quotes_batch, all_short_syms, force=True, allow_fallback=False)
             f_val = pool.submit(fetch_us_valuations_batch, eq_syms, max_workers=8, batch_timeout=9.0) if eq_syms else None
+            f_ern = pool.submit(fetch_us_earnings_window_map, eq_syms, allow_network=True) if eq_syms else None
             try:
                 ext_map = f_ext.result(timeout=6.0) or {}
             except Exception:
@@ -5794,6 +5917,18 @@ def _run_us_fast_radar_v2(
                     us_val_map = f_val.result(timeout=9.5) or {}
                 except Exception:
                     us_val_map = {}
+            if f_ern is not None:
+                try:
+                    us_earnings_map_rd = f_ern.result(timeout=6.0) or {}
+                except Exception:
+                    us_earnings_map_rd = {}
+        if eq_syms and us_val_map:
+            us_earnings_map_rd = {
+                **fetch_us_earnings_window_map(eq_syms, allow_network=False, us_val_map=us_val_map),
+                **us_earnings_map_rd,
+            }
+    elif eq_syms:
+        us_earnings_map_rd = fetch_us_earnings_window_map(eq_syms, allow_network=False, us_val_map=us_val_map)
 
     now_hhmm = now_cn.strftime("%H:%M")
     enriched: list[dict[str, Any]] = []
@@ -5812,12 +5947,14 @@ def _run_us_fast_radar_v2(
             session_rotation=session_rotation,
             cn_flow_map={},
             cn_event_map={},
+            us_earnings_map=us_earnings_map_rd,
             ohlcv_df=cache.get_overlaid_frame(it["symbol"], spot_map, now_et=now_et),
         )
         if (
             en.get("conviction_tier") in ("A", "B")
             and en.get("category") != "avoid"
             and en.get("critique_passed") is not False
+            and (en.get("event_gate") or {}).get("gate_action") != "HARD_VETO"
             and not en.get("leveraged", False)
             and not en.get("veto_ice", False)
             and not is_sharp_drop_gated(en)
@@ -6032,18 +6169,24 @@ def _run_intraday_radar_scan_locked(
         us_sess = classify_us_session() if mkt == "US" else None
         ext_map: dict[str, dict[str, Any]] = {}
         us_val_map: dict[str, dict[str, Any]] = {}
+        us_earn_fb: dict[str, dict[str, Any]] = {}
         cn_flow_map: dict[str, dict[str, Any]] = {}
         cn_event_map: dict[str, dict[str, Any]] = {}
-        if mkt == "US" and live and shortlist_items:
-            ext_map = fetch_us_extended_quotes_batch(list(shortlist_map.keys()), force=True, allow_fallback=True)
+        cn_rep_fb: dict[str, str] = {}
+        if mkt == "US" and shortlist_items:
             eq_syms = [it["symbol"] for it in shortlist_items[:24] if it.get("asset_class") == "equity"]
+            if live:
+                ext_map = fetch_us_extended_quotes_batch(list(shortlist_map.keys()), force=True, allow_fallback=True)
+                if eq_syms:
+                    us_val_map = fetch_us_valuations_batch(eq_syms, max_workers=8)
             if eq_syms:
-                us_val_map = fetch_us_valuations_batch(eq_syms, max_workers=8)
-        elif mkt == "CN" and live and shortlist_items:
+                us_earn_fb = fetch_us_earnings_window_map(eq_syms, allow_network=live, us_val_map=us_val_map)
+        elif mkt == "CN" and shortlist_items:
             cn_syms = [it["symbol"] for it in shortlist_items if it.get("asset_class") == "equity"][:30]
-            if cn_syms:
+            if live and cn_syms:
                 cn_flow_map = fetch_cn_em_capital_flow(cn_syms, force=True)
                 cn_event_map = fetch_cn_event_risk_batch(cn_syms, include_notices_and_vwap=True)
+            cn_rep_fb = fetch_cn_periodic_report_schedule_map(allow_network=live)
 
         enriched: list[dict[str, Any]] = []
         for it in shortlist_items:
@@ -6061,12 +6204,15 @@ def _run_intraday_radar_scan_locked(
                 session_rotation=session_rotation,
                 cn_flow_map=cn_flow_map,
                 cn_event_map=cn_event_map,
+                us_earnings_map=us_earn_fb,
+                cn_report_map=cn_rep_fb,
                 ohlcv_df=frames.get(it["symbol"]),
             )
             if (
                 en.get("conviction_tier") in ("A", "B")
                 and en.get("category") != "avoid"
                 and en.get("critique_passed") is not False
+                and (en.get("event_gate") or {}).get("gate_action") != "HARD_VETO"
                 and not en.get("leveraged", False)
                 and not en.get("veto_ice", False)
                 and not is_sharp_drop_gated(en)

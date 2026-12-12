@@ -36,6 +36,10 @@ from backend.decision_plan import (
     sanitize_intraday_tail_copy,
 )
 from backend.holding_lifecycle import classify_asset_track
+from backend.event_calendar_gate import (
+    compute_signed_trading_days_to_event,
+    evaluate_event_risk_gate,
+)
 from backend.hrp_allocator import compute_hrp_portfolio_weights
 from backend.session_rotation import (
     HIGH_VOL_SPECULATIVE_SYMBOLS,
@@ -556,13 +560,13 @@ def _compute_days_to_earnings_from_iso(next_ed_iso: str | None, *, today_et: dat
         ed = date.fromisoformat(s)
         ref = today_et if today_et is not None else datetime.now(ZoneInfo("America/New_York")).date()
         delta = (ed - ref).days
-        return int(delta) if 0 <= delta <= 120 else None
+        return int(delta) if -2 <= delta <= 120 else None
     except Exception:
         return None
 
 
 def _extract_yf_next_earnings_date(info: dict[str, Any], *, today_et: date | None = None) -> str | None:
-    """Extract upcoming earnings ISO date (YYYY-MM-DD in US ET) from yfinance Ticker.info."""
+    """Extract upcoming or T+1 recent earnings ISO date (YYYY-MM-DD in US ET) from yfinance Ticker.info."""
     if not isinstance(info, dict) or not info:
         return None
     try:
@@ -578,7 +582,7 @@ def _extract_yf_next_earnings_date(info: dict[str, Any], *, today_et: date | Non
             try:
                 ed = datetime.fromtimestamp(float(raw_ts), tz=tz_et).date()
                 delta = (ed - ref).days
-                if 0 <= delta <= 120:
+                if -2 <= delta <= 120:
                     return ed.isoformat()
             except Exception:
                 continue
@@ -593,10 +597,12 @@ def resolve_us_event_risk_from_val(us_val: dict[str, Any] | None, *, today_et: d
     days = _compute_days_to_earnings_from_iso(str(next_ed) if next_ed else None, today_et=today_et)
     if days is None:
         return None
+    td_delta = compute_signed_trading_days_to_event(str(next_ed)[:10], "US", ref_date=today_et)
     return {
-        "imminent_earnings": bool(0 <= days <= 5),
+        "imminent_earnings": bool((td_delta is not None and 0 <= td_delta <= 4) or (0 <= days <= 5)),
         "next_earnings_date": str(next_ed)[:10],
         "days_to_earnings": int(days),
+        "td_to_earnings": td_delta,
         "source": "US_VAL_EARNINGS_CAL",
     }
 
@@ -1547,7 +1553,16 @@ def _get_days_to_earnings(ev_risk: dict[str, Any] | None) -> int | None:
 
 
 def is_imminent_earnings_gate(ev_risk: dict[str, Any] | None, *, max_days: int = 2) -> bool:
-    """True when earnings are 0..max_days away (inclusive; 0 = earnings day)."""
+    """True when earnings are 0..max_days trading/calendar days away (inclusive; 0 = earnings day)."""
+    if not isinstance(ev_risk, dict):
+        return False
+    td_raw = ev_risk.get("td_to_earnings")
+    if td_raw is not None and not isinstance(td_raw, bool):
+        try:
+            td_i = int(float(td_raw))
+            return 0 <= td_i <= max_days
+        except (TypeError, ValueError):
+            pass
     days = _get_days_to_earnings(ev_risk)
     return days is not None and 0 <= days <= max_days
 
@@ -1637,13 +1652,21 @@ def is_multi_day_chase_gated(item: dict[str, Any], market: str | None = None) ->
 
 
 def is_cn_event_severe_gated(item: dict[str, Any]) -> tuple[bool, str]:
-    """Check CN hard event exclusion (major 30d unlock >=8%, negative earnings forecast, severe exchange notice)."""
+    """Check CN hard event exclusion via unified `event_gate` SSOT + legacy `cn_event_risk` fallback."""
+    ev_g = item.get("event_gate")
+    if isinstance(ev_g, dict) and str(ev_g.get("market") or item.get("market") or "CN").upper() == "CN":
+        if ev_g.get("gate_action") == "HARD_VETO":
+            return True, str(ev_g.get("reason") or "A股重大事件/解禁/业绩预亏排雷")
+        if ev_g.get("gate_action") in {"PASS", "DOWNGRADE_CHASE"}:
+            return False, ""
     ev = item.get("cn_event_risk")
-    if not isinstance(ev, dict):
-        return False, ""
-    if ev.get("severe_risk"):
+    if isinstance(ev, dict) and ev.get("severe_risk"):
         reasons = ev.get("severe_reasons") or ["A股重大事件/解禁/业绩预亏排雷"]
         return True, str(reasons[0])
+    if str(item.get("market") or "").upper() == "CN":
+        eval_g = evaluate_event_risk_gate(item, market="CN")
+        if eval_g.get("gate_action") == "HARD_VETO":
+            return True, str(eval_g.get("reason") or "A股事件排雷硬门控")
     return False, ""
 
 
@@ -1739,27 +1762,40 @@ def enforce_hard_risk_gates(
     if eff_chase_exempt and px_chk is not None and redline_chk is not None and px_chk > redline_chk:
         eff_chase_exempt = False
 
+    ev_gate = (
+        item["event_gate"]
+        if isinstance(item.get("event_gate"), dict)
+        else evaluate_event_risk_gate(item, market=eff_mkt, ref_date=now_dt)
+    )
+    ev_hard_veto = ev_gate.get("gate_action") == "HARD_VETO"
+    ev_lock_d = bool(ev_hard_veto and ev_gate.get("lock_d_tier"))
+
     days_ed = _get_days_to_earnings(ev_risk)
-    imminent_2d = days_ed is not None and 0 <= days_ed <= 2
+    imminent_2d = (days_ed is not None and 0 <= days_ed <= 2) or (
+        eff_mkt == "US" and ev_hard_veto
+    )
     overheat = False if eff_chase_exempt else is_overheat_gated(item, eg)
     supply_fade = is_supply_fade_gated(item)
     sharp_drop = is_sharp_drop_gated(item)
     single_day_chase = False if eff_chase_exempt else is_single_day_chase_gated(item, eff_mkt)
     multi_day_chase = False if eff_chase_exempt else is_multi_day_chase_gated(item, eff_mkt)
-    cn_ev_severe, cn_ev_reason = is_cn_event_severe_gated(item)
+    cn_ev_severe, cn_ev_reason = is_cn_event_severe_gated({**item, "event_gate": ev_gate, "market": eff_mkt})
     cn_tail_spike = is_cn_tail_spike_gated(item)
     gate_reasons: list[str] = []
 
     rr_floor = 0.55 if (category == "hedge" and str(item.get("asset_class") or "").lower() == "etf" and sym_u in DEFENSIVE_HEDGE_SYMBOLS) else 1.0
     action_u = str(item.get("action") or "").strip().upper()
-    if veto.get("blacklist_veto") or veto.get("ice_veto") or category == "avoid" or action_u == "AVOID_EXIT" or eg.get("code") == "EXT_GAP_BELOW_STOP":
+    if ev_lock_d or veto.get("blacklist_veto") or veto.get("ice_veto") or category == "avoid" or action_u == "AVOID_EXIT" or eg.get("code") == "EXT_GAP_BELOW_STOP":
         final_score = max(8, min(39, int(score)))
         tier: ConvictionTier = "D"
-        gate_reasons.append("风控硬否决/破位回避(封顶D级)")
+        gate_reasons.append(str(ev_gate.get("reason")) if ev_lock_d and ev_gate.get("reason") else "风控硬否决/破位回避(封顶D级)")
     elif cn_ev_severe:
         final_score = max(8, min(48, int(score)))
         tier = "D" if final_score < 42 else "C"
-        gate_reasons.append(f"A股事件排雷硬门控({cn_ev_reason}，封顶C级/0%新仓)")
+        if "事件排雷" in cn_ev_reason or "硬门控" in cn_ev_reason:
+            gate_reasons.append(cn_ev_reason)
+        else:
+            gate_reasons.append(f"A股事件排雷硬门控({cn_ev_reason}，封顶C级/0%新仓)")
     elif net_rr is None:
         final_score = max(8, min(58, int(score)))
         tier = "D" if final_score < 42 else "C"
@@ -1771,7 +1807,10 @@ def enforce_hard_risk_gates(
     elif imminent_2d:
         final_score = max(8, min(58, int(score)))
         tier = "D" if final_score < 42 else "C"
-        gate_reasons.append(f"财报窗口硬门控(距财报{days_ed}天，封顶C级/0%新仓)")
+        if eff_mkt == "US" and ev_hard_veto and ev_gate.get("reason"):
+            gate_reasons.append(str(ev_gate["reason"]))
+        else:
+            gate_reasons.append(f"财报窗口硬门控(距财报{days_ed}天，封顶C级/0%新仓)")
     elif sharp_drop:
         r1_d = _sf((item.get("indicators") or {}).get("ret_1d_pct"))
         r1_txt = f"{r1_d:+.1f}%" if r1_d is not None else "急跌"
@@ -1836,9 +1875,12 @@ def enforce_hard_risk_gates(
             )
         )
         crowded_ivol_capped = bool(is_eq_gate and item.get("crowded_high_ivol_penalized"))
+        event_downgrade_capped = bool(is_eq_gate and item.get("event_downgrade_tier_capped"))
         if high_osr_capped:
             gate_reasons.append(f"上方密集套牢区(OSR={osr_gate:.2f}>=0.60，评级硬锁B级上限)" if osr_gate is not None else "上方密集套牢区(评级硬锁B级上限)")
-        if final_score >= 75 and net_rr >= 1.35 and not cn_ev_pending and not high_osr_capped and not crowded_ivol_capped:
+        if event_downgrade_capped and ev_gate.get("reason"):
+            gate_reasons.append(str(ev_gate["reason"]))
+        if final_score >= 75 and net_rr >= 1.35 and not cn_ev_pending and not high_osr_capped and not crowded_ivol_capped and not event_downgrade_capped:
             tier = "A"
         elif final_score >= 62:
             tier = "B"

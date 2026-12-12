@@ -84,6 +84,11 @@ from advisor.playbooks import (  # noqa: E402
     load_calibration_weights,
 )
 from backend.cn_l0_snapshot import get_cached_cn_l0_thermometer  # noqa: E402
+from backend.event_calendar_gate import (  # noqa: E402
+    evaluate_event_risk_gate,
+    fetch_cn_periodic_report_schedule_map,
+    fetch_us_earnings_window_map,
+)
 from backend.holding_lifecycle import classify_asset_track  # noqa: E402
 from backend.self_critique_gate import (  # noqa: E402
     apply_self_critique_gate,
@@ -3044,7 +3049,13 @@ def _lookup_known_meta(market: str, sym: str) -> dict[str, Any]:
     return {}
 
 
-def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datetime | None = None) -> dict[str, Any]:
+def analyze_stock(
+    raw_ticker: str,
+    force_refresh: bool = False,
+    *,
+    now_dt: datetime | None = None,
+    allow_network: bool = True,
+) -> dict[str, Any]:
     """Run complete single-stock telemetry, 6-playbook diagnosis, flow, news, chart & CIO reasoning."""
     _load_disk_watchlist_cache()
     raw_clean = str(raw_ticker or "").strip()
@@ -3215,8 +3226,10 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         if market == "US" and hyg_ok is not None and "hyg_ief_above_ma50" not in macro_info:
             macro_info = {**macro_info, "hyg_ief_above_ma50": hyg_ok}
 
+        allow_net_single = bool(allow_network and not os.environ.get("PYTEST_CURRENT_TEST"))
         cn_crowd_pct_single: float | None = None
         cn_ev_single: dict[str, Any] | None = None
+        cn_report_map_single: dict[str, str] = {}
         eval_bench_df = bench_df
         if market == "CN":
             # Inherit cached CN native weather & sector crowding from latest CN scan/cache for single-source parity
@@ -3280,12 +3293,16 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
                     sb_df = _get_cached_series(sb_sym, force=False)
                     if sb_df is not None and len(sb_df) >= 60:
                         eval_bench_df = sb_df
-                if not os.environ.get("PYTEST_CURRENT_TEST"):
+                if allow_net_single:
                     try:
                         ev_b = fetch_cn_event_risk_batch([sym], include_notices_and_vwap=True, max_workers=2)
                         cn_ev_single = ev_b.get(sym.upper())
                     except Exception:
                         cn_ev_single = None
+                cn_report_map_single = fetch_cn_periodic_report_schedule_map(
+                    ref_date=now_dt,
+                    allow_network=allow_net_single,
+                )
 
         regime_info = assess_market_regime(market, bench_df, b_bbi, b_ma50, macro_info=macro_info)
         regime_info["breadth_source"] = b_src
@@ -3351,7 +3368,7 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
                 if ev_warns:
                     diag["all_warnings"] = ev_warns + list(diag.get("all_warnings") or [])
                     diag["weakest_link"] = diag["all_warnings"][0]
-            if not os.environ.get("PYTEST_CURRENT_TEST"):
+            if allow_net_single:
                 if meta.get("asset_class", "equity") == "equity":
                     try:
                         nt_h = fetch_cn_stock_national_team_holders(sym, force=False)
@@ -3538,6 +3555,36 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         ).upper()
 
         diag["valuation"] = setup_val
+        us_earn_map_single: dict[str, dict[str, Any]] = {}
+        if market == "US" and not is_etf_flag:
+            us_earn_map_single = fetch_us_earnings_window_map(
+                [sym],
+                ref_date=now_dt,
+                allow_network=allow_net_single,
+                us_val_map=({sym.upper(): us_hist_val} if isinstance(us_hist_val, dict) else None),
+            )
+            cal_hit_s = us_earn_map_single.get(sym.upper())
+            if isinstance(cal_hit_s, dict) and cal_hit_s.get("earnings_date"):
+                ev_s_cur = dict(diag.get("event_risk") or {})
+                td_s = cal_hit_s.get("td_delta")
+                ev_s_cur.update(
+                    {
+                        "next_earnings_date": str(cal_hit_s["earnings_date"])[:10],
+                        "td_to_earnings": td_s,
+                        "imminent_earnings": bool(td_s is not None and 0 <= int(td_s) <= 4),
+                        "source": str(cal_hit_s.get("source") or "NASDAQ_PUBLIC_CAL"),
+                    }
+                )
+                if ev_s_cur.get("days_to_earnings") is None and td_s is not None:
+                    ev_s_cur["days_to_earnings"] = int(td_s)
+                diag["event_risk"] = ev_s_cur
+        diag["event_gate"] = evaluate_event_risk_gate(
+            diag,
+            market=market,
+            ref_date=now_dt,
+            us_earnings_map=us_earn_map_single,
+            cn_report_map=cn_report_map_single,
+        )
         pod_hit_single = evaluate_and_attach_pod_contract(
             diag,
             df_1d,
@@ -3659,7 +3706,15 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         multi_day_chase_flag = is_multi_day_chase_gated(diag, market)
         cn_ev_severe_flag, _ = is_cn_event_severe_gated(diag)
         cn_tail_spike_flag = is_cn_tail_spike_gated(diag)
-        imminent_2d = is_imminent_earnings_gate(diag.get("event_risk"), max_days=2)
+        ev_g_s = diag.get("event_gate") if isinstance(diag.get("event_gate"), dict) else {}
+        imminent_2d = bool(
+            (market == "US" and ev_g_s.get("gate_action") == "HARD_VETO")
+            or is_imminent_earnings_gate(diag.get("event_risk"), max_days=2)
+        )
+        if ev_g_s.get("gate_action") == "HARD_VETO" and ev_g_s.get("lock_d_tier"):
+            category = "avoid"
+            conv_tier = "D"
+            conv_score = min(int(conv_score), 35)
         diag["action"] = reconcile_action_with_conviction(
             diag["action"],
             conv_tier=conv_tier,
@@ -3898,7 +3953,10 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         if isinstance(snap_ssot_for_pod, dict):
             snap_px = _safe_float((snap_ssot_for_pod.get("trade_plan") or {}).get("price"))
             same_px_band = bool(snap_px and px > 0 and abs(px / snap_px - 1.0) < 0.02)
-            stale_osr_uncapped = bool(diag.get("high_osr_tier_capped") and not snap_ssot_for_pod.get("high_osr_tier_capped"))
+            stale_osr_uncapped = bool(
+                (diag.get("high_osr_tier_capped") and not snap_ssot_for_pod.get("high_osr_tier_capped"))
+                or (diag.get("event_downgrade_tier_capped") and not snap_ssot_for_pod.get("event_downgrade_tier_capped"))
+            )
             if (
                 same_px_band
                 and not stale_osr_uncapped

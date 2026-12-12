@@ -22,12 +22,13 @@ Eliminates the structural flaw of judging right-side trend leaders with a left-s
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 import numpy as np
 import pandas as pd
 
 from backend.decision_plan import classify_cn_board_regime
+from backend.event_calendar_gate import evaluate_event_risk_gate
 from backend.holding_lifecycle import classify_asset_track
 
 RegimeState = Literal["RISK_ON", "NEUTRAL", "RISK_OFF"]
@@ -510,7 +511,19 @@ def evaluate_dual_track_profile(
         else:
             track_a_liq_ok = vis_tier not in {"COLD_ILLIQUID", "ST_EXCLUDED"}
 
-    hard_veto = bool(veto.get("blacklist_veto") or veto.get("ice_veto") or cat == "avoid")
+    ev_gate = (
+        item["event_gate"]
+        if isinstance(item.get("event_gate"), dict) and item["event_gate"].get("gate_action")
+        else evaluate_event_risk_gate(item, market=mkt)
+    )
+    ev_gate_action = str(ev_gate.get("gate_action") or "PASS").upper()
+
+    hard_veto = bool(
+        veto.get("blacklist_veto")
+        or veto.get("ice_veto")
+        or cat == "avoid"
+        or ((not is_etf_f) and ev_gate_action == "HARD_VETO")
+    )
     osr_val = _sf(item.get("osr"))
     vol_r20 = _sf(ind.get("vol_ratio20")) or _sf(item.get("vol_ratio20")) or 1.0
     sp_pre = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
@@ -524,7 +537,9 @@ def evaluate_dual_track_profile(
     # ---- Track A: RIGHT_SIDE_LEADER Hard Eligibility Gates ----
     block_reasons: list[str] = []
     if hard_veto:
-        block_reasons.append("触发硬风控否决/回避")
+        block_reasons.append(str(ev_gate.get("reason") or "触发硬风控否决/回避") if ev_gate_action == "HARD_VETO" else "触发硬风控否决/回避")
+    if (not is_etf_f) and ev_gate_action == "DOWNGRADE_CHASE":
+        block_reasons.append(str(ev_gate.get("reason") or "临近财报/事件窗口，严禁右侧突破追高"))
     if cat == "hedge":
         block_reasons.append("属防守避险对冲资产")
     if is_pure_mean_rev_pod:
@@ -628,9 +643,14 @@ def evaluate_dual_track_profile(
         and mkt == "US"
         and bool(sp_pids & {"US_CONNORS_MR", "US_PEAD_AVWAP"})
     )
+    cn_tactical_pullback_pod = bool(
+        (not is_etf_f)
+        and mkt == "CN"
+        and bool(sp_pids & {"CN_FREEZE_SURVIVOR", "CN_LEADER_FIRST_YIN"})
+    )
     has_clean_tactical_pod = bool(
         (not is_etf_f)
-        and (freeze_survivor_pod or us_risk_off_tactical_pod)
+        and (freeze_survivor_pod or us_risk_off_tactical_pod or cn_tactical_pullback_pod)
         and (osr_val is None or osr_val < 0.60)
         and stage_code != "STAGE_4_DOWNTREND"
     )
@@ -651,6 +671,7 @@ def evaluate_dual_track_profile(
             or bool(item.get("bottom_vol_ignition"))
             or freeze_survivor_pod
             or us_risk_off_tactical_pod
+            or cn_tactical_pullback_pod
             or (ema20 is not None and price >= ema20 * 0.96)
         )
     )
@@ -739,13 +760,70 @@ def route_dual_track_portfolio(
     regime_result: dict[str, Any],
     max_picks: int = 10,
     max_etf_seats: int = 2,
+    pod_quotas: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Route top portfolio seats strictly by Market Regime quotas (`RISK_ON` 70/30, `NEUTRAL` 40/60, `RISK_OFF` 0~10/90+)
-    with default ETF seat guardrail (`max_etf_seats=2`, backfilling ETFs only when qualified equities cannot fill remaining seats)."""
+    with default ETF seat guardrail (`max_etf_seats=2`) and Bayesian Tactical Pod Dynamic Quota Pass (CN + US)."""
     mkt = market.upper()
     state: RegimeState = str(regime_result.get("regime_state") or "NEUTRAL").upper()  # type: ignore[assignment]
     if state not in REGIME_QUOTAS:
         state = "NEUTRAL"
+
+    etf_pod_ids = {"etf_momentum", "CN_ETF_SQUEEZE_FLOW"}
+
+    def _cand_pod_ids(cand: Mapping[str, Any]) -> list[str]:
+        sp_c = cand.get("strategy_pod") if isinstance(cand.get("strategy_pod"), Mapping) else {}
+        out_p: list[str] = []
+        p_main = str(sp_c.get("pod_id") or cand.get("pod_id") or "").strip()
+        if p_main and p_main not in etf_pod_ids:
+            out_p.append(p_main)
+        for p_sub in (sp_c.get("pod_ids") or ()):
+            ps = str(p_sub or "").strip()
+            if ps and ps not in etf_pod_ids and ps not in out_p:
+                out_p.append(ps)
+        return out_p
+
+    def _cand_primary_pod_id(cand: Mapping[str, Any]) -> str:
+        pids = _cand_pod_ids(cand)
+        return pids[0] if pids else ""
+
+    def _resolve_pod_quota(pid: str) -> dict[str, Any]:
+        if not pid:
+            return {
+                "quota_action": "NONE",
+                "min_seats": 0,
+                "max_seats": max_picks,
+                "a_tier_82_exception_seats": 0,
+                "score_tilt": 0.0,
+                "settled_count": 0,
+            }
+        raw_q = pod_quotas.get(pid) if isinstance(pod_quotas, Mapping) else None
+        if not isinstance(raw_q, Mapping):
+            return {
+                "quota_action": "PRIOR_NEUTRAL",
+                "min_seats": 1,
+                "max_seats": 2,
+                "a_tier_82_exception_seats": 0,
+                "score_tilt": 0.0,
+                "settled_count": 0,
+            }
+        qa = str(raw_q.get("quota_action") or "PRIOR_NEUTRAL").strip().upper()
+        default_min = 2 if qa == "EXPANDED" else (0 if qa in {"SHRUNK", "COOLDOWN_0"} else 1)
+        default_max = 3 if qa == "EXPANDED" else (1 if qa == "SHRUNK" else (0 if qa == "COOLDOWN_0" else 2))
+        ls = int(raw_q.get("loss_streak") or 0)
+        default_exc = 1 if (qa == "COOLDOWN_0" and ls == 4) else 0
+        return {
+            "quota_action": qa,
+            "min_seats": max(0, int(raw_q.get("min_seats", default_min))),
+            "max_seats": max(0, int(raw_q.get("max_seats", default_max))),
+            "a_tier_82_exception_seats": max(0, int(raw_q.get("a_tier_82_exception_seats", default_exc))),
+            "score_tilt": float(raw_q.get("score_tilt", 0.0) or 0.0),
+            "settled_count": int(raw_q.get("settled_count", 0) or 0),
+            "posterior_win_rate": raw_q.get("posterior_win_rate"),
+            "posterior_pf": raw_q.get("posterior_pf"),
+            "win_streak": int(raw_q.get("win_streak", 0) or 0),
+            "loss_streak": ls,
+        }
 
     rs_ranks = compute_cross_section_rs_ranks(candidates)
     pool_sz = len(candidates)
@@ -759,14 +837,30 @@ def route_dual_track_portfolio(
             if full_rs is not None
             else (pre_rs if (pool_sz < 40 and pre_rs is not None) else rs_ranks.get(sym))
         )
-        prof = evaluate_dual_track_profile(
-            raw,
-            market=mkt,
-            regime_state=state,
-            rs_pct_rank=eff_rank_in,
-            pool_size=pool_sz,
+        ev_g = (
+            raw["event_gate"]
+            if isinstance(raw.get("event_gate"), dict) and raw["event_gate"].get("gate_action")
+            else evaluate_event_risk_gate(raw, market=mkt)
         )
         cp = dict(raw)
+        cp["event_gate"] = ev_g
+        prof = dict(
+            evaluate_dual_track_profile(
+                cp,
+                market=mkt,
+                regime_state=state,
+                rs_pct_rank=eff_rank_in,
+                pool_size=pool_sz,
+            )
+        )
+        prim_pid = _cand_primary_pod_id(cp)
+        if prim_pid and not prof.get("is_etf"):
+            tilt = float(_resolve_pod_quota(prim_pid)["score_tilt"])
+            if abs(tilt) > 1e-6:
+                if prof.get("track_a_eligible"):
+                    prof["track_a_score"] = round(max(0.0, min(100.0, float(prof["track_a_score"]) + tilt)), 2)
+                if prof.get("track_b_eligible"):
+                    prof["track_b_score"] = round(max(0.0, min(100.0, float(prof["track_b_score"]) + tilt)), 2)
         cp["dual_track"] = prof
         cp["signal_track"] = prof["assigned_track"]
         cp["signal_track_label"] = prof["assigned_track_label"]
@@ -788,6 +882,8 @@ def route_dual_track_portfolio(
         if x.get("category") == "avoid" or x.get("conviction_tier") == "D":
             return True
         if x.get("critique_passed") is False:
+            return True
+        if (x.get("event_gate") or {}).get("gate_action") == "HARD_VETO":
             return True
         if dt.get("visibility_tier") in {"COLD_ILLIQUID", "ST_EXCLUDED"}:
             return True
@@ -882,6 +978,7 @@ def route_dual_track_portfolio(
     selected: list[dict[str, Any]] = []
     picked_syms: set[str] = set()
     cluster_cnt: dict[str, int] = {}
+    pod_picked_cnt: dict[str, int] = {}
     eff_etf_cap = max(0, int(max_etf_seats))
     etf_picked_cnt = 0
 
@@ -890,6 +987,20 @@ def route_dual_track_portfolio(
         if dt_i.get("is_etf") is not None:
             return bool(dt_i["is_etf"])
         return bool(classify_asset_track(str(cand.get("symbol") or ""), mkt, cand)["is_etf"])
+
+    def _effective_pod_max_seats(cand: Mapping[str, Any], pid: str) -> int:
+        if not pid:
+            return max_picks
+        pq = _resolve_pod_quota(pid)
+        p_max = int(pq["max_seats"])
+        if pq["quota_action"] == "COOLDOWN_0" and p_max == 0:
+            if (
+                int(pq.get("a_tier_82_exception_seats") or 0) >= 1
+                and str(cand.get("conviction_tier") or "").upper() == "A"
+                and float(cand.get("conviction_score") or 0.0) >= 82.0
+            ):
+                return 1
+        return p_max
 
     def _try_pick(
         cand: dict[str, Any],
@@ -905,6 +1016,9 @@ def route_dual_track_portfolio(
         is_etf_c = _is_cand_etf(cand)
         if is_etf_c and (not allow_etf_overflow) and etf_picked_cnt >= eff_etf_cap:
             return False
+        pod_id_c = "" if is_etf_c else _cand_primary_pod_id(cand)
+        if pod_id_c and pod_picked_cnt.get(pod_id_c, 0) >= _effective_pod_max_seats(cand, pod_id_c):
+            return False
         cl = str(cand.get("cluster") or "")
         if cl and cluster_cnt.get(cl, 0) >= max_per_cluster:
             return False
@@ -917,26 +1031,161 @@ def route_dual_track_portfolio(
         picked_syms.add(sym)
         if is_etf_c:
             etf_picked_cnt += 1
+        elif pod_id_c:
+            pod_picked_cnt[pod_id_c] = pod_picked_cnt.get(pod_id_c, 0) + 1
         if cl:
             cluster_cnt[cl] = cluster_cnt.get(cl, 0) + 1
         return True
 
-    # Fill Track A quota FIRST in RISK_ON so true leaders occupy top seats!
+    sizing_enabled_any = sizing_enabled_a or sizing_enabled_b
+
+    def _build_qualified_tactical_pod_pool(
+        source_pool: list[dict[str, Any]],
+        allowed_pods: set[str],
+        *,
+        sizing_on: bool,
+        score_field: str = "track_b_score",
+    ) -> list[dict[str, Any]]:
+        out_p: list[dict[str, Any]] = []
+        for x in source_pool:
+            sym_x = str(x.get("symbol") or "").upper()
+            if not sym_x or sym_x in picked_syms:
+                continue
+            if _is_cand_etf(x) or _is_primary_disqualified(x):
+                continue
+            if x.get("conviction_tier") not in {"A", "B", None}:
+                continue
+            osr_x = _sf(x.get("osr"))
+            if osr_x is not None and osr_x >= 0.60:
+                continue
+            if (x.get("event_gate") or {}).get("gate_action") == "HARD_VETO":
+                continue
+            if _is_unexecutable(x, sizing_on) != 0:
+                continue
+            pids_x = set(_cand_pod_ids(x))
+            if not (pids_x & allowed_pods):
+                continue
+            prim_x = _cand_primary_pod_id(x)
+            pq_x = _resolve_pod_quota(prim_x)
+            if pq_x["quota_action"] == "COOLDOWN_0":
+                continue
+            if prim_x and pod_picked_cnt.get(prim_x, 0) >= _effective_pod_max_seats(x, prim_x):
+                continue
+            out_p.append(x)
+
+        out_p.sort(
+            key=lambda x: (
+                _resolve_pod_quota(_cand_primary_pod_id(x))["quota_action"] != "EXPANDED",
+                -float(x["dual_track"].get(score_field) or 0.0),
+                -float(x.get("conviction_score") or 0.0),
+                -float((x.get("strategy_pod") or {}).get("pod_score") or 0.0),
+                -_extract_raw_total_score(x),
+                str(x.get("symbol") or ""),
+            )
+        )
+        return out_p
+
+    def _compute_elastic_pod_floor(
+        qual_pool: list[dict[str, Any]],
+        *,
+        base_floor: int,
+        expanded_cap: int,
+        slot_cap: int,
+    ) -> int:
+        if max_picks < 6 or not qual_pool or slot_cap <= 0:
+            return 0
+        active_pids = {_cand_primary_pod_id(x) for x in qual_pool if _cand_primary_pod_id(x)}
+        if not active_pids:
+            return 0
+        rem_cap = 0
+        actions: set[str] = set()
+        for pid in active_pids:
+            pq = _resolve_pod_quota(pid)
+            actions.add(str(pq["quota_action"]))
+            rem_cap += max(0, int(pq["max_seats"]) - pod_picked_cnt.get(pid, 0))
+        if rem_cap <= 0:
+            return 0
+        if "EXPANDED" in actions:
+            desired = expanded_cap
+        elif actions <= {"SHRUNK"}:
+            desired = min(1, rem_cap)
+        else:
+            desired = base_floor
+        return max(0, min(desired, slot_cap, rem_cap, len(qual_pool)))
+
+    computed_pod_floor = 0
     a_filled = 0
+    b_filled = 0
+
     if state == "RISK_ON":
+        ro_pods = (
+            {"CN_LEADER_FIRST_YIN", "CN_LOCK_LEFT_PEAK", "CN_20CM_HTF", "CN_FREEZE_SURVIVOR"}
+            if mkt == "CN"
+            else {"US_PEAD_AVWAP", "US_VCP_PIVOT", "US_CONNORS_MR"}
+        )
+        qual_a_pods = _build_qualified_tactical_pod_pool(
+            track_a_pool,
+            ro_pods,
+            sizing_on=sizing_enabled_a,
+            score_field="track_a_score",
+        )
+        qual_b_pods = _build_qualified_tactical_pod_pool(
+            track_b_pool,
+            ro_pods,
+            sizing_on=sizing_enabled_b,
+            score_field="track_b_score",
+        )
+        computed_pod_floor = _compute_elastic_pod_floor(
+            qual_a_pods + [x for x in qual_b_pods if x["symbol"] not in {y["symbol"] for y in qual_a_pods}],
+            base_floor=2,
+            expanded_cap=min(5, max_picks // 2),
+            slot_cap=max_picks,
+        )
+        pod_a_reserve = min(target_a, computed_pod_floor, len(qual_a_pods))
+        non_pod_a_cap = max(0, target_a - pod_a_reserve)
+        non_pod_a_used = 0
+        for cand in track_a_pool:
+            if a_filled >= target_a:
+                break
+            is_q_pod = cand in qual_a_pods
+            if (not is_q_pod) and non_pod_a_used >= non_pod_a_cap:
+                continue
+            if _try_pick(cand, "RIGHT_SIDE_LEADER"):
+                a_filled += 1
+                if not is_q_pod:
+                    non_pod_a_used += 1
+        for cand in qual_a_pods:
+            if a_filled >= target_a:
+                break
+            if _try_pick(cand, "RIGHT_SIDE_LEADER"):
+                a_filled += 1
         for cand in track_a_pool:
             if a_filled >= target_a:
                 break
             if _try_pick(cand, "RIGHT_SIDE_LEADER"):
                 a_filled += 1
-        b_filled = 0
+
+        rem_pod_floor_b = max(0, computed_pod_floor - sum(pod_picked_cnt.values()))
+        qual_b_rem = _build_qualified_tactical_pod_pool(
+            track_b_pool,
+            ro_pods,
+            sizing_on=sizing_enabled_b,
+            score_field="track_b_score",
+        )
+        pod_b_target = min(target_b, rem_pod_floor_b, len(qual_b_rem))
+        pod_b_done = 0
+        for cand in qual_b_rem:
+            if pod_b_done >= pod_b_target or b_filled >= target_b:
+                break
+            if _try_pick(cand, "PULLBACK_DIP"):
+                b_filled += 1
+                pod_b_done += 1
         for cand in track_b_pool:
             if b_filled >= target_b:
                 break
             tr: TrackCode = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
             if _try_pick(cand, tr):
                 b_filled += 1
-        # If Track B under-filled, allow remaining clean Track A leaders; if Track A under-filled, backfill clean Track B (equities first!)
         for cand in track_a_pool:
             if len(selected) >= max_picks:
                 break
@@ -948,7 +1197,6 @@ def route_dual_track_portfolio(
             tr = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
             if _try_pick(cand, tr):
                 b_filled += 1
-        # Backfill deferred ETFs ONLY when qualified equities are insufficient to fill remaining seats
         if len(selected) < max_picks:
             for cand in track_a_pool:
                 if len(selected) >= max_picks:
@@ -967,7 +1215,34 @@ def route_dual_track_portfolio(
                 break
             if _try_pick(cand, "RIGHT_SIDE_LEADER"):
                 a_filled += 1
-        b_filled = 0
+
+        # Elastic Tactical Pod Quota Pass on Track B (60%): reserve 0~3 seats for clean tactical pullback/freeze pods
+        # so 6 static low-PE mega-cap white horses cannot monopolize 100% of Track B seats when pods are healthy.
+        neu_b_pods = (
+            {"CN_FREEZE_SURVIVOR", "CN_LEADER_FIRST_YIN", "CN_LOCK_LEFT_PEAK"}
+            if mkt == "CN"
+            else {"US_CONNORS_MR", "US_PEAD_AVWAP"}
+        )
+        tb_pod_pool = _build_qualified_tactical_pod_pool(
+            track_b_pool,
+            neu_b_pods,
+            sizing_on=sizing_enabled_b,
+            score_field="track_b_score",
+        )
+        computed_pod_floor = _compute_elastic_pod_floor(
+            tb_pod_pool,
+            base_floor=2,
+            expanded_cap=min(3, target_b),
+            slot_cap=target_b,
+        )
+        pod_b_filled = 0
+        for cand in tb_pod_pool:
+            if pod_b_filled >= computed_pod_floor or b_filled >= target_b or len(selected) >= max_picks:
+                break
+            if _try_pick(cand, "PULLBACK_DIP"):
+                pod_b_filled += 1
+                b_filled += 1
+
         for cand in track_b_pool:
             if b_filled >= target_b:
                 break
@@ -997,63 +1272,53 @@ def route_dual_track_portfolio(
                     break
                 if _try_pick(cand, "RIGHT_SIDE_LEADER", allow_etf_overflow=True):
                     a_filled += 1
-    else:  # RISK_OFF
-        b_filled = 0
-        # US RISK_OFF tactical pod guarantee: reserve 1~2 seats for clean (`osr < 0.60`, critique-passed, tier A/B)
-        # `US_CONNORS_MR` / `US_PEAD_AVWAP` equities so institutional forced-behavior setups aren't drowned by generic cards.
-        us_pod_pool: list[dict[str, Any]] = []
-        if mkt == "US":
-            for x in annotated:
-                if _is_cand_etf(x) or _is_primary_disqualified(x):
-                    continue
-                if x.get("conviction_tier") not in {"A", "B", None}:
-                    continue
-                osr_x = _sf(x.get("osr"))
-                if osr_x is not None and osr_x >= 0.60:
-                    continue
-                sp_x = x.get("strategy_pod") if isinstance(x.get("strategy_pod"), dict) else {}
-                pids_x = set(sp_x.get("pod_ids") or ([sp_x.get("pod_id")] if sp_x.get("pod_id") else []))
-                if pids_x & {"US_CONNORS_MR", "US_PEAD_AVWAP"}:
-                    us_pod_pool.append(x)
-            us_pod_pool.sort(
-                key=lambda x: (
-                    _is_unexecutable(x, sizing_enabled_b),
-                    -float(x.get("conviction_score") or 0.0),
-                    -float((x.get("strategy_pod") or {}).get("pod_score") or 0.0),
-                    -_extract_raw_total_score(x),
-                    str(x.get("symbol") or ""),
-                )
-            )
+    else:  # RISK_OFF: Unified CN + US Elastic Tactical Pod Quota Pass
+        roff_pods = (
+            {"CN_FREEZE_SURVIVOR", "CN_LEADER_FIRST_YIN"}
+            if mkt == "CN"
+            else {"US_CONNORS_MR", "US_PEAD_AVWAP"}
+        )
+        roff_pod_pool = _build_qualified_tactical_pod_pool(
+            annotated,
+            roff_pods,
+            sizing_on=sizing_enabled_any,
+            score_field="track_b_score",
+        )
+        computed_pod_floor = _compute_elastic_pod_floor(
+            roff_pod_pool,
+            base_floor=2,
+            expanded_cap=min(4, target_b),
+            slot_cap=min(4, target_b),
+        )
+        hedge_first_cap = max(0, min(eff_etf_cap, 2, max_picks - computed_pod_floor))
+        for cand in track_b_pool:
+            if b_filled >= target_b or etf_picked_cnt >= hedge_first_cap:
+                break
+            if cand["dual_track"]["assigned_track"] != "DEFENSIVE_HEDGE":
+                continue
+            if _try_pick(cand, "DEFENSIVE_HEDGE"):
+                b_filled += 1
 
-        if mkt == "US" and us_pod_pool:
-            pod_target = min(2, max(1, max_picks // 3), len(us_pod_pool))
-            hedge_first_cap = max(0, min(eff_etf_cap, max_picks - pod_target))
-            for cand in track_b_pool:
-                if b_filled >= target_b or etf_picked_cnt >= hedge_first_cap:
-                    break
-                if cand["dual_track"]["assigned_track"] != "DEFENSIVE_HEDGE":
-                    continue
-                if _try_pick(cand, "DEFENSIVE_HEDGE"):
-                    b_filled += 1
-            pod_filled = 0
-            for cand in us_pod_pool:
-                if pod_filled >= pod_target or len(selected) >= max_picks:
-                    break
-                sp_c = cand.get("strategy_pod") if isinstance(cand.get("strategy_pod"), dict) else {}
-                pids_c = set(sp_c.get("pod_ids") or ([sp_c.get("pod_id")] if sp_c.get("pod_id") else []))
-                use_leader_trk = bool(
-                    "US_PEAD_AVWAP" in pids_c
-                    and "US_CONNORS_MR" not in pids_c
-                    and cand["dual_track"]["track_a_eligible"]
-                    and not cand["dual_track"]["exceeds_chase_redline"]
+        pod_filled = 0
+        for cand in roff_pod_pool:
+            if pod_filled >= computed_pod_floor or len(selected) >= max_picks:
+                break
+            pids_c = set(_cand_pod_ids(cand))
+            use_leader_trk = bool(
+                (
+                    ("US_PEAD_AVWAP" in pids_c and "US_CONNORS_MR" not in pids_c)
+                    or ("CN_LEADER_FIRST_YIN" in pids_c and "CN_FREEZE_SURVIVOR" not in pids_c)
                 )
-                tr_pod: TrackCode = "RIGHT_SIDE_LEADER" if use_leader_trk else "PULLBACK_DIP"
-                if _try_pick(cand, tr_pod):
-                    pod_filled += 1
-                    if tr_pod == "RIGHT_SIDE_LEADER":
-                        a_filled += 1
-                    else:
-                        b_filled += 1
+                and cand["dual_track"]["track_a_eligible"]
+                and not cand["dual_track"]["exceeds_chase_redline"]
+            )
+            tr_pod: TrackCode = "RIGHT_SIDE_LEADER" if use_leader_trk else "PULLBACK_DIP"
+            if _try_pick(cand, tr_pod):
+                pod_filled += 1
+                if tr_pod == "RIGHT_SIDE_LEADER":
+                    a_filled += 1
+                else:
+                    b_filled += 1
 
         for cand in track_b_pool:
             if b_filled >= target_b or len(selected) >= max_picks:
@@ -1084,6 +1349,19 @@ def route_dual_track_portfolio(
     for x in selected[:max_picks]:
         sb = str((x.get("dual_track") or {}).get("sub_board") or classify_cn_board_regime(str(x.get("symbol") or ""), mkt, str(x.get("asset_class") or "equity"))["sub_board"])
         board_counts[sb] = board_counts.get(sb, 0) + 1
+
+    tracked_quota_pids: list[str] = []
+    if isinstance(pod_quotas, Mapping):
+        for k_p in pod_quotas:
+            ks = str(k_p).strip()
+            if ks and ks not in tracked_quota_pids:
+                tracked_quota_pids.append(ks)
+    for x in annotated:
+        p_x = _cand_primary_pod_id(x)
+        if p_x and p_x not in tracked_quota_pids:
+            tracked_quota_pids.append(p_x)
+    quotas_summary = {pid: _resolve_pod_quota(pid) for pid in tracked_quota_pids}
+
     meta = {
         "regime_state": state,
         "target_track_a_slots": target_a,
@@ -1095,6 +1373,14 @@ def route_dual_track_portfolio(
         "max_etf_seats": eff_etf_cap,
         "board_counts": board_counts,
         "turnaround_excluded_count": len(turnaround_watch),
+        "pod_quota_routing": {
+            "market": mkt,
+            "regime_state": state,
+            "pod_floor_target": computed_pod_floor,
+            "pod_seats_filled": sum(pod_picked_cnt.values()),
+            "picked_by_pod": dict(pod_picked_cnt),
+            "quotas": quotas_summary,
+        },
         "cash_defense_recommended": bool(state == "RISK_OFF" and (a_cnt + b_cnt) <= 1),
         "cash_defense_message": (
             "市场处于 RISK_OFF 防守避险状态，严格收缩追高进攻仓位，优先保留现金或仅配置高安全边际红利/国债/黄金对冲。"

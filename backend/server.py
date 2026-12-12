@@ -1080,6 +1080,17 @@ class ScoutRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "error": f"请求体超过 {MAX_REQUEST_BODY_BYTES // (1024 * 1024)}MB 上限"},
                 extra_headers=[("Connection", "close")],
             )
+            try:
+                self.wfile.flush()
+                self.request.settimeout(0.08)
+                drained = 0
+                while drained < 4 * 1024 * 1024:
+                    chunk = self.request.recv(65536)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except Exception:
+                pass
             return
         body = body_opt or {}
 

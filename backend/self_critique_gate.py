@@ -31,6 +31,7 @@ from backend.decision_plan import (
     resolve_action_consistent_conviction_label,
     resolve_sizing_aware_action_labels,
 )
+from backend.event_calendar_gate import evaluate_event_risk_gate
 from backend.holding_lifecycle import classify_asset_track
 
 OSR_MIN_BARS = 30
@@ -559,6 +560,9 @@ def _resolve_bar_vol_ratio20(
     ind: Mapping[str, Any],
     ohlcv_df: pd.DataFrame | Mapping[str, Any] | None = None,
 ) -> float:
+    vr_frozen = _sf(card.get("bar_vol_ratio20"))
+    if vr_frozen is not None and vr_frozen > 0.0:
+        return round(vr_frozen, 4)
     for src in (ind, card):
         vr = _sf(src.get("vol_ratio20"))
         if vr is not None and vr > 0.0:
@@ -576,6 +580,96 @@ def _resolve_bar_vol_ratio20(
             if v_ma20 > 1e-9:
                 return round(float(v_pos[-1]) / v_ma20, 4)
     return 1.0
+
+
+def _canonical_adjustment_family(tag: str) -> str:
+    prefix = str(tag or "").strip().split("(", 1)[0].strip()
+    if prefix in {"overhead_supply_veto", "overhead_supply_bounce_guard"}:
+        return "overhead_supply"
+    if prefix in {"high_osr_leader_downgraded", "high_osr_right_side_veto"}:
+        return "high_osr_gate"
+    if prefix in {"pullback_high_osr_penalty", "high_osr_penalty"}:
+        return "high_osr_penalty"
+    if prefix in {"rule1_neg_resid_aligned_reversal", "rule1_neg_resid_vetoed_leader"}:
+        return "rule1_neg_resid"
+    if prefix == "rule2_high_pos_aligned":
+        return "rule2_high_pos_aligned"
+    if prefix == "rule3_valuation_risk_aligned_tech_discipline":
+        return "rule3_valuation_risk"
+    if prefix == "rule3_value_sector_pe_premium_aligned":
+        return "rule3_value_sector"
+    if prefix == "crowded_high_ivol_leader_penalty":
+        return "crowded_high_ivol"
+    if prefix == "track_tactic_aligned":
+        return "track_tactic_aligned"
+    if prefix.startswith("event_risk_"):
+        return "event_risk_gate"
+    return prefix
+
+
+def _extract_adjustment_paren_arg(tag: str) -> str:
+    s = str(tag or "").strip()
+    if "(" in s and s.endswith(")"):
+        return s.split("(", 1)[1][:-1].strip()
+    return ""
+
+
+def _upsert_critique_adjustment(adjustments: list[str], tag: str) -> None:
+    """In-place family-level idempotent updater preventing duplicate/drifting sibling tags across multi-pass runs."""
+    clean_tag = str(tag or "").strip()
+    if not clean_tag:
+        return
+    fam = _canonical_adjustment_family(clean_tag)
+    replaced = False
+    idx = 0
+    while idx < len(adjustments):
+        cur_fam = _canonical_adjustment_family(adjustments[idx])
+        if cur_fam == fam:
+            if not replaced:
+                adjustments[idx] = clean_tag
+                replaced = True
+                idx += 1
+            else:
+                adjustments.pop(idx)
+        else:
+            idx += 1
+    if not replaced:
+        adjustments.append(clean_tag)
+
+
+def _finalize_critique_adjustments(adjustments: list[str], *, final_track: str) -> list[str]:
+    """Normalize family uniqueness, purge cross-track stale tags, and deduplicate identical label alignments."""
+    deduped: list[str] = []
+    for raw in adjustments:
+        s = str(raw or "").strip()
+        if s:
+            _upsert_critique_adjustment(deduped, s)
+
+    trk = str(final_track or "").strip().upper()
+    cleaned: list[str] = []
+    for item_tag in deduped:
+        fam = _canonical_adjustment_family(item_tag)
+        if fam in {"rule2_high_pos_aligned", "track_tactic_aligned"}:
+            lbl = _extract_adjustment_paren_arg(item_tag)
+            if trk == "RIGHT_SIDE_LEADER" and lbl in _LEADER_FORBIDDEN_PULLBACK_TACTICS:
+                continue
+            if trk == "PULLBACK_DIP" and (
+                lbl in _PULLBACK_FORBIDDEN_LEADER_TACTICS or bool(lbl and _LEADER_LABEL_RE.search(lbl))
+            ):
+                continue
+        cleaned.append(item_tag)
+
+    r2_lbl = next(
+        (_extract_adjustment_paren_arg(x) for x in cleaned if _canonical_adjustment_family(x) == "rule2_high_pos_aligned"),
+        "",
+    )
+    tt_lbl = next(
+        (_extract_adjustment_paren_arg(x) for x in cleaned if _canonical_adjustment_family(x) == "track_tactic_aligned"),
+        "",
+    )
+    if r2_lbl and tt_lbl and r2_lbl == tt_lbl:
+        cleaned = [x for x in cleaned if _canonical_adjustment_family(x) != "track_tactic_aligned"]
+    return cleaned
 
 
 def _sync_card_conviction_labels(card: dict[str, Any]) -> None:
@@ -704,10 +798,133 @@ def enforce_card_consistency(
 
     critique_passed = True
     veto_reason = str(out.get("veto_reason") or "")
-    adjustments: list[str] = list(out.get("critique_adjustments") or [])
+    adjustments: list[str] = []
+    for _init_adj in (out.get("critique_adjustments") or []):
+        _upsert_critique_adjustment(adjustments, str(_init_adj))
+    prior_families: set[str] = {_canonical_adjustment_family(a) for a in adjustments}
 
     ind = out.get("indicators") if isinstance(out.get("indicators"), Mapping) else {}
     tp = out.get("trade_plan") if isinstance(out.get("trade_plan"), Mapping) else {}
+    bar_vol_r20 = _resolve_bar_vol_ratio20(out, ind, ohlcv_df=ohlcv_df)
+    out["bar_vol_ratio20"] = round(float(bar_vol_r20), 4)
+
+    # ------------------------------------------------------------------
+    # Gate -1 (Phase 3C SSOT): Deterministic Event Calendar Minefield Gate
+    # ------------------------------------------------------------------
+    ev_gate = (
+        dict(out["event_gate"])
+        if isinstance(out.get("event_gate"), Mapping) and out["event_gate"].get("gate_action")
+        else evaluate_event_risk_gate(out, market=eff_mkt)
+    )
+    out["event_gate"] = ev_gate
+    ev_action = str(ev_gate.get("gate_action") or "PASS").upper()
+    ev_code = str(ev_gate.get("reason_code") or "").strip()
+    ev_badge = str(ev_gate.get("badge_label") or "事件窗口排雷").strip()
+    ev_reason_txt = str(ev_gate.get("reason") or "").strip()
+
+    if (not is_etf) and ev_action == "HARD_VETO":
+        critique_passed = False
+        veto_reason = (ev_code or "event_risk_hard_veto").lower()
+        _strip_leader_breakout_pod(out)
+        if ev_reason_txt:
+            _append_resistance_note(out, ev_reason_txt)
+        _append_quant_badge(
+            out,
+            key="event_risk_gate",
+            label=ev_badge,
+            tone="terra",
+            tip=ev_reason_txt or f"触发事件日历硬排雷({ev_code})",
+        )
+        if bool(ev_gate.get("lock_d_tier")):
+            out["category"] = "avoid"
+            out["category_label"] = "风险警示"
+            out["action"] = "AVOID_EXIT"
+            if "action_short" in out:
+                out["action_short"] = "风控回避"
+            out["signal_track"] = "AVOID"
+            out["signal_track_label"] = "风控回避"
+            if "event_risk_gate" not in prior_families and not out.get("event_hard_veto_capped"):
+                _apply_conviction_deduction_and_tier_cap(out, deduct_pts=35, max_tier="D", min_score=15)
+                out["event_hard_veto_capped"] = True
+            else:
+                _apply_conviction_deduction_and_tier_cap(out, deduct_pts=0, max_tier="D", min_score=15)
+        else:
+            if str(out.get("action") or "").upper() in {"BUY_NOW", "BUY_BREAKOUT"}:
+                out["action"] = "NO_BUY" if eff_mkt == "CN" else "WAIT_PULLBACK"
+            if str(out.get("category") or "").lower() == "leader":
+                out["category"] = "watch"
+                out["category_label"] = "观察等待"
+            if str(out.get("signal_track") or "").upper() == "RIGHT_SIDE_LEADER":
+                out["signal_track"] = "TURNAROUND_WATCH"
+                out["signal_track_label"] = "事件盲盒·暂缓新仓"
+            if "event_risk_gate" not in prior_families and not out.get("event_hard_veto_capped"):
+                _apply_conviction_deduction_and_tier_cap(out, deduct_pts=16, max_tier="C", min_score=25)
+                out["event_hard_veto_capped"] = True
+            else:
+                _apply_conviction_deduction_and_tier_cap(out, deduct_pts=0, max_tier="C", min_score=25)
+        if isinstance(out.get("dual_track"), dict):
+            dt_ev = dict(out["dual_track"])
+            dt_ev["track_a_eligible"] = False
+            dt_ev["track_b_eligible"] = False
+            dt_ev["assigned_track"] = out.get("signal_track") or "AVOID"
+            dt_ev["assigned_track_label"] = out.get("signal_track_label") or "风控回避"
+            out["dual_track"] = dt_ev
+        _upsert_critique_adjustment(adjustments, f"event_risk_hard_veto({ev_code or 'EVENT_VETO'})")
+    elif (not is_etf) and ev_action == "DOWNGRADE_CHASE":
+        sp_ev = out.get("strategy_pod")
+        if (
+            ev_code == "US_EARNINGS_POST_T1_NO_CHASE"
+            and isinstance(sp_ev, dict)
+            and str(sp_ev.get("pod_id") or "") == "US_PEAD_AVWAP"
+            and bool(sp_ev.get("in_buy_zone"))
+        ):
+            sp_ev_cp = dict(sp_ev)
+            sp_ev_cp["chase_allowed"] = False
+            out["strategy_pod"] = sp_ev_cp
+        else:
+            _strip_leader_breakout_pod(out)
+        if str(out.get("action") or "").upper() == "BUY_BREAKOUT":
+            out["action"] = "WAIT_PULLBACK"
+            if "action_short" in out:
+                out["action_short"] = "等回踩"
+        if str(out.get("signal_track") or "").upper() == "RIGHT_SIDE_LEADER" or str(out.get("category") or "").lower() == "leader":
+            out["signal_track"] = "PULLBACK_DIP"
+            out["signal_track_label"] = "好票回踩潜伏轨"
+            if "cn_track_label" in out:
+                out["cn_track_label"] = "好票回踩潜伏轨"
+            out["category"] = "dip"
+            out["category_label"] = "回踩低吸"
+        _rewrite_card_texts(
+            out,
+            _OVERHEAD_BREAKOUT_RE,
+            "事件窗口禁追高·回踩观察",
+            fields=("category_label", "tactical_tag", "catalyst_note", "action_plan", "why_now", "signal_track_label", "cn_track_label"),
+        )
+        ev_deduct = 8 if ev_gate.get("td_delta") in {-1, 0, 1, 2} else 6
+        already_ev_pen = bool(out.get("event_downgrade_tier_capped") or ("event_risk_gate" in prior_families))
+        if not already_ev_pen:
+            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=ev_deduct, max_tier="B")
+            out["event_downgrade_tier_capped"] = True
+        else:
+            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=0, max_tier="B")
+        if isinstance(out.get("dual_track"), dict):
+            dt_evd = dict(out["dual_track"])
+            dt_evd["track_a_eligible"] = False
+            dt_evd["assigned_track"] = "PULLBACK_DIP"
+            dt_evd["assigned_track_label"] = "好票回踩潜伏轨"
+            if not already_ev_pen and _sf(dt_evd.get("track_a_score")) is not None:
+                dt_evd["track_a_score"] = round(max(0.0, float(dt_evd["track_a_score"]) - float(ev_deduct)), 2)
+            out["dual_track"] = dt_evd
+        if ev_reason_txt:
+            _append_resistance_note(out, ev_reason_txt)
+        _append_quant_badge(
+            out,
+            key="event_risk_gate",
+            label=ev_badge,
+            tone="ochre",
+            tip=ev_reason_txt or f"临近事件窗口禁入右侧追高({ev_code})",
+        )
+        _upsert_critique_adjustment(adjustments, f"event_risk_chase_downgraded({ev_code or 'EVENT_WINDOW'})")
 
     # ------------------------------------------------------------------
     # Gate 0: Overhead Supply Ratio Veto (equities only; ETFs exempt)
@@ -734,10 +951,11 @@ def enforce_card_consistency(
         if narrow_rev_ok:
             out["signal_track"] = "PULLBACK_DIP"
             out["signal_track_label"] = "支点反弹·上方筹码密集压制"
-            adjustments.append(f"overhead_supply_bounce_guard(osr={osr_val:.2f},thrust={vol_thrust_val:.2f})")
+            _upsert_critique_adjustment(adjustments, f"overhead_supply_bounce_guard(osr={osr_val:.2f},thrust={vol_thrust_val:.2f})")
         else:
             critique_passed = False
-            veto_reason = "overhead_supply_heavy"
+            if not veto_reason:
+                veto_reason = "overhead_supply_heavy"
             if str(out.get("category") or "").lower() == "leader":
                 out["category"] = "watch"
                 out["category_label"] = "观察等待"
@@ -750,13 +968,12 @@ def enforce_card_consistency(
                 dt_cp["assigned_track"] = out.get("signal_track") or "TURNAROUND_WATCH"
                 dt_cp["assigned_track_label"] = out.get("signal_track_label") or "上方筹码密集压制·否决突破"
                 out["dual_track"] = dt_cp
-            adjustments.append(f"overhead_supply_veto(osr={osr_val:.2f},thrust={vol_thrust_val:.2f})")
+            _upsert_critique_adjustment(adjustments, f"overhead_supply_veto(osr={osr_val:.2f},thrust={vol_thrust_val:.2f})")
 
     # ------------------------------------------------------------------
     # Gate 0B: Right-Side High OSR (>=0.60) Without >=1.8x Volume Breakout
     #          Blocks Pod escape (e.g. 000100.SZ osr=0.74 + CN_FREEZE_SURVIVOR in RIGHT_SIDE_LEADER)
     # ------------------------------------------------------------------
-    bar_vol_r20 = _resolve_bar_vol_ratio20(out, ind, ohlcv_df=ohlcv_df)
     if (
         not is_etf
         and critique_passed
@@ -808,7 +1025,7 @@ def enforce_card_consistency(
                     fields=("category_label", "tactical_tag", "catalyst_note", "action_plan", "why_now", "signal_track_label", "cn_track_label"),
                 )
                 _sync_card_conviction_labels(out)
-                adjustments.append(f"high_osr_leader_downgraded(osr={osr_val:.2f},vol={bar_vol_r20:.2f})")
+                _upsert_critique_adjustment(adjustments, f"high_osr_leader_downgraded(osr={osr_val:.2f},vol={bar_vol_r20:.2f})")
             else:
                 critique_passed = False
                 if not veto_reason:
@@ -823,7 +1040,7 @@ def enforce_card_consistency(
                     dt_v["assigned_track"] = "TURNAROUND_WATCH"
                     dt_v["assigned_track_label"] = "高套牢无量·否决突破"
                     out["dual_track"] = dt_v
-                adjustments.append(f"high_osr_right_side_veto(osr={osr_val:.2f},vol={bar_vol_r20:.2f})")
+                _upsert_critique_adjustment(adjustments, f"high_osr_right_side_veto(osr={osr_val:.2f},vol={bar_vol_r20:.2f})")
 
     # ------------------------------------------------------------------
     # Rule 1: Negative Residual Momentum Forbids `leader` / "领涨龙头/主升"
@@ -876,7 +1093,7 @@ def enforce_card_consistency(
                     "反转回踩",
                     fields=("category_label", "tactical_tag", "catalyst_note", "action_plan", "why_now", "signal_track_label", "cn_track_label"),
                 )
-                adjustments.append(f"rule1_neg_resid_aligned_reversal(ir60={resid_ir60})")
+                _upsert_critique_adjustment(adjustments, f"rule1_neg_resid_aligned_reversal(ir60={resid_ir60})")
             else:
                 critique_passed = False
                 if not veto_reason:
@@ -897,7 +1114,7 @@ def enforce_card_consistency(
                     "震荡修复观察",
                     fields=("category_label", "tactical_tag", "catalyst_note", "action_plan", "why_now", "signal_track_label", "cn_track_label"),
                 )
-                adjustments.append(f"rule1_neg_resid_vetoed_leader(ir60={resid_ir60})")
+                _upsert_critique_adjustment(adjustments, f"rule1_neg_resid_vetoed_leader(ir60={resid_ir60})")
 
     # ------------------------------------------------------------------
     # Rule 2 (Dead-Angle A): Near 52W High (<15% drawdown) OR High 60D Position (>0.65)
@@ -1008,7 +1225,7 @@ def enforce_card_consistency(
                 high_repl = "高位博弈"
                 scrubbed_r2 = True
         if scrubbed_r2:
-            adjustments.append(f"rule2_high_pos_aligned({high_repl})")
+            _upsert_critique_adjustment(adjustments, f"rule2_high_pos_aligned({high_repl})")
 
     # ------------------------------------------------------------------
     # Rule 3: High Valuation / Loss Risk Forbids "高安全边际 / 低估价值底"
@@ -1023,7 +1240,7 @@ def enforce_card_consistency(
         )
         if scrubbed_r3:
             _append_resistance_note(out, "技术博弈·严守止损纪律")
-            adjustments.append("rule3_valuation_risk_aligned_tech_discipline")
+            _upsert_critique_adjustment(adjustments, "rule3_valuation_risk_aligned_tech_discipline")
 
     if (not is_etf) and _is_traditional_value_sector(out):
         val_obj = out.get("valuation") or out.get("setup_valuation") or {}
@@ -1040,7 +1257,7 @@ def enforce_card_consistency(
             fields=("valuation_tag", "catalyst_note", "action_plan", "why_now", "risk_note"),
         )
         if scrubbed_val_sec:
-            adjustments.append(f"rule3_value_sector_pe_premium_aligned({val_repl})")
+            _upsert_critique_adjustment(adjustments, f"rule3_value_sector_pe_premium_aligned({val_repl})")
 
     # ------------------------------------------------------------------
     # Dead-Angle B: >=95% Extreme Sector Crowding + High IVOL in RIGHT_SIDE_LEADER
@@ -1052,21 +1269,24 @@ def enforce_card_consistency(
         sig_trk_cur == "RIGHT_SIDE_LEADER"
         or str(out.get("category") or "").strip().lower() == "leader"
     )
+    already_crowd_pen = bool(out.get("crowded_high_ivol_penalized") or ("crowded_high_ivol" in prior_families))
     if (
         not is_etf
         and crowd_pct is not None
         and crowd_pct >= EXTREME_CROWDING_PCT_THRESHOLD
         and high_ivol
         and in_right_leader
-        and not any(str(a).startswith("crowded_high_ivol_leader_penalty") for a in adjustments)
     ):
-        _apply_conviction_deduction_and_tier_cap(out, deduct_pts=10, max_tier="B")
-        out["crowded_high_ivol_penalized"] = True
-        if isinstance(out.get("dual_track"), dict):
-            dt_cr = dict(out["dual_track"])
-            if _sf(dt_cr.get("track_a_score")) is not None:
-                dt_cr["track_a_score"] = round(max(0.0, float(dt_cr["track_a_score"]) - 18.0), 2)
-            out["dual_track"] = dt_cr
+        if not already_crowd_pen:
+            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=10, max_tier="B")
+            out["crowded_high_ivol_penalized"] = True
+            if isinstance(out.get("dual_track"), dict):
+                dt_cr = dict(out["dual_track"])
+                if _sf(dt_cr.get("track_a_score")) is not None:
+                    dt_cr["track_a_score"] = round(max(0.0, float(dt_cr["track_a_score"]) - 18.0), 2)
+                out["dual_track"] = dt_cr
+        else:
+            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=0, max_tier="B")
         if str(out.get("action") or "").upper() == "BUY_BREAKOUT":
             out["action"] = "WAIT_PULLBACK"
             if "action_short" in out:
@@ -1075,32 +1295,32 @@ def enforce_card_consistency(
             out,
             f"板块拥挤度达 {crowd_pct:.0f}% 分位且叠加高IVOL警戒(前10%)，严禁右侧追高，已扣分压降顺位",
         )
-        adjustments.append(f"crowded_high_ivol_leader_penalty(crowd={crowd_pct:.0f}%,deduct=10)")
+        _upsert_critique_adjustment(adjustments, f"crowded_high_ivol_leader_penalty(crowd={crowd_pct:.0f}%,deduct=10)")
 
     # ------------------------------------------------------------------
     # Dead-Angle C (All-Track Hard Rule): Unconditional High OSR (>=0.60)
     #   - Deducts 8~12 pts and hard-locks tier <= B across ALL tracks & ALL Pods
     # ------------------------------------------------------------------
+    already_osr_pen = bool(out.get("high_osr_tier_capped") or ("high_osr_penalty" in prior_families))
     if (
         not is_etf
         and osr_val >= PULLBACK_HIGH_OSR_THRESHOLD
         and critique_passed
-        and not any(
-            str(a).startswith("pullback_high_osr_penalty") or str(a).startswith("high_osr_penalty")
-            for a in adjustments
-        )
     ):
         osr_deduct = 12 if osr_val >= 0.85 else (10 if osr_val >= 0.78 else 8)
-        _apply_conviction_deduction_and_tier_cap(out, deduct_pts=osr_deduct, max_tier="B")
-        out["high_osr_tier_capped"] = True
-        if isinstance(out.get("dual_track"), dict):
-            dt_osr = dict(out["dual_track"])
-            if _sf(dt_osr.get("track_a_score")) is not None:
-                dt_osr["track_a_score"] = round(max(0.0, float(dt_osr["track_a_score"]) - float(osr_deduct)), 2)
-            if _sf(dt_osr.get("track_b_score")) is not None and not dt_osr.get("osr_tb_penalized"):
-                dt_osr["track_b_score"] = round(max(0.0, float(dt_osr["track_b_score"]) - float(osr_deduct)), 2)
-                dt_osr["osr_tb_penalized"] = True
-            out["dual_track"] = dt_osr
+        if not already_osr_pen:
+            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=osr_deduct, max_tier="B")
+            out["high_osr_tier_capped"] = True
+            if isinstance(out.get("dual_track"), dict):
+                dt_osr = dict(out["dual_track"])
+                if _sf(dt_osr.get("track_a_score")) is not None:
+                    dt_osr["track_a_score"] = round(max(0.0, float(dt_osr["track_a_score"]) - float(osr_deduct)), 2)
+                if _sf(dt_osr.get("track_b_score")) is not None and not dt_osr.get("osr_tb_penalized"):
+                    dt_osr["track_b_score"] = round(max(0.0, float(dt_osr["track_b_score"]) - float(osr_deduct)), 2)
+                    dt_osr["osr_tb_penalized"] = True
+                out["dual_track"] = dt_osr
+        else:
+            _apply_conviction_deduction_and_tier_cap(out, deduct_pts=0, max_tier="B")
         _append_resistance_note(
             out,
             f"上方密集套牢区（OSR {osr_val:.2f}），仅限快进快出博反抽（评级硬锁B级上限）",
@@ -1112,7 +1332,7 @@ def enforce_card_consistency(
             tone="ochre",
             tip=f"上方密集套牢区（OSR {osr_val:.2f} >= 0.60），无条件扣减 {osr_deduct} 分并硬锁 <=B 级上限",
         )
-        adjustments.append(f"pullback_high_osr_penalty(osr={osr_val:.2f},deduct={osr_deduct})")
+        _upsert_critique_adjustment(adjustments, f"pullback_high_osr_penalty(osr={osr_val:.2f},deduct={osr_deduct})")
 
     # ------------------------------------------------------------------
     # Bidirectional Track-Tactic Alignment & Phase 3B Pod Label Passthrough
@@ -1174,7 +1394,7 @@ def enforce_card_consistency(
             out["tactic"] = leader_target_lbl
             out["tactical_tag"] = leader_target_lbl
             if misaligned_now:
-                adjustments.append(f"track_tactic_aligned({leader_target_lbl})")
+                _upsert_critique_adjustment(adjustments, f"track_tactic_aligned({leader_target_lbl})")
         elif not is_etf and critique_passed and final_trk == "PULLBACK_DIP":
             pb_lbl = "强势回踩" if is_high_pos else "回踩低吸"
             cur_cat_p = str(out.get("category") or "").strip().lower()
@@ -1199,7 +1419,7 @@ def enforce_card_consistency(
                     if cur_tv:
                         pb_aligned = True
             if pb_aligned:
-                adjustments.append(f"track_tactic_aligned({out.get('category_label') or pb_lbl})")
+                _upsert_critique_adjustment(adjustments, f"track_tactic_aligned({out.get('category_label') or pb_lbl})")
         else:
             base_lbl = str(out.get("tactical_tag") or out.get("tactic") or out.get("category_label") or "").strip()
             if base_lbl:
@@ -1210,11 +1430,16 @@ def enforce_card_consistency(
         _sync_card_conviction_labels(out)
     if pct_from_52w_high is not None:
         out["pct_from_52w_high"] = round(float(pct_from_52w_high), 4)
+    if ma20_ext is not None:
+        out["ma20_ext"] = round(float(ma20_ext), 4)
     out["critique_passed"] = bool(critique_passed)
     out["osr"] = round(float(osr_val), 4)
     out["osr_vol_thrust"] = round(float(vol_thrust_val), 4)
     out["overhead_supply_veto"] = bool((not is_etf) and overhead_veto)
-    out["critique_adjustments"] = list(dict.fromkeys(adjustments))
+    out["critique_adjustments"] = _finalize_critique_adjustments(
+        adjustments,
+        final_track=str(out.get("signal_track") or ""),
+    )
     out["veto_reason"] = veto_reason
     return out
 
