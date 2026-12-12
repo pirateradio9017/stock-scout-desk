@@ -729,6 +729,7 @@ def test_core_pipeline_modules_wired_in_production() -> None:
             "get_cached_cn_l0_thermometer",
         ),
         "backend/holding_lifecycle.py": (
+            "classify_asset_track",
             "normalize_intraday_bar_volume_for_eval",
             "is_cn_spot_limit_down_locked",
             "evaluate_holding_lifecycle_state",
@@ -752,10 +753,17 @@ def test_core_pipeline_modules_wired_in_production() -> None:
         "backend/strategy_pods.py": (
             "compute_sector_rrg_snapshot",
             "build_sector_rrg_map_from_frames",
+            "eval_etf_momentum",
             "evaluate_and_attach_pod_contract",
             "evaluate_symbol_pods",
             "route_orthogonal_pods",
             "adapt_to_scout_ssot_payload",
+        ),
+        "backend/self_critique_gate.py": (
+            "compute_overhead_supply_ratio",
+            "compute_overhead_supply_metrics",
+            "enforce_card_consistency",
+            "apply_self_critique_gate",
         ),
         "backend/pick_ledger.py": (
             "record_daily_picks_to_ledger",

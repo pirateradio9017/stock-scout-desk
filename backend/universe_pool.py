@@ -40,6 +40,7 @@ from backend.decision_plan import (
     TZ_ET,
     classify_cn_board_regime,
 )
+from backend.holding_lifecycle import classify_asset_track
 from backend.taxonomy import normalize_symbol_cluster
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -226,8 +227,8 @@ def compute_liquidity_visibility_metrics(
         if not sym:
             continue
         name = str(rec.get("name") or sym)
-        asset_class = str(rec.get("asset_class") or "equity").lower()
-        is_etf = asset_class == "etf" or (mkt == "CN" and sym.startswith(("51", "56", "58", "15", "16"))) or (mkt == "US" and sym in US_CORE_ETFS)
+        track_info = classify_asset_track(sym, mkt, rec)
+        is_etf = bool(track_info["is_etf"])
         df = (frames or {}).get(sym)
         sp = (spot_map or {}).get(sym) or {}
         em = (em_snapshot_map or {}).get(sym) or {}
@@ -289,6 +290,8 @@ def compute_liquidity_visibility_metrics(
             "market": mkt,
             "asset_class": "etf" if is_etf else "equity",
             "is_etf": is_etf,
+            "is_intraday_t0": bool(track_info["is_intraday_t0"]),
+            "etf_settlement_label": str(track_info["etf_settlement_label"]),
             "is_core": is_core,
             "is_watchlist": is_watchlist,
             "is_st_or_delisted": is_st,

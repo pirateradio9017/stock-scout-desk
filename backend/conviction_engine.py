@@ -35,6 +35,7 @@ from backend.decision_plan import (
     round_market_shares,
     sanitize_intraday_tail_copy,
 )
+from backend.holding_lifecycle import classify_asset_track
 from backend.hrp_allocator import compute_hrp_portfolio_weights
 from backend.session_rotation import (
     HIGH_VOL_SPECULATIVE_SYMBOLS,
@@ -804,7 +805,8 @@ def build_setup_valuation(
 ) -> dict[str, Any]:
     """Build unified US/CN SetupValuation record with forward/dynamic PE, historical/sector discount & PIT quality."""
     mkt = market.upper()
-    asset_class = item.get("asset_class", "equity")
+    track_info = classify_asset_track(str(item.get("symbol") or ""), mkt, item)
+    asset_class = str(track_info["asset_class"])
     fund = item.get("fundamentals") or {}
     f_metrics = fund.get("metrics") or {}
     ind = item.get("indicators") or {}
@@ -1046,7 +1048,8 @@ def classify_setup_category(
 ) -> tuple[SetupCategory, str]:
     """Classify stock into Trading-Desk tactical archetype: leader / dip / ignition / hedge / watch / avoid."""
     sym = item["symbol"].upper()
-    asset_class = item.get("asset_class", "equity")
+    track_info = classify_asset_track(sym, str(item.get("market") or ""), item)
+    asset_class = str(track_info["asset_class"])
     cluster = item.get("cluster", "")
     veto = item.get("veto") or {}
     ind = item.get("indicators") or {}
@@ -1094,7 +1097,7 @@ def classify_setup_category(
     if stage_code == "STAGE_4_DOWNTREND" and smc_struct in {"BEAR_BOS", "BEAR_LH_LL"} and not ind.get("liquidity_sweep_bull"):
         return "avoid", "处于四阶段下跌通道且呈空头破位结构，上方套牢盘沉重，规避反弹陷阱。"
 
-    if q_grade == "D" and stage_code in {"STAGE_3_TOP", "STAGE_4_DOWNTREND"}:
+    if asset_class != "etf" and q_grade == "D" and stage_code in {"STAGE_3_TOP", "STAGE_4_DOWNTREND"}:
         return "avoid", "财报基本面为 D 级且趋势走弱，缺乏盈利安全垫保护。"
 
     # 2. Defensive Hedge Tools (true macro-defensive ETFs + bond-proxy utilities/staples/banks/dividends ONLY;
@@ -1261,7 +1264,9 @@ def build_valuation_tag_and_score(
     llm_val_tag: str = "",
 ) -> tuple[str, int]:
     """Build Trading-Desk grounded valuation cushion tag + 0-95 score strictly from structured facts."""
-    asset_class = item.get("asset_class", "equity")
+    track_info = classify_asset_track(str(item.get("symbol") or ""), market, item)
+    asset_class = str(track_info["asset_class"])
+    etf_settle_lbl = str(track_info["etf_settlement_label"] or ("T+0回转" if track_info["is_intraday_t0"] else "行业/宽基ETF"))
     veto = item.get("veto") or {}
     ext_q = ext_quote or {}
     ext_chg = _sf(ext_q.get("chg_pct")) if ext_q.get("available") else None
@@ -1287,10 +1292,15 @@ def build_valuation_tag_and_score(
     if asset_class == "etf":
         if item.get("leveraged"):
             return "高波动杠杆工具 (存在日内再平衡损耗 · 仅限短线)", 45
+        etf_pod = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
+        if etf_pod.get("pod_id") == "etf_momentum" and _sf(etf_pod.get("pod_score")) is not None:
+            score = max(64, min(90, int(round(float(etf_pod["pod_score"])))))
+            tag_prefix = "底仓防御对冲锚" if category == "hedge" else "ETF动量轮动轨"
+            return f"{tag_prefix} ({item['name']} · {etf_settle_lbl} · 免单票估值/财报雷)", score
         f_score = int(round(float((item.get("fundamentals") or {}).get("score") or 70.0)))
-        score = max(62, min(86, f_score + (6 if category == "hedge" else 2)))
-        tag_prefix = "底仓防御对冲锚" if category == "hedge" else "行业/宽基趋势配置锚"
-        return f"{tag_prefix} ({item['name']} · 无单票财报雷)", score
+        score = max(64, min(88, f_score + (6 if category == "hedge" else 4)))
+        tag_prefix = "底仓防御对冲锚" if category == "hedge" else "ETF动量配置轨"
+        return f"{tag_prefix} ({item['name']} · {etf_settle_lbl} · 免单票估值/财报雷)", score
 
     if pe is not None and pe <= 0:
         pe = None
@@ -1812,7 +1822,9 @@ def compute_five_pillar_conviction(
     now_dt: datetime | None = None,
 ) -> tuple[int, ConvictionTier, str, dict[str, Any]]:
     """Compute transparent 0-100 Trading-Desk Five-Pillar Conviction Score + A/B/C/D hard gates & hard caps."""
-    asset_class = item.get("asset_class", "equity")
+    track_info = classify_asset_track(str(item.get("symbol") or ""), market, item)
+    asset_class = str(track_info["asset_class"])
+    is_etf_track = bool(track_info["is_etf"])
     ind = item.get("indicators") or {}
     veto = item.get("veto") or {}
     vp = item.get("volume_profile") or {}
@@ -2008,8 +2020,14 @@ def compute_five_pillar_conviction(
     if net_m_v is None:
         net_m_v = _sf(f_metrics.get("net_margin_pct"))
 
-    if asset_class == "etf":
-        p4_val = 16 if (is_cn and category == "hedge" and macro_budget_pct <= 45) else (15 if (category == "hedge" and macro_budget_pct <= 60) else 13)
+    if is_etf_track:
+        # Physical ETF split: exempt from single-stock PE/PB penalties & earnings-loss vetoes.
+        etf_pod_c = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
+        if etf_pod_c.get("pod_id") == "etf_momentum" and _sf(etf_pod_c.get("pod_score")) is not None:
+            etf_sc = float(etf_pod_c["pod_score"])
+            p4_val = max(13, min(19, int(round(12.0 + (etf_sc / 100.0) * 7.0))))
+        else:
+            p4_val = 16 if (is_cn and category == "hedge" and macro_budget_pct <= 45) else (15 if (category == "hedge" and macro_budget_pct <= 60) else 14)
         val_safety_pts = p4_val
     elif is_cn:
         val_pts = 4
@@ -2103,21 +2121,21 @@ def compute_five_pillar_conviction(
     ov_raw = _sf(vp.get("overhead_supply_pct"))
     if ov_raw is None:
         ov_raw = _sf(item.get("overhead_supply_pct"))
-    ov_pct = (ov_raw * 100.0 if (ov_raw is not None and ov_raw <= 1.0) else ov_raw) if ov_raw is not None else 35.0
+    ov_pct = 0.0 if is_etf_track else ((ov_raw * 100.0 if (ov_raw is not None and ov_raw <= 1.0) else ov_raw) if ov_raw is not None else 35.0)
 
     px = _sf(tp.get("price"))
     st_px = _sf(tp.get("stop_loss"))
     t1_px = _sf(tp.get("target_1"))
-    is_etf_f = str(asset_class or "equity").lower() == "etf"
+    is_etf_f = is_etf_track
     net_rr_t1: float | None = None
     if px is not None and st_px is not None and t1_px is not None and px > st_px > 0 and t1_px > px:
         net_rr_t1 = compute_net_reward_risk_detail(market, px, st_px, t1_px, is_etf=is_etf_f).get("net_rr")
     elif px is not None and st_px is not None and t1_px is not None and t1_px <= px and px > st_px > 0:
         net_rr_t1 = 0.0
 
-    # Resistance-aware effective_rr: heavy overhang (>=50%) MUST weight T1 heavily (70% T1 + 30% T2)
+    # Resistance-aware effective_rr: heavy overhang (>=50%) MUST weight T1 heavily (equities only; ETFs exempt)
     eff_rr_score = net_rr
-    if net_rr is not None and ov_pct >= 50.0 and net_rr_t1 is not None:
+    if (not is_etf_track) and net_rr is not None and ov_pct >= 50.0 and net_rr_t1 is not None:
         eff_rr_score = round(0.7 * max(0.0, float(net_rr_t1)) + 0.3 * max(0.0, float(net_rr)), 2)
 
     rr_pts = 0 if eff_rr_score is None else 1

@@ -77,11 +77,16 @@ from backend.cn_l0_snapshot import (  # noqa: E402
     get_cached_cn_l0_thermometer,
 )
 from backend.holding_lifecycle import (  # noqa: E402
+    classify_asset_track,
     evaluate_holding_lifecycle_state,
     evaluate_main_board_intraday_breaker,
     is_cn_spot_limit_down_locked,
     normalize_intraday_bar_volume_for_eval,
     overlay_persisted_lifecycle_on_snapshot,
+)
+from backend.self_critique_gate import (  # noqa: E402
+    apply_self_critique_gate,
+    compute_overhead_supply_metrics,
 )
 from backend.strategy_pods import (  # noqa: E402
     adapt_to_scout_ssot_payload,
@@ -737,7 +742,21 @@ def _build_quant_signals_and_badges(
 
     badges: list[dict[str, str]] = []
     mkt_u = str(market).upper()
-    is_etf = str(item.get("asset_class") or "equity").lower() == "etf"
+    track_info = classify_asset_track(str(item.get("symbol") or ""), mkt_u, item)
+    is_etf = bool(track_info["is_etf"])
+    if is_etf:
+        is_t0_etf = bool(track_info["is_intraday_t0"])
+        settle_lbl = str(track_info["etf_settlement_label"] or ("T+0回转" if is_t0_etf else "行业/宽基ETF"))
+        badges.append({
+            "key": "etf_settlement",
+            "label": f"ETF·{settle_lbl}" if is_t0_etf else settle_lbl,
+            "tone": "sage" if is_t0_etf else "slate",
+            "tip": (
+                "具备真实日内 T+0 回转交收属性（美股ETF或A股跨境QDII/债券/黄金商品ETF）"
+                if is_t0_etf
+                else "A股股票型ETF（按交易所真实规则为 T+1 交收，免除单票估值/财报与套牢盘惩罚）"
+            ),
+        })
 
     if qs.get("donchian_break55"):
         badges.append({
@@ -931,6 +950,7 @@ def _enrich_pick_item(
     cn_event_map: dict[str, dict[str, Any]] | None = None,
     cn_event_audit_required: bool = False,
     now_dt: datetime | None = None,
+    ohlcv_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     cur = "$" if market == "US" else "¥"
     tp = item["trade_plan"]
@@ -979,7 +999,18 @@ def _enrich_pick_item(
 
     sym_u = item["symbol"].upper()
     cn_ev_risk = (cn_event_map or {}).get(sym_u) if market == "CN" else None
-    is_equity_item = str(item.get("asset_class") or "equity").lower() != "etf"
+    track_info = classify_asset_track(sym_u, market, item)
+    is_etf_flag = bool(track_info["is_etf"])
+    is_equity_item = not is_etf_flag
+    if item.get("asset_class") != track_info["asset_class"]:
+        item = {
+            **item,
+            "asset_class": track_info["asset_class"],
+            "asset_track": track_info["asset_track"],
+            "is_etf": is_etf_flag,
+            "is_intraday_t0": track_info["is_intraday_t0"],
+            "etf_settlement_label": track_info["etf_settlement_label"],
+        }
     if market == "CN":
         if cn_ev_risk is not None:
             item = {**item, "cn_event_risk": cn_ev_risk, "cn_event_audit_pending": False}
@@ -1008,10 +1039,9 @@ def _enrich_pick_item(
         ext_quote=ext_q,
         ext_guard=ext_g,
     )
-    is_etf_flag = str(item.get("asset_class") or "equity").lower() == "etf"
     px_now = float(tp.get("price") or 0.0)
     buy_mid_now = 0.5 * (float(tp.get("ideal_buy_low") or px_now) + float(tp.get("ideal_buy_high") or px_now))
-    ov_pct_val = round((vp.get("overhead_supply_pct") or 0.0) * 100.0, 1)
+    ov_pct_val = 0.0 if is_etf_flag else round((vp.get("overhead_supply_pct") or 0.0) * 100.0, 1)
     rr_pack = compute_resistance_aware_rr(
         market,
         current_price=px_now,
@@ -1202,17 +1232,17 @@ def _enrich_pick_item(
         asset_class=str(item.get("asset_class") or "equity"),
     )
 
-    ov_pct = round((vp.get("overhead_supply_pct") or 0.0) * 100.0)
+    ov_pct = 0 if is_etf_flag else round((vp.get("overhead_supply_pct") or 0.0) * 100.0)
     # Phase 4.6 Risk-Field Separation:
     # - `invalidation_rule` / `risk_guard` MUST ONLY output the sole quantitative stop-loss exit condition.
-    # - Overhead supply ("上方近90日套牢筹码偏重") and risk notices belong in `core_resistance_notes`.
+    # - Overhead supply ("上方近90日套牢筹码偏重") and risk notices belong in `core_resistance_notes` (equities only).
     stop_anchor_lbl = str(tp.get("stop_loss_anchor_label") or tp.get("support_1_label") or "日线结构止损")
     invalidation_rule = str(
         item.get("invalidation_rule")
         or f"日线收盘有效跌破止损位 {cur}{tp['stop_loss']} ({stop_anchor_lbl}) 则无条件止损离场"
     )
     core_resistance_notes: list[str] = []
-    if ov_pct >= 45:
+    if (not is_etf_flag) and ov_pct >= 45:
         core_resistance_notes.append(f"上方近90日套牢筹码偏重({ov_pct}%)")
     if rr_missing_reason:
         core_resistance_notes.append(rr_missing_reason)
@@ -1301,11 +1331,15 @@ def _enrich_pick_item(
         base_weakest = sanitize_intraday_tail_copy(base_weakest, market, now_dt=now_dt)
         conv_label = sanitize_intraday_tail_copy(conv_label, market, now_dt=now_dt)
 
-    return {
+    enriched_card = {
         "symbol": item["symbol"],
         "name": item["name"],
         "market": market,
-        "asset_class": item.get("asset_class", "equity"),
+        "asset_class": track_info["asset_class"],
+        "asset_track": track_info["asset_track"],
+        "is_etf": is_etf_flag,
+        "is_intraday_t0": bool(track_info["is_intraday_t0"]),
+        "etf_settlement_label": str(track_info["etf_settlement_label"]),
         "cluster": item.get("cluster", ""),
         "mainline": ml_id,
         "mainline_title": ml_full_title,
@@ -1430,6 +1464,8 @@ def _enrich_pick_item(
         "veto_ice": bool(item.get("veto", {}).get("ice_veto", False)),
         "veto_reasons": [_clean_text(r) for r in item.get("veto", {}).get("ice_reasons", [])],
         "strategy_pod": item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else None,
+        "osr": item.get("osr"),
+        "osr_vol_thrust": item.get("osr_vol_thrust"),
         "quant_signals": quant_signals,
         "quant_badges": quant_badges,
         "sizing": sizing,
@@ -1444,6 +1480,7 @@ def _enrich_pick_item(
             "execution": execution,
         },
     }
+    return apply_self_critique_gate(enriched_card, ohlcv_df=ohlcv_df, market=market)
 
 
 def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, int, float, float, float, float, str]:
@@ -1611,16 +1648,20 @@ def _route_production_dual_track_portfolio(
             continue
         if cand.get("category") == "avoid" or cand.get("conviction_tier") == "D":
             continue
+        if cand.get("critique_passed") is False:
+            continue
         if cand.get("leveraged", False) or (cand.get("veto") or {}).get("blacklist_veto") or cand.get("veto_ice"):
             continue
         sym_cu = str(cand.get("symbol") or "").upper()
         # Keep non-hedge broad/sector ETFs on dedicated `etf_top_picks` board; main `top_picks` holds equities + defensive hedges
-        is_etf_cand = str(cand.get("asset_class") or "equity").lower() == "etf"
+        track_c = classify_asset_track(sym_cu, mkt_u, cand)
+        is_etf_cand = bool(track_c["is_etf"])
         is_def_etf = bool(
             is_etf_cand
             and (
                 cand.get("category") == "hedge"
                 or cand.get("signal_track") == "DEFENSIVE_HEDGE"
+                or bool(track_c["is_hedge_etf"])
                 or sym_cu in _DEFENSIVE_HEDGE_ETFS
             )
         )
@@ -1673,6 +1714,7 @@ def _route_production_dual_track_portfolio(
         market=mkt_u,
         regime_result=reg_res,
         max_picks=max_picks,
+        max_etf_seats=2,
     )
 
     synced_picks: list[dict[str, Any]] = []
@@ -1838,6 +1880,18 @@ def _apply_pre_shortlist_regime_and_dual_track(
             if pool_sz >= 40:
                 ev["full_universe_rs_pct_rank"] = rk_val
 
+        track_pre = classify_asset_track(su, mkt_u, ev)
+        ev["asset_class"] = track_pre["asset_class"]
+        ev["asset_track"] = track_pre["asset_track"]
+        ev["is_etf"] = bool(track_pre["is_etf"])
+        ev["is_intraday_t0"] = bool(track_pre["is_intraday_t0"])
+        ev["etf_settlement_label"] = str(track_pre["etf_settlement_label"])
+
+        osr_pre = compute_overhead_supply_metrics(frames_d.get(su), is_etf=bool(track_pre["is_etf"]))
+        ev["osr"] = osr_pre["osr"]
+        ev["osr_vol_thrust"] = osr_pre["vol_thrust"]
+        ev["overhead_supply_veto"] = bool(osr_pre["overhead_veto"])
+
         dt_pre = evaluate_dual_track_profile(
             ev,
             market=mkt_u,
@@ -1854,7 +1908,15 @@ def _apply_pre_shortlist_regime_and_dual_track(
             frames_d.get(su),
             market=mkt_u,
             sentiment_crowded=cn_sentiment_crowded,
+            benchmark_df=frames_d.get(bench_sym_rrg),
         )
+        if pod_hit is not None and ev.get("overhead_supply_veto") and pod_hit.track == "OFFENSIVE":
+            ev.pop("strategy_pod", None)
+            qs_pre = ev.get("quant_signals")
+            if isinstance(qs_pre, dict):
+                for _pk_rm in ("pod_id", "pod_ids", "tactical_tag", "pod_in_buy_zone"):
+                    qs_pre.pop(_pk_rm, None)
+            pod_hit = None
         if pod_hit is not None:
             pod_meta_map[su] = build_symbol_meta_from_eval_item(ev, mkt_u)
             pod_signals_pool.append(pod_hit)
@@ -1862,9 +1924,14 @@ def _apply_pre_shortlist_regime_and_dual_track(
             ev["rank_score"] = round(min(99.5, float(ev["rank_score"]) + pod_boost), 2)
 
         veto_e = ev.get("veto") if isinstance(ev.get("veto"), dict) else {}
-        is_eq = str(ev.get("asset_class") or "equity").lower() == "equity"
+        is_eq = not bool(track_pre["is_etf"])
         if is_eq and not ev.get("leveraged", False) and not veto_e.get("blacklist_veto") and not veto_e.get("ice_veto"):
-            if dt_pre.get("track_a_eligible") and not dt_pre.get("exceeds_chase_redline") and not dt_pre.get("turnaround_watch_only"):
+            if (
+                not ev.get("overhead_supply_veto")
+                and dt_pre.get("track_a_eligible")
+                and not dt_pre.get("exceeds_chase_redline")
+                and not dt_pre.get("turnaround_watch_only")
+            ):
                 track_a_cands.append(ev)
             elif dt_pre.get("track_b_eligible") and not dt_pre.get("turnaround_watch_only"):
                 track_b_cands.append(ev)
@@ -1876,6 +1943,7 @@ def _apply_pre_shortlist_regime_and_dual_track(
         "US" if mkt_u == "US" else "CN",
         eff_pod_reg,  # type: ignore[arg-type]
         sentiment_crowded=cn_sentiment_crowded,
+        max_etf_seats=2,
     )
     raw["orthogonal_pod_routing"] = adapt_to_scout_ssot_payload(pod_routing_rep)
 
@@ -4095,6 +4163,7 @@ def _run_daily_picks_locked(
                             df_e,
                             market="CN",
                             sentiment_crowded=stale_crowded,
+                            benchmark_df=b_eval,
                         )
                         if pod_re is not None:
                             re_eval["rank_score"] = round(min(99.5, float(re_eval["rank_score"]) + (5.5 if len(pod_re.pod_ids) > 1 else 3.2)), 2)
@@ -4234,6 +4303,7 @@ def _run_daily_picks_locked(
                 session_rotation=session_rotation,
                 cn_flow_map=cn_flow_map,
                 cn_event_map=cn_event_map,
+                ohlcv_df=frames.get(it["symbol"]),
             )
 
         cn_dual_meta: dict[str, Any] = {}
@@ -4338,6 +4408,7 @@ def _run_daily_picks_locked(
                             session_rotation=session_rotation,
                             cn_flow_map=cn_flow_map,
                             cn_event_map=cn_event_map,
+                            ohlcv_df=frames.get(d_sym),
                         )
                 prelim_picks, prelim_avoids, cn_dual_meta = _route_production_dual_track_portfolio(
                     list(prelim_map.values()),
@@ -4443,6 +4514,7 @@ def _run_daily_picks_locked(
                 session_rotation=session_rotation,
                 cn_flow_map=cn_flow_map,
                 cn_event_map=cn_event_map,
+                ohlcv_df=frames.get(sym),
             )
 
         incumbent_tracking: list[dict[str, Any]] = []
@@ -4988,6 +5060,7 @@ def _run_cn_fast_radar_v2(
                 df_s,
                 market="CN",
                 sentiment_crowded=radar_crowded,
+                benchmark_df=eff_bench,
             )
             if pod_rd is not None:
                 res["rank_score"] = round(min(99.5, float(res["rank_score"]) + (5.5 if len(pod_rd.pod_ids) > 1 else 3.2)), 2)
@@ -5060,10 +5133,12 @@ def _run_cn_fast_radar_v2(
             cn_flow_map=cn_flow_map,
             cn_event_map=cn_event_map,
             cn_event_audit_required=cn_event_audit_req,
+            ohlcv_df=cache.get_overlaid_frame(it["symbol"], spot_map),
         )
         if (
             en.get("conviction_tier") in ("A", "B")
             and en.get("category") != "avoid"
+            and en.get("critique_passed") is not False
             and not en.get("leveraged", False)
             and not en.get("veto_ice", False)
             and not is_sharp_drop_gated(en)
@@ -5230,6 +5305,14 @@ def _run_us_fast_radar_v2(
             )
             res["is_watchlist"] = sym in wl_us_syms
             res["rank_score"] = compute_pick_rank_score(res)
+            pod_us_rd = evaluate_and_attach_pod_contract(
+                res,
+                df_s,
+                market="US",
+                benchmark_df=bench_eval,
+            )
+            if pod_us_rd is not None:
+                res["rank_score"] = round(min(99.5, float(res["rank_score"]) + (5.5 if len(pod_us_rd.pod_ids) > 1 else 3.2)), 2)
             return res
         except Exception:
             return None
@@ -5299,10 +5382,12 @@ def _run_us_fast_radar_v2(
             session_rotation=session_rotation,
             cn_flow_map={},
             cn_event_map={},
+            ohlcv_df=cache.get_overlaid_frame(it["symbol"], spot_map, now_et=now_et),
         )
         if (
             en.get("conviction_tier") in ("A", "B")
             and en.get("category") != "avoid"
+            and en.get("critique_passed") is not False
             and not en.get("leveraged", False)
             and not en.get("veto_ice", False)
             and not is_sharp_drop_gated(en)
@@ -5546,10 +5631,12 @@ def _run_intraday_radar_scan_locked(
                 session_rotation=session_rotation,
                 cn_flow_map=cn_flow_map,
                 cn_event_map=cn_event_map,
+                ohlcv_df=frames.get(it["symbol"]),
             )
             if (
                 en.get("conviction_tier") in ("A", "B")
                 and en.get("category") != "avoid"
+                and en.get("critique_passed") is not False
                 and not en.get("leveraged", False)
                 and not en.get("veto_ice", False)
                 and not is_sharp_drop_gated(en)

@@ -35,6 +35,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from backend.holding_lifecycle import classify_asset_track
+
 TZ_CN = timezone(timedelta(hours=8))
 TZ_ET = ZoneInfo("America/New_York")
 
@@ -87,9 +89,10 @@ def classify_cn_board_regime(
     mkt = str(market or "CN").strip().upper()
     sym_u = str(symbol or "").strip().upper()
     ac = str(asset_class or "equity").strip().lower()
+    track_info = classify_asset_track(sym_u, mkt, {"asset_class": ac})
 
     if mkt != "CN":
-        is_etf_u = ac == "etf"
+        is_etf_u = bool(track_info["is_etf"])
         return {
             "board_regime": "US_ETF" if is_etf_u else "US",
             "sub_board": "US_ETF" if is_etf_u else "US_EQUITY",
@@ -106,11 +109,13 @@ def classify_cn_board_regime(
             "is_star": False,
             "is_bse": False,
             "is_etf": is_etf_u,
+            "is_intraday_t0": bool(track_info["is_intraday_t0"]),
+            "etf_settlement_label": str(track_info["etf_settlement_label"]),
         }
 
-    is_etf_cn = ac == "etf" or sym_u.startswith(("51", "15", "56", "58", "16"))
+    is_etf_cn = bool(track_info["is_etf"])
     if is_etf_cn:
-        lim = 20 if sym_u.startswith(("588", "159915")) else 10
+        lim = 20 if str(track_info["bare_symbol"]).startswith(("588", "589", "159915", "159949")) else 10
         return {
             "board_regime": "CN_ETF",
             "sub_board": "CN_ETF",
@@ -127,6 +132,8 @@ def classify_cn_board_regime(
             "is_star": False,
             "is_bse": False,
             "is_etf": True,
+            "is_intraday_t0": bool(track_info["is_intraday_t0"]),
+            "etf_settlement_label": str(track_info["etf_settlement_label"]),
         }
 
     if sym_u.startswith(("688", "689")):
@@ -777,12 +784,12 @@ def apply_five_pillar_hard_caps(
             p4 = min(p4, 9)
         out["valuation_quality"] = p4
 
-    # Pillar 2: Trend Alpha (0..25) Hard Cap
+    # Pillar 2: Trend Alpha (0..25) Hard Cap (ETFs exempt from single-stock trapped-chip cap)
     p2 = int(out.get("trend_alpha") or 0)
     weak_trend_cap = bool(
         (ret_60d_pct is not None and ret_60d_pct < 0.0)
         or (dist_52w_high_pct is not None and dist_52w_high_pct < -40.0)
-        or (str(stage_code or "") == "STAGE_1_BASE" and overhang_90d_pct >= 50.0)
+        or (is_eq and str(stage_code or "") == "STAGE_1_BASE" and overhang_90d_pct >= 50.0)
     )
     if weak_trend_cap:
         if p2 > 15:
@@ -1033,8 +1040,9 @@ def build_decision_plan(
     else:
         invalidation_rule = f"日线收盘有效跌破止损位 {fmt_p(sl_px)} ({anchor_clean}) 则无条件止损离场（STP LMT / GTC）"
 
+    is_etf_dp = bool(classify_asset_track(symbol, mkt, {"asset_class": asset_class})["is_etf"])
     resistance_notes: list[str] = []
-    if overhang_90d_pct >= 45.0:
+    if (not is_etf_dp) and overhang_90d_pct >= 45.0:
         resistance_notes.append(f"上方近90日套牢筹码偏重({overhang_90d_pct:.0f}%)")
     for note in (extra_resistance_notes or []):
         clean_n = sanitize_intraday_tail_copy(str(note or "").strip(), mkt, now_dt=now_dt)

@@ -34,13 +34,132 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = APP_ROOT / "data"
 TZ_CN = timezone(timedelta(hours=8))
 TZ_ET = ZoneInfo("America/New_York")
+
+# ---------------------------------------------------------------------------
+# Single Source of Truth (SSOT): Asset Track (Equity vs ETF) & Intraday T+0
+# ---------------------------------------------------------------------------
+# SSE/SZSE real settlement rules:
+# - Ordinary A-share stock ETFs (510*/512*/515*/560*/588*/159915 etc.) are T+1!
+# - ONLY Cross-border QDII (513*), Bond/Money (511*), Gold/Commodity (518*),
+#   and explicitly whitelisted SZSE 159* cross-border/gold/commodity/bond ETFs settle T+0.
+CN_ETF_PREFIXES: tuple[str, ...] = ("51", "56", "58", "15")
+CN_T0_ETF_PREFIXES: tuple[str, ...] = ("511", "513", "518")
+CN_T0_SZ_ETFS: frozenset[str] = frozenset({
+    # SZSE Gold & Commodity Futures ETFs (T+0)
+    "159934", "159937", "159812", "159830", "159831", "159834",
+    "159980", "159981", "159985",
+    # SZSE Cross-border QDII ETFs (HK/US/Japan/Global, T+0)
+    "159920", "159941", "159501", "159506", "159509", "159513", "159518",
+    "159529", "159570", "159605", "159607", "159612", "159632", "159636",
+    "159655", "159659", "159696", "159718", "159740", "159741", "159742",
+    "159792", "159866", "159892",
+    # SZSE Bond & Money-Market ETFs (T+0)
+    "159001", "159003", "159005", "159649", "159650", "159651", "159816", "159972",
+})
+US_KNOWN_ETFS: frozenset[str] = frozenset({
+    # Core broad / style / factor ETFs
+    "SPY", "QQQ", "QQQM", "VOO", "VTI", "RSP", "IWM", "MDY", "IJR", "DIA",
+    "IWF", "IWD", "MTUM", "QUAL", "VIG", "VYM", "MOAT", "SCHD", "USMV", "SPLV",
+    # Core sector & thematic ETFs
+    "SMH", "SOXX", "XSD", "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP",
+    "XLU", "XLB", "XLRE", "XLC", "IGV", "CIBR", "HACK", "SKYY", "BOTZ", "AIQ",
+    "ARKK", "QTUM", "KBE", "KRE", "XOP", "USO", "URA", "NLR", "TAN", "XBI",
+    "IBB", "IHI", "ITA", "XAR", "PAVE", "GRID", "JETS", "XRT", "ITB", "XHB",
+    "COPX", "CPER", "XME", "LIT", "IYR",
+    # Rates, gold, commodities, crypto & international ETFs
+    "TLT", "IEF", "SHY", "SGOV", "BIL", "AGG", "LQD", "TIP", "HYG",
+    "GLD", "IAU", "SLV", "GDX", "GDXJ", "SIL", "DBC", "IBIT", "FBTC",
+    "EFA", "EEM", "EWJ", "EWY", "EWT", "INDA", "VGK", "EWZ", "KWEB", "FXI",
+    "MCHI", "ASHR", "YINN",
+    # Leveraged / inverse ETFs
+    "TQQQ", "SQQQ", "SOXL", "SOXS", "UVXY", "VIXY",
+})
+HEDGE_ETF_BARE_SYMS: frozenset[str] = frozenset({
+    "510880", "512890", "515080", "515180", "518880", "517520",
+    "511010", "511260", "511090", "511360", "159934", "159937",
+    "GLD", "IAU", "TLT", "IEF", "SHY", "SGOV", "BIL", "AGG", "LQD", "TIP", "USMV", "SPLV",
+})
+
+
+def classify_asset_track(
+    symbol: str,
+    market: str = "CN",
+    meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single Source of Truth (SSOT) classifying equity vs ETF track and real exchange T+0 vs T+1 settlement.
+
+    - US: All equities & ETFs settle T+0 (`is_intraday_t0=True`). ETFs are recognized via
+      `meta` (`quoteType`/`type`/`asset_type == 'ETF'`, `asset_class == 'etf'`, `is_etf == True`)
+      OR membership in `US_KNOWN_ETFS`.
+    - CN: Ordinary A-share stock ETFs (`510*/512*/515*/560*/588*/159915` etc.) are `is_etf=True, is_intraday_t0=False` (T+1!).
+      ONLY cross-border QDII (`513*`), bond/money (`511*`), gold/commodity (`518*`), and explicitly whitelisted
+      SZSE `159*` T+0 ETFs (`CN_T0_SZ_ETFS`) are `is_etf=True, is_intraday_t0=True`.
+    """
+    sym_u = str(symbol or "").strip().upper()
+    bare = sym_u.split(".", 1)[0]
+    m_dict = meta if isinstance(meta, Mapping) else {}
+    mkt_raw = str(market or m_dict.get("market") or "").strip().upper()
+    if mkt_raw in {"US", "CN"}:
+        mkt = mkt_raw
+    elif sym_u.endswith((".SH", ".SZ", ".BJ")) or (len(bare) == 6 and bare.isdigit()):
+        mkt = "CN"
+    else:
+        mkt = "US"
+
+    meta_qt = str(
+        m_dict.get("quoteType")
+        or m_dict.get("quote_type")
+        or m_dict.get("asset_type")
+        or m_dict.get("type")
+        or ""
+    ).strip().upper()
+    meta_ac = str(m_dict.get("asset_class") or "").strip().lower()
+    meta_is_etf = bool(
+        m_dict.get("is_etf") is True
+        or meta_ac == "etf"
+        or meta_qt == "ETF"
+    )
+
+    if mkt == "US":
+        is_etf = bool(meta_is_etf or bare in US_KNOWN_ETFS)
+        is_intraday_t0 = True
+    else:
+        is_cn_code_etf = bool(len(bare) == 6 and bare.isdigit() and bare.startswith(CN_ETF_PREFIXES))
+        is_etf = bool(is_cn_code_etf or meta_is_etf)
+        is_intraday_t0 = bool(
+            is_etf
+            and (bare.startswith(CN_T0_ETF_PREFIXES) or bare in CN_T0_SZ_ETFS)
+        )
+
+    is_hedge_etf = bool(
+        is_etf
+        and (
+            m_dict.get("is_hedge_etf") is True
+            or str(m_dict.get("category") or "").strip().lower() == "hedge"
+            or str(m_dict.get("signal_track") or "").strip().upper() == "DEFENSIVE_HEDGE"
+            or bare in HEDGE_ETF_BARE_SYMS
+        )
+    )
+    etf_settlement_label = ("T+0回转" if is_intraday_t0 else "行业/宽基ETF") if is_etf else ""
+    return {
+        "symbol": sym_u,
+        "bare_symbol": bare,
+        "market": mkt,
+        "asset_track": "ETF" if is_etf else "EQUITY",
+        "asset_class": "etf" if is_etf else "equity",
+        "is_etf": is_etf,
+        "is_intraday_t0": is_intraday_t0,
+        "settlement_cycle": "T+0" if is_intraday_t0 else "T+1",
+        "etf_settlement_label": etf_settlement_label,
+        "is_hedge_etf": is_hedge_etf,
+    }
 
 US_OPENING_GRACE_MINUTES = 20  # 09:30:00 - 09:49:59 ET
 CN_OPENING_GRACE_MINUTES = 15  # 09:30:00 - 09:44:59 CST
@@ -284,13 +403,15 @@ def is_cn_spot_limit_down_locked(
     if current_price <= 0 or prev_close <= 0:
         return False
     sym_u = str(symbol or "").strip().upper()
-    is_etf = str(asset_class or "equity").lower() == "etf" or sym_u.startswith(("51", "15", "56", "58"))
+    track_info = classify_asset_track(sym_u, "CN", {"asset_class": asset_class})
+    is_etf = bool(track_info["is_etf"])
+    bare = str(track_info["bare_symbol"])
     if is_etf:
-        mult = 0.20 if sym_u.startswith(("588", "589", "159915", "159949")) else 0.10
+        mult = 0.20 if bare.startswith(("588", "589", "159915", "159949")) else 0.10
         tick_factor = 1000.0
         tol = 0.0015
     else:
-        mult = 0.20 if sym_u.startswith(("300", "301", "302", "688", "689")) else 0.10
+        mult = 0.20 if bare.startswith(("300", "301", "302", "688", "689")) else 0.10
         tick_factor = 100.0
         tol = 0.012
     lim_dn = math.floor(prev_close * (1.0 - mult) * tick_factor + 0.5000001) / tick_factor
@@ -394,10 +515,12 @@ def evaluate_holding_lifecycle_state(
     stop_lbl_noun = "早盘止损" if sc == "INTRADAY_PRIOR" else "原止损位"
 
     # A-Share T+1 physical lock: same-day purchases (e.g. CN 10:15 morning picks tracked in INTRADAY_PRIOR,
-    # or any CN equity lot with lot_buy_date == trade_date) cannot be sold until T+1 call auction!
+    # or any CN T+1 lot with lot_buy_date == trade_date) cannot be sold until T+1 call auction!
+    # Reuses SSOT `classify_asset_track` so T+0 QDII/Bond/Gold ETFs are exempt while ordinary CN stock ETFs remain T+1.
+    asset_track = classify_asset_track(sym, mkt, {"asset_class": asset_class})
     is_cn_equity_t1 = (
         mkt == "CN"
-        and not sym.startswith(("511", "513", "518", "159934", "159937"))  # Bond/Gold/Cross-border T+0 ETFs excluded
+        and not bool(asset_track["is_intraday_t0"])
         and (sc == "INTRADAY_PRIOR" or (bool(lot_buy_date and trade_date) and lot_buy_date[:10] == trade_date[:10]))
     )
     is_lim_dn_locked = (

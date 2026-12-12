@@ -26,7 +26,7 @@ def sync_spa_module() -> Path:
     html = FRONTEND_HTML.read_text(encoding="utf-8")
     WORKER_SPA_JS.parent.mkdir(parents=True, exist_ok=True)
     module_src = f"const INDEX_HTML = {json.dumps(html, ensure_ascii=False)};\nexport default INDEX_HTML;\n"
-    WORKER_SPA_JS.write_text(module_src, encoding="utf-8")
+    WORKER_SPA_JS.write_text(module_src, encoding="utf-8", newline="\n")
     return WORKER_SPA_JS
 
 

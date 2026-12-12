@@ -7630,6 +7630,7 @@
               if (key === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK");
               if (key === "pod_pead_yin") return pids.includes("US_PEAD_AVWAP") || pids.includes("CN_LEADER_FIRST_YIN");
               if (key === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
+              if (key === "pod_etf_mom") return pids.includes("etf_momentum");
               if (key === "donchian") return Boolean(qs.donchian_break20 || qs.donchian_break55);
               if (key === "avwap") return Boolean(qs.avwap_sweet_spot);
               if (key === "pead_gpa") return Boolean(qs.pead_sue_car_pass || qs.gpa_tier === "HIGH");
@@ -7643,6 +7644,7 @@
               { key: "pod_pead_yin", label: snap.market === "CN" ? "主线首阴" : "财报漂移", tip: snap.market === "CN" ? "主线容量中军倍量启动后首次缩量阴线分歧回踩" : "超预期跳空缺口后锚定AVWAP窄旗形整理", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_pead_yin")).length },
               { key: "pod_vcp_lock", label: snap.market === "CN" ? "缩量过左峰" : "VCP口袋支点", tip: snap.market === "CN" ? "筹码高度锁定缩量平推突破左峰套牢区" : "VCP三次波动率递减压缩+箱体右端口袋支点放量", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_vcp_lock")).length },
               { key: "pod_mr_etf", label: snap.market === "CN" ? "ETF潜伏挤压" : "慢牛恐慌反抽", tip: snap.market === "CN" ? "ETF份额净流入/OBV吸筹叠加布林带极度压缩突破" : "MA200上方核心资产RSI(2)<10极端超卖短平快反抽", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_mr_etf")).length },
+              { key: "pod_etf_mom", label: "ETF动量轮动", tip: "ETF专属物理分轨：双动量共振+波动率收敛健康度+流动性与T+0交收透明度", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pod_etf_mom")).length },
               { key: "donchian", label: "通道突破", tip: "20日/55日高点通道突破", cnt: allCardsForCount.filter((x) => matchStrategy(x, "donchian")).length },
               { key: "avwap", label: "机构成本甜区", tip: "现价位于60日机构成交均价(AVWAP)上方低位击球区", cnt: allCardsForCount.filter((x) => matchStrategy(x, "avwap")).length },
               { key: "pead_gpa", label: "绩优高毛利", tip: "财报超预期(PEAD)或高毛利盈利质量(GP/A)优选", cnt: allCardsForCount.filter((x) => matchStrategy(x, "pead_gpa")).length },
@@ -7922,6 +7924,7 @@
           if (sf === "pod_vcp_lock") return pids.includes("US_VCP_PIVOT") || pids.includes("CN_LOCK_LEFT_PEAK");
           if (sf === "pod_pead_yin") return pids.includes("US_PEAD_AVWAP") || pids.includes("CN_LEADER_FIRST_YIN");
           if (sf === "pod_mr_etf") return pids.includes("US_CONNORS_MR") || pids.includes("CN_ETF_SQUEEZE_FLOW");
+          if (sf === "pod_etf_mom") return pids.includes("etf_momentum");
           if (sf === "donchian") return Boolean(qs.donchian_break20 || qs.donchian_break55);
           if (sf === "avwap") return Boolean(qs.avwap_sweet_spot);
           if (sf === "pead_gpa") return Boolean(qs.pead_sue_car_pass || qs.gpa_tier === "HIGH");
@@ -7995,8 +7998,12 @@
             ? `<span class="m-session-pill ${cnNtH.change_summary === "减持" ? "tone-ochre" : "tone-slate"}" title="官方十大流通股东 (${esc(cnNtH.report_date || "--")})：${esc((cnNtH.holders || []).map((h) => `${h.name}(${h.float_pct ?? "-"}%·${h.change_label || "持仓"})`).join("；"))}">${esc(cnNtH.badge_text || "国家队持股")}</span>`
             : "";
           const spCard = (!isRiskContrast && tier !== "D" && x.strategy_pod && x.strategy_pod.pod_id) ? x.strategy_pod : null;
+          const isEtfMomCard = Boolean(spCard && spCard.pod_id === "etf_momentum");
           const podTagHtml = spCard
-            ? `<span class="m-session-pill pod-tactical-pill ${spCard.in_buy_zone ? "tone-sage" : "tone-ochre"}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : "战术·"}${esc(spCard.tactical_tag || "")}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
+            ? `<span class="m-session-pill pod-tactical-pill ${isEtfMomCard ? "tone-sage" : (spCard.in_buy_zone ? "tone-sage" : "tone-ochre")}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : (isEtfMomCard ? "" : "战术·")}${esc(spCard.tactical_tag || "")}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
+            : "";
+          const critiqueTagHtml = (Array.isArray(x.critique_adjustments) && x.critique_adjustments.length)
+            ? `<span class="m-session-pill tone-ochre" title="反事实门禁已自检校准：${esc(x.critique_adjustments.join("；"))}">门禁已校准</span>`
             : "";
           const podContractHtml = (spCard && spCard.exit_contract) ? (() => {
             const ec = spCard.exit_contract;
@@ -8153,7 +8160,7 @@
                 <span class="pill tone-${safeTone(posTone)} setup-pos-pill">${esc(posLabel)}</span>
               </div>
 
-              ${(podTagHtml || anchorTag || mlTag || themeBadge || flowBadge || hvTag || cnCrowdTag || cnHeatTag || cnEvTag || cnNtTag || qBadgesHtml) ? `<div class="setup-sub-tags">${podTagHtml}${anchorTag}${mlTag}${themeBadge}${qBadgesHtml}${flowBadge}${cnNtTag}${cnEvTag}${cnCrowdTag}${cnHeatTag}${hvTag}</div>` : ""}
+              ${(podTagHtml || critiqueTagHtml || anchorTag || mlTag || themeBadge || flowBadge || hvTag || cnCrowdTag || cnHeatTag || cnEvTag || cnNtTag || qBadgesHtml) ? `<div class="setup-sub-tags">${podTagHtml}${critiqueTagHtml}${anchorTag}${mlTag}${themeBadge}${qBadgesHtml}${flowBadge}${cnNtTag}${cnEvTag}${cnCrowdTag}${cnHeatTag}${hvTag}</div>` : ""}
 
               ${valSub}
 
@@ -8166,7 +8173,7 @@
                 <div class="sk-col">
                   <span class="sk-lbl">距52周高</span>
                   <strong class="sk-val" style="color:var(--terra);">${dd}</strong>
-                  <span class="sk-sub">套牢筹码 ${x.overhead_supply_pct ?? "-"}%</span>
+                  <span class="sk-sub">${(x.asset_class === "etf" || x.is_etf) ? esc(x.etf_settlement_label ? `ETF · ${x.etf_settlement_label}` : "ETF专属分轨") : `套牢筹码 ${x.overhead_supply_pct ?? "-"}%${isNumVal(x.osr) && Number(x.osr) >= 0.5 ? ` · OSR ${Number(x.osr).toFixed(2)}` : ""}`}</span>
                 </div>
                 <div class="sk-col">
                   <span class="sk-lbl">${Number.isFinite(x.net_reward_risk) ? "扣费净赔率" : "盈亏比"}</span>
@@ -8224,6 +8231,7 @@
           pod_pead_yin: snap.market === "CN" ? "主线首阴" : "财报漂移",
           pod_vcp_lock: snap.market === "CN" ? "缩量过左峰" : "VCP口袋支点",
           pod_mr_etf: snap.market === "CN" ? "ETF潜伏挤压" : "慢牛恐慌反抽",
+          pod_etf_mom: "ETF动量轮动",
           donchian: "通道突破",
           avwap: "机构成本甜区",
           pead_gpa: "绩优高毛利",

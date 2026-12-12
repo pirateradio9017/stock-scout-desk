@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 from backend.decision_plan import classify_cn_board_regime
+from backend.holding_lifecycle import classify_asset_track
 
 RegimeState = Literal["RISK_ON", "NEUTRAL", "RISK_OFF"]
 TrackCode = Literal["RIGHT_SIDE_LEADER", "PULLBACK_DIP", "DEFENSIVE_HEDGE", "TURNAROUND_WATCH", "AVOID"]
@@ -413,8 +414,10 @@ def evaluate_dual_track_profile(
     fund_m = (item.get("fundamentals") or {}).get("metrics") or {}
     stage_code = str((item.get("stage") or {}).get("code") or "STAGE_1_BASE")
     cat = str(item.get("category") or "watch")
-    asset_class = str(item.get("asset_class") or "equity").lower()
     sym_u = str(item.get("symbol") or "").strip().upper()
+    track_info = classify_asset_track(sym_u, mkt, item)
+    is_etf_f = bool(track_info["is_etf"])
+    asset_class = str(track_info["asset_class"])
     board_info = classify_cn_board_regime(sym_u, mkt, asset_class)
     chase_atr_mult = float(board_info["chase_atr_mult"])
 
@@ -437,7 +440,7 @@ def evaluate_dual_track_profile(
         vp_ov = _sf(vp.get("overhead_supply_pct"))
         if vp_ov is not None:
             ov_raw = vp_ov * 100.0 if vp_ov <= 1.0 else vp_ov
-    overhang_pct = ov_raw if ov_raw is not None else 35.0
+    overhang_pct = 0.0 if is_etf_f else (ov_raw if ov_raw is not None else 35.0)
 
     roe_pct = _sf(val.get("roe_pct"))
     if roe_pct is None:
@@ -523,8 +526,12 @@ def evaluate_dual_track_profile(
     if ret_60d is None or ret_60d <= 0.0:
         r_txt = f"{ret_60d:+.1f}%" if ret_60d is not None else "未知"
         block_reasons.append(f"60日涨幅未转正({r_txt} <= 0%)")
-    if overhang_pct >= 30.0:
+    if (not is_etf_f) and overhang_pct >= 30.0:
         block_reasons.append(f"上方90日套牢筹码过重({overhang_pct:.0f}% >= 30%)")
+    if (not is_etf_f) and bool(item.get("overhead_supply_veto")):
+        block_reasons.append("上方筹码密集压制(OSR>=0.85且缩量，否决右侧突破)")
+    if (not is_etf_f) and ir60 is not None and ir60 < 0.0:
+        block_reasons.append(f"60日独立残差IR为负({ir60:+.2f}<0，禁标领涨龙头)")
     if eff_rs_rank < 0.75:
         block_reasons.append(f"相对强度RS排名未进前25%({eff_rs_rank*100:.0f}%分位)")
     if not track_a_liq_ok or vis_tier in {"COLD_ILLIQUID", "ST_EXCLUDED"}:
@@ -568,16 +575,22 @@ def evaluate_dual_track_profile(
             ta_score += 3.0
         if exceeds_chase_redline:
             ta_score -= 14.0
-        if roe_pct is not None and roe_pct <= 0.0:
-            ta_score -= 10.0
-        elif pe is not None and pe > 150.0:
-            ta_score -= 8.0
+        if not is_etf_f:
+            if roe_pct is not None and roe_pct <= 0.0:
+                ta_score -= 10.0
+            elif pe is not None and pe > 150.0:
+                ta_score -= 8.0
+        elif _sf(item.get("etf_momentum_score")) is not None:
+            ta_score = 0.55 * ta_score + 0.45 * float(item["etf_momentum_score"])
         ta_score = round(max(0.0, min(100.0, ta_score)), 2)
 
-    # ---- Track B: PULLBACK_DIP Eligibility & Turnaround Guard ----
+    # ---- Track B: PULLBACK_DIP Eligibility & Turnaround Guard (ETFs exempt from equity ROE/overhang traps) ----
     turnaround_watch_only = bool(
-        (roe_pct is not None and roe_pct < 0.0)
-        or overhang_pct >= 50.0
+        (not is_etf_f)
+        and (
+            (roe_pct is not None and roe_pct < 0.0)
+            or overhang_pct >= 50.0
+        )
     )
     in_uptrend_pullback = bool(
         not hard_veto
@@ -648,6 +661,9 @@ def evaluate_dual_track_profile(
         "liquidity_pct_rank": round(liq_rank, 4) if liq_rank is not None else None,
         "visibility_tier": vis_tier,
         "visibility_boost": vis_boost,
+        "is_etf": is_etf_f,
+        "is_intraday_t0": bool(track_info["is_intraday_t0"]),
+        "etf_settlement_label": str(track_info["etf_settlement_label"]),
         "blue_sky_momentum_mode": bool(track_a_eligible and overhang_pct < 20.0),
     }
 
@@ -658,8 +674,10 @@ def route_dual_track_portfolio(
     market: str,
     regime_result: dict[str, Any],
     max_picks: int = 10,
+    max_etf_seats: int = 2,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Route top portfolio seats strictly by Market Regime quotas (`RISK_ON` 70/30, `NEUTRAL` 40/60, `RISK_OFF` 0~10/90+)."""
+    """Route top portfolio seats strictly by Market Regime quotas (`RISK_ON` 70/30, `NEUTRAL` 40/60, `RISK_OFF` 0~10/90+)
+    with default ETF seat guardrail (`max_etf_seats=2`, backfilling ETFs only when qualified equities cannot fill remaining seats)."""
     mkt = market.upper()
     state: RegimeState = str(regime_result.get("regime_state") or "NEUTRAL").upper()  # type: ignore[assignment]
     if state not in REGIME_QUOTAS:
@@ -704,6 +722,8 @@ def route_dual_track_portfolio(
     def _is_primary_disqualified(x: dict[str, Any]) -> bool:
         dt = x["dual_track"]
         if x.get("category") == "avoid" or x.get("conviction_tier") == "D":
+            return True
+        if x.get("critique_passed") is False:
             return True
         if dt.get("visibility_tier") in {"COLD_ILLIQUID", "ST_EXCLUDED"}:
             return True
@@ -795,10 +815,28 @@ def route_dual_track_portfolio(
     selected: list[dict[str, Any]] = []
     picked_syms: set[str] = set()
     cluster_cnt: dict[str, int] = {}
+    eff_etf_cap = max(0, int(max_etf_seats))
+    etf_picked_cnt = 0
 
-    def _try_pick(cand: dict[str, Any], force_track: TrackCode, max_per_cluster: int = 3) -> bool:
+    def _is_cand_etf(cand: dict[str, Any]) -> bool:
+        dt_i = cand.get("dual_track") if isinstance(cand.get("dual_track"), dict) else {}
+        if dt_i.get("is_etf") is not None:
+            return bool(dt_i["is_etf"])
+        return bool(classify_asset_track(str(cand.get("symbol") or ""), mkt, cand)["is_etf"])
+
+    def _try_pick(
+        cand: dict[str, Any],
+        force_track: TrackCode,
+        max_per_cluster: int = 3,
+        *,
+        allow_etf_overflow: bool = False,
+    ) -> bool:
+        nonlocal etf_picked_cnt
         sym = str(cand.get("symbol") or "").upper()
         if not sym or sym in picked_syms or len(selected) >= max_picks:
+            return False
+        is_etf_c = _is_cand_etf(cand)
+        if is_etf_c and (not allow_etf_overflow) and etf_picked_cnt >= eff_etf_cap:
             return False
         cl = str(cand.get("cluster") or "")
         if cl and cluster_cnt.get(cl, 0) >= max_per_cluster:
@@ -810,6 +848,8 @@ def route_dual_track_portfolio(
         cp["cn_track_label"] = TRACK_LABELS_CN[force_track]
         selected.append(cp)
         picked_syms.add(sym)
+        if is_etf_c:
+            etf_picked_cnt += 1
         if cl:
             cluster_cnt[cl] = cluster_cnt.get(cl, 0) + 1
         return True
@@ -829,7 +869,7 @@ def route_dual_track_portfolio(
             tr: TrackCode = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
             if _try_pick(cand, tr):
                 b_filled += 1
-        # If Track B under-filled, allow remaining clean Track A leaders; if Track A under-filled, backfill clean Track B
+        # If Track B under-filled, allow remaining clean Track A leaders; if Track A under-filled, backfill clean Track B (equities first!)
         for cand in track_a_pool:
             if len(selected) >= max_picks:
                 break
@@ -841,6 +881,19 @@ def route_dual_track_portfolio(
             tr = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
             if _try_pick(cand, tr):
                 b_filled += 1
+        # Backfill deferred ETFs ONLY when qualified equities are insufficient to fill remaining seats
+        if len(selected) < max_picks:
+            for cand in track_a_pool:
+                if len(selected) >= max_picks:
+                    break
+                if _try_pick(cand, "RIGHT_SIDE_LEADER", allow_etf_overflow=True):
+                    a_filled += 1
+            for cand in track_b_pool:
+                if len(selected) >= max_picks:
+                    break
+                tr = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
+                if _try_pick(cand, tr, allow_etf_overflow=True):
+                    b_filled += 1
     elif state == "NEUTRAL":
         for cand in track_a_pool:
             if a_filled >= target_a:
@@ -865,6 +918,18 @@ def route_dual_track_portfolio(
                 break
             if _try_pick(cand, "RIGHT_SIDE_LEADER"):
                 a_filled += 1
+        if len(selected) < max_picks:
+            for cand in track_b_pool:
+                if len(selected) >= max_picks:
+                    break
+                tr = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
+                if _try_pick(cand, tr, allow_etf_overflow=True):
+                    b_filled += 1
+            for cand in track_a_pool:
+                if len(selected) >= max_picks:
+                    break
+                if _try_pick(cand, "RIGHT_SIDE_LEADER", allow_etf_overflow=True):
+                    a_filled += 1
     else:  # RISK_OFF
         b_filled = 0
         for cand in track_b_pool:
@@ -878,6 +943,13 @@ def route_dual_track_portfolio(
                 break
             if float(cand["dual_track"]["track_a_score"]) >= 80.0 and _try_pick(cand, "RIGHT_SIDE_LEADER"):
                 a_filled += 1
+        if len(selected) < max_picks:
+            for cand in track_b_pool:
+                if len(selected) >= max_picks:
+                    break
+                tr = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
+                if _try_pick(cand, tr, allow_etf_overflow=True):
+                    b_filled += 1
 
     # Watchlist bucket for turnaround / heavy-overhang stocks (strictly separated from primary seats)
     turnaround_watch = [x for x in annotated if x["dual_track"]["turnaround_watch_only"]]
@@ -896,6 +968,8 @@ def route_dual_track_portfolio(
         "actual_track_a_count": a_cnt,
         "actual_track_b_count": b_cnt,
         "actual_hedge_count": h_cnt,
+        "etf_seat_count": etf_picked_cnt,
+        "max_etf_seats": eff_etf_cap,
         "board_counts": board_counts,
         "turnaround_excluded_count": len(turnaround_watch),
         "cash_defense_recommended": bool(state == "RISK_OFF" and (a_cnt + b_cnt) <= 1),

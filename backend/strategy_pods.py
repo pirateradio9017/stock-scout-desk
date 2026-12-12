@@ -19,6 +19,8 @@ from typing import Any, Iterable, Literal, Mapping
 import numpy as np
 import pandas as pd
 
+from backend.holding_lifecycle import classify_asset_track
+
 MarketType = Literal["US", "CN"]
 TrackType = Literal["OFFENSIVE", "MEAN_REVERSION", "ETF_CORE"]
 RegimeType = Literal["RISK_ON", "NEUTRAL", "RISK_OFF"]
@@ -26,10 +28,11 @@ RRGQuadrant = Literal["LEADING", "IMPROVING_CROSS", "IMPROVING", "WEAKENING", "L
 
 MIN_BARS_REQUIRED = 60
 EPS = 1e-9
+DEFAULT_MAX_ETF_SEATS = 2
 
 REGIME_TRACK_QUOTAS: dict[RegimeType, dict[TrackType, int]] = {
-    "RISK_ON": {"OFFENSIVE": 7, "MEAN_REVERSION": 0, "ETF_CORE": 3},
-    "NEUTRAL": {"OFFENSIVE": 4, "MEAN_REVERSION": 2, "ETF_CORE": 4},
+    "RISK_ON": {"OFFENSIVE": 8, "MEAN_REVERSION": 0, "ETF_CORE": 2},
+    "NEUTRAL": {"OFFENSIVE": 5, "MEAN_REVERSION": 3, "ETF_CORE": 2},
     "RISK_OFF": {"OFFENSIVE": 0, "MEAN_REVERSION": 3, "ETF_CORE": 7},
 }
 
@@ -63,6 +66,7 @@ class SymbolMeta:
     sector_breadth_ma20_pct: float | None = None
     sector_rrg_quadrant: RRGQuadrant = "LEADING"
     sector_turnover_pct_rank: float = 50.0
+    is_intraday_t0: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -988,6 +992,175 @@ def eval_cn_lock_left_peak(
 
 
 # ============================================================================
+# 3B. Dedicated Cross-Market ETF Track Pod (`etf_momentum`)
+# ============================================================================
+
+
+def eval_etf_momentum(
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    volume: np.ndarray,
+    meta: SymbolMeta,
+    benchmark_close: np.ndarray | None = None,
+) -> PodSignal | None:
+    """Dedicated ETF Momentum Pod (`etf_momentum`) physically separated from equity funnels.
+
+    Exempts ETFs from single-stock PE/PB penalties, single-stock earnings loss vetoes,
+    and single-stock banker trapped-chip penalties. Scores on 3 orthogonal ETF dimensions:
+      1. Dual-Momentum Resonance (45%): close > MA20 & MA20 slope >= 0 + 20d/60d RS excess vs benchmark.
+      2. Volatility Contraction & Breakout Health (35%): ATR% compression or mild volume breakout;
+         penalizes short-term overheat when `(close - MA20) / ATR14 > 2.8`.
+      3. Liquidity & Settlement Transparency (20%): adequate turnover + exact settlement label
+         (`T+0回转` for US ETFs & CN QDII/Bond/Gold T+0 ETFs; `行业/宽基ETF` for CN T+1 stock ETFs).
+    ExitContract: MA20 trend break & 1.8~2.2 * ATR trailing stop (never aggressive single-stock board stops).
+    """
+    n = len(close)
+    track_info = classify_asset_track(
+        meta.symbol,
+        meta.market,
+        {"is_etf": meta.is_etf, "is_hedge_etf": meta.is_hedge_etf},
+    )
+    if n < MIN_BARS_REQUIRED or not bool(track_info["is_etf"]):
+        return None
+    if meta.iopv_premium_pct > 2.0:
+        return None
+
+    last_c = float(close[-1])
+    if last_c <= EPS:
+        return None
+    ma20 = compute_sma(close, 20)
+    ma20_now = float(ma20[-1])
+    ma20_prev5 = float(ma20[-6]) if n >= 26 and np.isfinite(ma20[-6]) else ma20_now
+    if not np.isfinite(ma20_now) or ma20_now <= EPS:
+        return None
+    ma20_slope = ma20_now / max(ma20_prev5, EPS) - 1.0
+    if last_c <= ma20_now or ma20_slope < 0.0:
+        return None
+
+    atr14 = compute_atr(high, low, close, period=14)
+    atr_now = float(atr14[-1]) if np.isfinite(atr14[-1]) and float(atr14[-1]) > EPS else max(last_c * 0.012, EPS)
+    dist_ma20_atr = (last_c - ma20_now) / max(atr_now, EPS)
+
+    # Dimension 1: Dual-Momentum Resonance (45%)
+    ret_20d = (last_c / max(float(close[-21]), EPS) - 1.0) if n >= 21 else 0.0
+    ret_60d = (last_c / max(float(close[-min(n, 61)]), EPS) - 1.0) if n >= 40 else ret_20d
+    rs_excess_20d_pct: float | None = None
+    rs_excess_60d_pct: float | None = None
+    if benchmark_close is not None and len(benchmark_close) >= 21:
+        b_now = float(benchmark_close[-1])
+        b_20 = float(benchmark_close[-21])
+        b_60 = float(benchmark_close[-min(len(benchmark_close), 61)])
+        if b_now > EPS and b_20 > EPS and b_60 > EPS:
+            rs_excess_20d_pct = (ret_20d - (b_now / b_20 - 1.0)) * 100.0
+            rs_excess_60d_pct = (ret_60d - (b_now / b_60 - 1.0)) * 100.0
+            rs_blend = 0.45 * rs_excess_20d_pct + 0.55 * rs_excess_60d_pct
+            rs_norm = float(np.clip(0.50 + rs_blend / 20.0, 0.0, 1.0))
+        else:
+            rs_norm = float(np.clip(meta.rs_pct_rank / 100.0, 0.0, 1.0))
+    else:
+        abs_mom_norm = float(np.clip(0.50 + (0.45 * ret_20d + 0.55 * ret_60d) * 2.5, 0.0, 1.0))
+        rs_norm = 0.60 * float(np.clip(meta.rs_pct_rank / 100.0, 0.0, 1.0)) + 0.40 * abs_mom_norm
+
+    slope_norm = float(np.clip(ma20_slope / 0.025, 0.0, 1.0))
+    dim1_score = round(45.0 * (0.35 + 0.20 * slope_norm + 0.45 * rs_norm), 2)
+
+    # Dimension 2: Volatility Contraction & Breakout Health (35%)
+    atr_win = min(n, 120)
+    atr_pct_arr = atr14[-atr_win:] / np.maximum(close[-atr_win:], EPS)
+    valid_atr_pct = atr_pct_arr[np.isfinite(atr_pct_arr)]
+    if len(valid_atr_pct) >= 20:
+        atr_pct_rank = float(np.mean(valid_atr_pct <= valid_atr_pct[-1])) * 100.0
+    else:
+        atr_pct_rank = 50.0
+    contraction_norm = float(np.clip(1.0 - (atr_pct_rank / 100.0), 0.10, 1.0))
+
+    vol_ma20 = float(np.mean(volume[-21:-1])) if n >= 21 else float(np.mean(volume))
+    vol_ratio = float(volume[-1]) / max(vol_ma20, EPS)
+    if 1.05 <= vol_ratio <= 2.30 and last_c >= float(close[-2]):
+        breakout_health = 1.0
+    elif 0.75 <= vol_ratio <= 2.60:
+        breakout_health = 0.78
+    else:
+        breakout_health = 0.50
+
+    dim2_raw = 35.0 * (0.55 * contraction_norm + 0.45 * breakout_health)
+    overheated = bool(dist_ma20_atr > 2.8)
+    overheat_penalty = 0.0
+    if overheated:
+        overheat_penalty = min(22.0, 10.0 + (dist_ma20_atr - 2.8) * 6.0)
+        dim2_raw = max(0.0, dim2_raw - overheat_penalty)
+    dim2_score = round(dim2_raw, 2)
+
+    # Dimension 3: Liquidity & Settlement Transparency (20%)
+    avg_turnover_20d = float(np.mean(close[-20:] * np.maximum(volume[-20:], 0.0)))
+    min_turn_target = 2.0e7 if meta.market == "US" else 5.0e7
+    turn_norm = float(np.clip(avg_turnover_20d / max(min_turn_target, EPS), 0.25, 1.0))
+    liq_rank_norm = float(np.clip(meta.liquidity_pct_rank / 100.0, 0.0, 1.0))
+    is_t0 = bool(meta.is_intraday_t0) if meta.is_intraday_t0 is not None else bool(track_info["is_intraday_t0"])
+    settlement_badge = "T+0回转" if is_t0 else "行业/宽基ETF"
+    t0_clarity_bonus = 1.5 if is_t0 else 0.5
+    dim3_score = round(min(20.0, 18.5 * (0.60 * liq_rank_norm + 0.40 * turn_norm) + t0_clarity_bonus), 2)
+
+    total_score = round(float(np.clip(dim1_score + dim2_score + dim3_score, 0.0, 100.0)), 2)
+
+    # Exclusive ETF ExitContract: MA20 trend break & 1.8~2.2 * ATR trailing stop
+    stop_lo_band = last_c - 2.2 * atr_now
+    stop_hi_band = last_c - 1.8 * atr_now
+    ma20_stop = ma20_now * 0.992
+    if stop_lo_band <= ma20_stop <= stop_hi_band:
+        raw_stop = ma20_stop
+        atr_mult_used = round((last_c - raw_stop) / max(atr_now, EPS), 2)
+    else:
+        raw_stop = last_c - 2.0 * atr_now
+        atr_mult_used = 2.0
+    buy_zone_low = round(max(0.01, min(ma20_now * 1.005, last_c * 0.99)), 4)
+    buy_zone_high = round(max(buy_zone_low * 1.005, min(ma20_now + 1.4 * atr_now, last_c * 1.012)), 4)
+    stop_px = round(max(0.01, min(raw_stop, buy_zone_low * 0.992)), 4)
+
+    return PodSignal(
+        symbol=meta.symbol,
+        market=meta.market,
+        sector="BROAD_ETF" if meta.sector in {"CN_INDEX", "US_INDEX", "BROAD_ETF"} else meta.sector,
+        is_etf=True,
+        pod_id="etf_momentum",
+        pod_ids=("etf_momentum",),
+        tactical_tag=f"ETF动量轮动·{settlement_badge}",
+        track="ETF_CORE",
+        pod_score=total_score,
+        last_close=round(last_c, 4),
+        buy_zone_low=buy_zone_low,
+        buy_zone_high=buy_zone_high,
+        chase_allowed=bool(not overheated and dist_ma20_atr <= 1.8),
+        exit_contract=ExitContract(
+            stop_price=stop_px,
+            stop_rule=f"跌破MA20趋势位({ma20_now:.3f})或触发{atr_mult_used:.1f}倍ATR追踪止损（免除个股断板止损）",
+            target_rule="沿MA20趋势波段持有，偏离MA20超2.8倍ATR过热时分批兑现",
+            max_hold_days=35,
+        ),
+        diagnostics={
+            "dim1_dual_momentum": dim1_score,
+            "dim2_vol_health": dim2_score,
+            "dim3_liquidity_t0": dim3_score,
+            "ma20": round(ma20_now, 4),
+            "ma20_slope_pct": round(ma20_slope * 100.0, 2),
+            "atr14": round(atr_now, 4),
+            "atr_pct_rank": round(atr_pct_rank, 1),
+            "dist_ma20_atr": round(dist_ma20_atr, 2),
+            "overheated": overheated,
+            "overheat_penalty": round(overheat_penalty, 2),
+            "vol_ratio20": round(vol_ratio, 2),
+            "rs_excess_20d_pct": round(rs_excess_20d_pct, 2) if rs_excess_20d_pct is not None else 0.0,
+            "rs_excess_60d_pct": round(rs_excess_60d_pct, 2) if rs_excess_60d_pct is not None else 0.0,
+            "is_intraday_t0": is_t0,
+            "settlement_badge": settlement_badge,
+            "atr_stop_mult": atr_mult_used,
+        },
+    )
+
+
+# ============================================================================
 # 4. Market Dispatchers, 10-Seat Auction Router & Production SSOT Enricher
 # ============================================================================
 
@@ -995,20 +1168,54 @@ def eval_cn_lock_left_peak(
 def evaluate_symbol_pods(
     df: pd.DataFrame | Mapping[str, Any],
     meta: SymbolMeta,
+    *,
+    benchmark_df: pd.DataFrame | Mapping[str, Any] | None = None,
 ) -> list[PodSignal]:
-    """Evaluates all 3 orthogonal pods for the symbol's market (`US` or `CN`)."""
+    """Physically splits ETFs vs Equities and evaluates orthogonal strategy pods."""
     o, h, low_arr, c, v = extract_ohlcv_arrays(df)
     if len(c) < MIN_BARS_REQUIRED:
         return []
 
-    pods = (
-        (eval_us_pead_avwap, eval_us_vcp_pivot, eval_us_connors_mr)
-        if meta.market == "US"
-        else (eval_cn_leader_first_yin, eval_cn_etf_squeeze_flow, eval_cn_lock_left_peak)
+    track_info = classify_asset_track(
+        meta.symbol,
+        meta.market,
+        {"is_etf": meta.is_etf, "is_hedge_etf": meta.is_hedge_etf},
     )
+    is_etf_eff = bool(track_info["is_etf"])
+    eff_meta = (
+        replace(
+            meta,
+            is_etf=is_etf_eff,
+            is_intraday_t0=bool(track_info["is_intraday_t0"]) if meta.is_intraday_t0 is None else meta.is_intraday_t0,
+        )
+        if (meta.is_etf != is_etf_eff or meta.is_intraday_t0 is None)
+        else meta
+    )
+
+    bench_c: np.ndarray | None = None
+    if benchmark_df is not None:
+        _, _, _, b_close, _ = extract_ohlcv_arrays(benchmark_df)
+        if len(b_close) >= 21:
+            bench_c = b_close
+
     out: list[PodSignal] = []
-    for pod_fn in pods:
-        sig = pod_fn(o, h, low_arr, c, v, meta)
+    if is_etf_eff:
+        sig_etf = eval_etf_momentum(o, h, low_arr, c, v, eff_meta, benchmark_close=bench_c)
+        if sig_etf is not None:
+            out.append(sig_etf)
+        secondary_etf_pod = eval_us_connors_mr if eff_meta.market == "US" else eval_cn_etf_squeeze_flow
+        sig_sec = secondary_etf_pod(o, h, low_arr, c, v, eff_meta)
+        if sig_sec is not None:
+            out.append(sig_sec)
+        return out
+
+    eq_pods = (
+        (eval_us_pead_avwap, eval_us_vcp_pivot, eval_us_connors_mr)
+        if eff_meta.market == "US"
+        else (eval_cn_leader_first_yin, eval_cn_lock_left_peak)
+    )
+    for pod_fn in eq_pods:
+        sig = pod_fn(o, h, low_arr, c, v, eff_meta)
         if sig is not None:
             out.append(sig)
     return out
@@ -1061,8 +1268,14 @@ def route_orthogonal_pods(
     extra_hard_vetoes: set[str] | None = None,
     max_seats: int = 10,
     max_per_sector: int = 3,
+    max_etf_seats: int = DEFAULT_MAX_ETF_SEATS,
 ) -> RoutingReport:
-    """10-Seat Orthogonal Auction & Sector-Correlation Cap Router."""
+    """10-Seat Orthogonal Auction & Sector-Correlation Cap Router with ETF <=2 seat guardrail.
+
+    Default ETF cap (`max_etf_seats=2`) prevents low-volatility broad ETFs from crowding out
+    high-sharpness equities during bull markets; additional ETFs may backfill ONLY when
+    qualified equity candidates are insufficient to fill remaining seats.
+    """
     veto_set = set(extra_hard_vetoes or ())
     pod_counts: dict[str, int] = defaultdict(int)
     by_symbol: dict[str, list[PodSignal]] = defaultdict(list)
@@ -1096,22 +1309,69 @@ def route_orthogonal_pods(
 
     eff_regime: RegimeType = regime if regime in REGIME_TRACK_QUOTAS else "NEUTRAL"
     quotas = dict(REGIME_TRACK_QUOTAS[eff_regime])
+    eff_etf_cap = max(0, int(max_etf_seats))
     sector_counts: dict[str, int] = defaultdict(int)
     selected: list[PodSignal] = []
+    selected_syms: set[str] = set()
     sector_capped: list[str] = []
+    deferred_equities: list[PodSignal] = []
+    deferred_etfs: list[PodSignal] = []
+    etf_selected_cnt = 0
 
+    # Pass 1: Strict regime track quotas + default ETF <= 2 seat guardrail
     for cand in merged_pool:
         if len(selected) >= max_seats:
             break
-        if quotas.get(cand.track, 0) <= 0:
-            continue
         is_broad_etf = cand.is_etf and cand.sector == "BROAD_ETF"
         if not is_broad_etf and sector_counts[cand.sector] >= max_per_sector:
             sector_capped.append(cand.symbol)
             continue
+        if cand.is_etf and etf_selected_cnt >= eff_etf_cap:
+            deferred_etfs.append(cand)
+            continue
+        if quotas.get(cand.track, 0) <= 0:
+            if cand.is_etf:
+                deferred_etfs.append(cand)
+            elif not (eff_regime == "RISK_OFF" and cand.track == "OFFENSIVE"):
+                deferred_equities.append(cand)
+            continue
 
         selected.append(cand)
+        selected_syms.add(cand.symbol)
         quotas[cand.track] -= 1
+        if cand.is_etf:
+            etf_selected_cnt += 1
+        if not is_broad_etf:
+            sector_counts[cand.sector] += 1
+
+    # Pass 2: Backfill remaining seats with qualified non-ETF equities FIRST
+    for cand in deferred_equities:
+        if len(selected) >= max_seats:
+            break
+        if cand.symbol in selected_syms:
+            continue
+        if sector_counts[cand.sector] >= max_per_sector:
+            if cand.symbol not in sector_capped:
+                sector_capped.append(cand.symbol)
+            continue
+        selected.append(cand)
+        selected_syms.add(cand.symbol)
+        sector_counts[cand.sector] += 1
+
+    # Pass 3: Backfill remaining seats with deferred ETFs ONLY when qualified equities could not fill them
+    for cand in deferred_etfs:
+        if len(selected) >= max_seats:
+            break
+        if cand.symbol in selected_syms:
+            continue
+        is_broad_etf = cand.is_etf and cand.sector == "BROAD_ETF"
+        if not is_broad_etf and sector_counts[cand.sector] >= max_per_sector:
+            if cand.symbol not in sector_capped:
+                sector_capped.append(cand.symbol)
+            continue
+        selected.append(cand)
+        selected_syms.add(cand.symbol)
+        etf_selected_cnt += 1
         if not is_broad_etf:
             sector_counts[cand.sector] += 1
 
@@ -1200,11 +1460,9 @@ def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> Symb
     """Constructs `SymbolMeta` directly from a Stock Scout Desk evaluated/diagnosis item."""
     mkt: MarketType = "US" if str(market).upper() == "US" else "CN"
     sym = str(ev.get("symbol") or "").strip().upper()
-    asset_class = str(ev.get("asset_class") or "equity").lower()
-    is_etf = asset_class == "etf"
-    is_hedge = bool(
-        is_etf and (ev.get("category") == "hedge" or ev.get("signal_track") == "DEFENSIVE_HEDGE")
-    )
+    track_info = classify_asset_track(sym, mkt, ev)
+    is_etf = bool(track_info["is_etf"])
+    is_hedge = bool(track_info["is_hedge_etf"])
     cluster = str(ev.get("cluster") or "UNCLASSIFIED").strip() or "UNCLASSIFIED"
     sector = "BROAD_ETF" if (is_etf and cluster in {"CN_INDEX", "US_INDEX", "BROAD_ETF"}) else cluster
 
@@ -1283,6 +1541,7 @@ def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> Symb
         etf_share_change_10d_pct=share_chg,
         sector_rrg_quadrant=rrg_quad,
         sector_turnover_pct_rank=crowding,
+        is_intraday_t0=bool(track_info["is_intraday_t0"]),
     )
 
 
@@ -1311,22 +1570,29 @@ def evaluate_and_attach_pod_contract(
     *,
     market: str,
     sentiment_crowded: bool = False,
+    benchmark_df: pd.DataFrame | Mapping[str, Any] | None = None,
 ) -> PodSignal | None:
     """
     Production SSOT hook called in BOTH `picks_engine.py` (pre-shortlist universe pass)
     AND `engine.py` (`analyze_stock` single-stock diagnosis).
     Enforces `sentiment_crowded` overheat chase-exemption freeze identically to `route_orthogonal_pods`.
     """
+    track_info = classify_asset_track(str(ev.get("symbol") or ""), market, ev)
+    ev["asset_track"] = track_info["asset_track"]
+    ev["asset_class"] = track_info["asset_class"]
+    ev["is_etf"] = track_info["is_etf"]
+    ev["is_intraday_t0"] = track_info["is_intraday_t0"]
+    ev["etf_settlement_label"] = track_info["etf_settlement_label"]
     if df is None:
         return None
     meta = build_symbol_meta_from_eval_item(ev, market)
-    if meta.has_earnings_within_5d or meta.has_major_unlock_or_veto:
+    if (not meta.is_etf) and (meta.has_earnings_within_5d or meta.has_major_unlock_or_veto):
         return None
-    sigs = evaluate_symbol_pods(df, meta)
+    sigs = evaluate_symbol_pods(df, meta, benchmark_df=benchmark_df)
     if not sigs:
         return None
     crowded_active = bool(sentiment_crowded or ev.get("sentiment_crowded"))
-    if crowded_active:
+    if crowded_active and not meta.is_etf:
         kept_sigs: list[PodSignal] = []
         for s_item in sigs:
             if s_item.chase_allowed:
@@ -1342,6 +1608,8 @@ def evaluate_and_attach_pod_contract(
     merged = merge_symbol_pod_signals(sigs)
     payload = serialize_pod_signal(merged)
     ev["strategy_pod"] = payload
+    if merged.pod_id == "etf_momentum" or "etf_momentum" in merged.pod_ids:
+        ev["etf_momentum_score"] = merged.pod_score
     qs = ev.get("quant_signals")
     if not isinstance(qs, dict):
         qs = {}
@@ -1349,5 +1617,8 @@ def evaluate_and_attach_pod_contract(
     qs["pod_ids"] = list(merged.pod_ids)
     qs["tactical_tag"] = merged.tactical_tag
     qs["pod_in_buy_zone"] = merged.in_buy_zone
+    if meta.is_etf:
+        qs["etf_settlement_label"] = track_info["etf_settlement_label"]
+        qs["is_intraday_t0"] = track_info["is_intraday_t0"]
     ev["quant_signals"] = qs
     return merged

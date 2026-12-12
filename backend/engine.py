@@ -82,6 +82,8 @@ from advisor.playbooks import (  # noqa: E402
     load_calibration_weights,
 )
 from backend.cn_l0_snapshot import get_cached_cn_l0_thermometer  # noqa: E402
+from backend.holding_lifecycle import classify_asset_track  # noqa: E402
+from backend.self_critique_gate import apply_self_critique_gate  # noqa: E402
 from backend.strategy_pods import (  # noqa: E402
     compute_sector_rrg_snapshot,
     evaluate_and_attach_pod_contract,
@@ -3210,12 +3212,19 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
             "summary": "",
             "warnings": [],
         }
+        track_single = classify_asset_track(sym, market, meta)
+        is_etf_flag = bool(track_single["is_etf"])
+        meta["asset_class"] = track_single["asset_class"]
+        diag["asset_class"] = track_single["asset_class"]
+        diag["asset_track"] = track_single["asset_track"]
+        diag["is_etf"] = is_etf_flag
+        diag["is_intraday_t0"] = bool(track_single["is_intraday_t0"])
+        diag["etf_settlement_label"] = str(track_single["etf_settlement_label"])
         category, _ = classify_setup_category(diag, setup_val, ext_quote=ext_quote, ext_guard=effective_ext_guard)
         from backend.conviction_engine import compute_net_reward_risk_detail
 
-        is_etf_flag = str(meta.get("asset_class") or "equity").lower() == "etf"
         tp_d = diag["trade_plan"]
-        ov_pct_d = round(float((diag.get("volume_profile") or {}).get("overhead_supply_pct") or 0.0) * 100.0, 1)
+        ov_pct_d = 0.0 if is_etf_flag else round(float((diag.get("volume_profile") or {}).get("overhead_supply_pct") or 0.0) * 100.0, 1)
         buy_mid_d = 0.5 * (float(tp_d.get("ideal_buy_low") or px) + float(tp_d.get("ideal_buy_high") or px))
         rr_pack = compute_resistance_aware_rr(
             market,
@@ -3262,6 +3271,7 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
             df_1d,
             market=market,
             sentiment_crowded=single_sentiment_crowded,
+            benchmark_df=bench_df,
         )
         if diag.get("strategy_pod") is None and isinstance(snap_ssot_for_pod, dict) and isinstance(snap_ssot_for_pod.get("strategy_pod"), dict):
             diag["strategy_pod"] = snap_ssot_for_pod["strategy_pod"]
@@ -3520,6 +3530,8 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         diag["exec_shares"] = int(sizing.get("exec_shares", sizing.get("shares", 0)))
         diag["invalidation_rule"] = dp_dict["invalidation_rule"]
         diag["core_resistance_notes"] = dp_dict["core_resistance_notes"]
+        diag = apply_self_critique_gate(diag, ohlcv_df=df_1d, market=market)
+        tp_ssot = diag["trade_plan"]
         tp_ssot["net_rr_market"] = dp_dict["net_rr_market"]
         tp_ssot["net_rr_pullback"] = dp_dict["net_rr_pullback"]
         tp_ssot["effective_rr"] = dp_dict["effective_rr"]
