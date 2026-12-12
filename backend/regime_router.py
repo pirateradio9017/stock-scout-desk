@@ -575,6 +575,19 @@ def evaluate_dual_track_profile(
             ta_score += 3.0
         if exceeds_chase_redline:
             ta_score -= 14.0
+        sp_ta = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
+        if sp_ta.get("pod_id") and not is_etf_f:
+            if str(sp_ta.get("track") or "").upper() == "OFFENSIVE":
+                ta_score += 8.0 if bool(sp_ta.get("in_buy_zone", True)) else 4.5
+        crowd_ta = _sf(item.get("sector_crowding_pct"))
+        qs_ta = item.get("quant_signals") if isinstance(item.get("quant_signals"), dict) else {}
+        high_ivol_ta = bool(
+            item.get("crowded_high_ivol_penalized")
+            or item.get("high_ivol_top_decile")
+            or qs_ta.get("high_ivol_top_decile")
+        )
+        if not is_etf_f and crowd_ta is not None and crowd_ta >= 95.0 and high_ivol_ta:
+            ta_score -= 18.0
         if not is_etf_f:
             if roe_pct is not None and roe_pct <= 0.0:
                 ta_score -= 10.0
@@ -628,6 +641,11 @@ def evaluate_dual_track_profile(
             tb_score += 8.0
         if freeze_survivor_pod:
             tb_score += 9.5
+        elif sp_cur.get("pod_id") and not is_etf_f:
+            tb_score += 7.5 if bool(sp_cur.get("in_buy_zone", True)) else 4.0
+        osr_tb = _sf(item.get("osr"))
+        if not is_etf_f and osr_tb is not None and osr_tb >= 0.60:
+            tb_score -= (8.0 if osr_tb >= 0.70 else 6.0)
         if ema20 is not None and price > 0:
             dev20 = abs(price / ema20 - 1.0)
             if dev20 <= 0.03:
@@ -784,6 +802,8 @@ def route_dual_track_portfolio(
     track_a_pool.sort(
         key=lambda x: (
             _is_unexecutable(x, sizing_enabled_a),
+            bool(x.get("crowded_high_ivol_penalized")),
+            -{"A": 4, "B": 3, "C": 2, "D": 1}.get(str(x.get("conviction_tier") or "B"), 2),
             -float(x["dual_track"]["track_a_score"]),
             -float(x.get("conviction_score") or 0.0),
             -_extract_raw_total_score(x),

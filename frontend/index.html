@@ -48,9 +48,11 @@
 
     * { box-sizing: border-box; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
     [hidden] { display: none !important; }
-    html { font-size: 16px; }
+    html { font-size: 16px; max-width: 100%; overflow-x: clip; }
     body {
       margin: 0;
+      max-width: 100%;
+      overflow-x: clip;
       background: var(--bg);
       color: var(--ink);
       font-family: var(--sans);
@@ -173,7 +175,7 @@
       position: absolute; left: 0; right: 0; top: calc(100% + 8px);
       background: var(--card); border: 1px solid var(--border);
       border-radius: 16px; box-shadow: 0 12px 28px rgba(30, 35, 32, 0.11);
-      max-height: 310px; overflow-y: auto; z-index: 60;
+      max-height: 310px; max-height: min(310px, 60dvh); overflow-y: auto; z-index: 60;
     }
     .search-item {
       width: 100%; appearance: none; border: 0; border-bottom: 1px solid rgba(30, 35, 32, 0.06);
@@ -456,16 +458,28 @@
       display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap;
       gap: 4px 10px; font-family: var(--mono); font-size: 11px; color: var(--muted); margin-bottom: 7px;
     }
-    .setup-ladder-labels .ll-item {
-      display: inline-flex; align-items: baseline; gap: 3px; min-width: 0;
+    .setup-ladder-labels {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      align-items: end; gap: 6px;
     }
-    .setup-ladder-labels .ll-top { display: contents; }
-    .setup-ladder-labels .ll-item small { font-family: var(--sans); font-size: 10.5px; font-weight: 600; opacity: 0.88; }
-    .setup-ladder-labels .ll-item b { font-weight: 700; }
-    .setup-ladder-labels .ll-item em { font-style: normal; font-size: 10.5px; opacity: 0.86; order: 3; }
-    .setup-ladder-labels .ll-stop { color: var(--terra); }
-    .setup-ladder-labels .ll-buy { color: var(--sage); }
-    .setup-ladder-labels .ll-tgt { color: var(--muted); }
+    .setup-ladder-labels .ll-item {
+      display: flex; flex-direction: column; gap: 1.5px; min-width: 0; line-height: 1.28;
+    }
+    .setup-ladder-labels .ll-top {
+      display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap;
+    }
+    .setup-ladder-labels .ll-item small {
+      font-family: var(--sans); font-size: 10.5px; font-weight: 600; opacity: 0.9; white-space: nowrap;
+    }
+    .setup-ladder-labels .ll-item b {
+      font-weight: 700; font-size: 11.8px; white-space: nowrap;
+    }
+    .setup-ladder-labels .ll-item em {
+      font-style: normal; font-size: 10.2px; opacity: 0.88; white-space: nowrap;
+    }
+    .setup-ladder-labels .ll-stop { color: var(--terra); align-items: flex-start; text-align: left; }
+    .setup-ladder-labels .ll-buy { color: var(--sage); align-items: center; text-align: center; }
+    .setup-ladder-labels .ll-tgt { color: var(--muted); align-items: flex-end; text-align: right; }
     .ladder-track {
       position: relative; height: 7px; border-radius: 999px;
       background: linear-gradient(90deg, #F3D5D0 0%, #EAE5DA 48%, #CDE5DD 100%);
@@ -1100,8 +1114,8 @@
       background: rgba(184, 74, 57, 0.09); border-color: rgba(184, 74, 57, 0.26);
       color: var(--terra);
     }
-    .sk-sub-osr { font-family: var(--mono); font-weight: 600; color: var(--ink-2); }
-    .sk-sub-osr.is-mid { color: #8A5B14; font-weight: 700; }
+    .sk-sub-osr { font-family: var(--mono); font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+    .sk-sub-osr.is-mid { color: var(--ochre); font-weight: 700; }
     .sk-sub-osr.is-heavy { color: var(--terra); font-weight: 700; }
     .etf-rot-grid {
       margin-top: 10px;
@@ -1496,7 +1510,7 @@
     }
     .nt-card.is-modal-open {
       position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
-      width: min(980px, calc(100vw - 36px)); max-height: 86vh;
+      width: min(980px, calc(100vw - 36px)); max-height: 86vh; max-height: 86dvh;
       overflow-y: auto; overscroll-behavior: contain;
       z-index: 170; margin: 0; border-radius: 20px;
       padding: 0 20px 18px;
@@ -2482,27 +2496,34 @@
       .setup-top { gap: 5px; }
       .setup-pos-pill { font-size: 10.8px; padding: 2.5px 8px; }
       .setup-kpi-3 {
-        grid-template-columns: minmax(0, 1.32fr) minmax(0, 0.88fr) minmax(0, 0.8fr);
+        grid-template-columns: minmax(0, 1.16fr) minmax(0, 0.98fr) minmax(0, 0.86fr);
         gap: 5px; padding: 7px 8px;
       }
       .setup-kpi-3 .sk-col:first-child .sk-val {
         display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 4px;
         white-space: normal; overflow: visible;
       }
-      .sk-val { font-size: 12.8px; }
+      .setup-kpi-3 .sk-col:nth-child(2) .sk-sub {
+        overflow: visible; text-overflow: clip;
+      }
+      .sk-val { font-size: 12.6px; }
       .sk-val-rr { font-size: 12.2px; }
       .setup-ext-row { gap: 4px 8px; font-size: 11px; }
       .setup-ext-right { margin-left: 0; }
       .setup-ladder-labels {
-        display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
-        align-items: start; gap: 4px 8px;
+        display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+        align-items: end; gap: 6px;
       }
       .setup-ladder-labels .ll-item {
-        display: flex; flex-direction: column; gap: 1px; line-height: 1.32;
+        display: flex; flex-direction: column; gap: 1.5px; line-height: 1.26; min-width: 0;
       }
       .setup-ladder-labels .ll-item .ll-top {
-        display: inline-flex; align-items: baseline; gap: 3px;
+        display: inline-flex; align-items: baseline; gap: 2.5px; white-space: nowrap;
       }
+      .setup-ladder-labels .ll-item small { font-size: 10.2px; white-space: nowrap; }
+      .setup-ladder-labels .ll-item em { font-size: 10px; white-space: nowrap; }
+      .setup-ladder-labels .ll-item b { font-size: 11.4px; white-space: nowrap; }
+      .setup-ladder-labels .ll-stop { align-items: flex-start; text-align: left; }
       .setup-ladder-labels .ll-buy { align-items: center; text-align: center; }
       .setup-ladder-labels .ll-tgt { align-items: flex-end; text-align: right; }
       .ml-chip {
@@ -2532,7 +2553,7 @@
       .nt-radar-grid, .nt-trigger-row { grid-template-columns: minmax(0, 1fr); }
       .nt-card.is-modal-open {
         left: 0; right: 0; bottom: 0; top: auto; transform: none;
-        width: 100%; max-width: 100%; max-height: 88vh;
+        width: 100%; max-width: 100%; max-height: 88vh; max-height: min(88dvh, calc(100dvh - env(safe-area-inset-top) - 10px));
         border-radius: 20px 20px 0 0; border-left: 0; border-right: 0; border-bottom: 0;
         padding: 0 14px calc(22px + env(safe-area-inset-bottom));
         box-shadow: 0 -14px 40px rgba(20, 26, 23, 0.22);
@@ -2671,14 +2692,20 @@
       .radar-head-wrap.is-unified-head #mainMetaOfficial,
       .radar-head-wrap.is-unified-head #mainMetaRadar {
         grid-column: 1; grid-row: 2; min-width: 0; align-self: center; gap: 4px 6px;
-        padding-left: 28px;
+        padding-left: 2px;
       }
       .radar-head-wrap.is-unified-head .radar-meta-row .radar-sub {
-        font-size: 9.8px; line-height: 1.35; letter-spacing: -0.025em;
+        font-size: 10.6px; line-height: 1.35; letter-spacing: -0.015em;
+        min-width: 0; overflow-wrap: anywhere;
       }
       .radar-head-wrap.is-unified-head .main-tab-actions {
         grid-column: 2; grid-row: 2; width: auto; justify-self: end; align-self: center; flex-shrink: 0;
-        gap: 4px;
+        display: inline-flex; flex-wrap: nowrap; gap: 4px;
+      }
+      .radar-head-wrap.is-unified-head .cn-rebal-btn,
+      .radar-head-wrap.is-unified-head .cn-pulse-btn,
+      .radar-head-wrap.is-unified-head .radar-fold-btn {
+        flex-shrink: 0; white-space: nowrap;
       }
       .radar-head-wrap.is-unified-head .cn-rebal-btn,
       .radar-head-wrap.is-unified-head .cn-pulse-btn {
@@ -2724,6 +2751,17 @@
       .now-pulse-box.is-calm .now-pulse-time { display: none; }
       .session-rank-vals { flex-wrap: wrap; row-gap: 3px; white-space: normal; }
     }
+    @media (max-width: 385px) {
+      .setup-card { padding: 13px 12px; }
+      .setup-ladder-labels { gap: 4px; }
+      .setup-ladder-labels .ll-item small { font-size: 9.8px; }
+      .setup-ladder-labels .ll-item em { font-size: 9.5px; }
+      .setup-ladder-labels .ll-item b { font-size: 10.8px; }
+      .setup-kpi-3 { padding: 6px 7px; gap: 4px; }
+      .sk-val { font-size: 12px; }
+      .sk-sub { font-size: 10px; }
+    }
+    .auth-overlay { min-height: 100vh; min-height: 100dvh; }
     .err-banner {
       display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; flex-wrap: wrap;
     }
@@ -3524,14 +3562,28 @@
             const m = s.match(/osr=([0-9.]+),thrust=([0-9.]+)/);
             const metricTxt = m ? `（OSR ${m[1]} · 量能解放比 ${m[2]}x）` : "";
             pushUniq("上方筹码压制", `上方筹码密集压制${metricTxt}，已禁入右侧主升突破轨`, "terra");
+          } else if (s.startsWith("pullback_high_osr_penalty")) {
+            const m = s.match(/osr=([0-9.]+)/);
+            const osrTxt = m ? `OSR ${m[1]}` : "高OSR";
+            pushUniq("高套牢折减·仅博反抽", `上方密集套牢区（${osrTxt}），已折减评分并锁B级上限，仅限快进快出博反抽`, "ochre");
+          } else if (s.startsWith("crowded_high_ivol_leader_penalty")) {
+            const m = s.match(/crowd=([0-9.]+%?)/);
+            const cTxt = m ? `拥挤度${m[1]}` : "极度拥挤";
+            pushUniq("高拥挤高波降权", `板块${cTxt}叠加高IVOL警戒，右侧追高已扣分降权并压降顺位`, "terra");
           } else if (s.startsWith("rule2_high_pos_aligned")) {
             const m = s.match(/\(([^)]+)\)/);
             const tag = (m && m[1]) ? m[1] : "趋势中继";
-            pushUniq(`校准 · ${tag}`, `60日高位区间自检：已剔除底部启动措辞，战术定位校准为「${tag}」`, "ochre");
+            pushUniq(`校准 · ${tag}`, `高位区间自检：已剔除底部启动/潜伏措辞，战术定位校准为「${tag}」`, "ochre");
           } else if (s.startsWith("rule1_")) {
             pushUniq("校准 · 回踩支点轨", "中期相对残差为负：已禁标领涨龙头，校准至回踩/支点反转轨", "ochre");
+          } else if (s.startsWith("rule3_value_sector")) {
+            pushUniq("校准 · 同业估值中枢", "传统价值/红利板块估值溢价：已校准为估值高于同业中枢", "ochre");
           } else if (s.startsWith("rule3_")) {
             pushUniq("校准 · 技术博弈严守止损", "携带高估值/基本面预警：已收敛为技术博弈·严守止损纪律", "ochre");
+          } else if (s.startsWith("track_tactic_aligned")) {
+            const m = s.match(/\(([^)]+)\)/);
+            const tag = (m && m[1]) ? m[1] : "强势回踩";
+            pushUniq(`校准 · ${tag}`, `回撤轨一致性校准：已将通用右侧主升标签对齐为「${tag}」`, "ochre");
           } else {
             pushUniq("门禁已校准", `反事实自检校准：${s}`, "ochre");
           }
@@ -4392,7 +4444,7 @@
             : "");
 
         const valLineHtml = d.valuation_tag
-          ? `<div class="setup-val-line">${esc(humanizeText(d.valuation_tag))}${Number.isFinite(d.valuation_score) ? ` · 估值安全分 ${d.valuation_score}` : ""}${Number.isFinite(d.net_reward_risk) ? ` · 扣费净盈亏比 ${d.net_reward_risk}:1` : ""}</div>`
+          ? `<div class="setup-val-line">${esc(humanizeText(d.valuation_tag))}${Number.isFinite(d.valuation_score) ? ` · 估值安全分 ${d.valuation_score}` : ""}${Number.isFinite(d.net_reward_risk) ? ` · 扣费净赔率 ${Number(d.net_reward_risk).toFixed(2)}x` : ""}</div>`
           : "";
 
         const sz = payload.sizing || {};
@@ -4483,7 +4535,7 @@
           <div class="kpi-box">
             <span class="kpi-lbl">静态硬止损 / 止盈目标</span>
             <span class="kpi-val"><span style="color:var(--terra);">${fmtPx(tp.stop_loss, cur)}</span> <span class="muted" style="font-size:12px;">(${esc(stopAnchorLbl)} · -${tp.stop_pct_from_now}%)</span> · T1 ${fmtPx(tp.target_1, cur)} / T2 ${fmtPx(tp.target_2, cur)}</span>
-            <span class="kpi-note">扣费净赔率 现价 ${netRrMkt}:1 / 买区中枢 ${netRrPb}:1 · ATR ${tp.atr_pct}%</span>
+            <span class="kpi-note">扣费净赔率（收益/风险） 现价 ${netRrMkt}x / 买区中枢 ${netRrPb}x · ATR ${tp.atr_pct}%</span>
           </div>
         `;
 
@@ -4497,9 +4549,9 @@
         const zW = Math.max(2, pct(tp.ideal_buy_high) - zL);
 
         $("ladderLabels").innerHTML = `
-          <span style="color:var(--terra);">止损 ${fmtPx(tp.stop_loss, cur)} (${esc(stopAnchorLbl)})</span>
-          <span style="color:var(--sage);">买区 ${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</span>
-          <span>T1 ${fmtPx(tp.target_1, cur)} · T2 ${fmtPx(tp.target_2, cur)}</span>
+          <span style="color:var(--terra);white-space:nowrap;" title="止损依据：${esc(stopAnchorLbl)}">止损 (-${tp.stop_pct_from_now}%) ${fmtPx(tp.stop_loss, cur)}</span>
+          <span style="color:var(--sage);white-space:nowrap;">理想买区 ${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</span>
+          <span style="white-space:nowrap;">T1 ${fmtPx(tp.target_1, cur)} · T2 ${fmtPx(tp.target_2, cur)}</span>
         `;
         $("priceRulerTrack").innerHTML = `
           <div class="ladder-band" style="left:${zL.toFixed(1)}%;width:${zW.toFixed(1)}%;"></div>
@@ -8097,8 +8149,9 @@
           const etfAssetTag = isEtfCard
             ? `<span class="m-session-pill etf-track-pill ${isEtfT0 ? "tone-sage is-t0" : "tone-slate is-t1"}" title="ETF物理独立分轨 · 豁免单票PE/PB估值惩罚、财报亏损否决与单票套牢盘压制">ETF · ${esc(etfSettleLbl)}</span>`
             : "";
-          const hasOsrVal = !isEtfCard && isNumVal(x.osr);
-          const osrNum = hasOsrVal ? Number(x.osr) : null;
+          const rawOsrVal = x.osr ?? x.overhead_supply_ratio ?? (tp && tp.overhead_supply_ratio);
+          const hasOsrVal = !isEtfCard && isNumVal(rawOsrVal);
+          const osrNum = hasOsrVal ? Number(rawOsrVal) : null;
           const isOsrHeavy = Boolean(
             !isEtfCard && (
               x.veto_reason === "overhead_supply_heavy"
@@ -8277,10 +8330,26 @@
               })()
             : "";
 
-          const dd = Number.isFinite(x.drawdown_52w_pct) ? `-${Math.abs(x.drawdown_52w_pct).toFixed(1)}%` : "--";
-          const netRr = Number.isFinite(Number(x.net_rr_market ?? x.net_reward_risk)) ? Number(x.net_rr_market ?? x.net_reward_risk) : tp.rr_now;
-          const netRrPbCard = Number.isFinite(Number(x.net_rr_pullback ?? tp.net_rr_pullback)) ? Number(x.net_rr_pullback ?? tp.net_rr_pullback).toFixed(2) : tp.rr_ideal;
-          const cardStopAnchor = tp.stop_loss_anchor_label || tp.support_1_label || "日线结构";
+          const rawDdVal = x.drawdown_52w_pct ?? (x.indicators && isNumVal(x.indicators.dist_high252_pct) ? Math.abs(Number(x.indicators.dist_high252_pct)) : null);
+          const dd = isNumVal(rawDdVal) ? `-${Math.abs(Number(rawDdVal)).toFixed(1)}%` : "--";
+          const rawNetRr = x.net_rr_market ?? x.net_reward_risk ?? tp.rr_now ?? tp.net_rr_ratio ?? tp.rr_ratio;
+          const netRr = isNumVal(rawNetRr) ? Number(rawNetRr) : NaN;
+          const netRrDisp = Number.isFinite(netRr) ? `${netRr.toFixed(2)}x` : "--";
+          const rawNetRrPb = x.net_rr_pullback ?? tp.net_rr_pullback ?? tp.zone_net_rr_ratio ?? tp.rr_ideal;
+          const netRrPbVal = isNumVal(rawNetRrPb) ? Number(rawNetRrPb) : NaN;
+          const netRrPbCard = Number.isFinite(netRrPbVal) ? `${netRrPbVal.toFixed(2)}x` : "--";
+          const mainTargetPx = isNumVal(tp.target_2) ? Number(tp.target_2) : (isNumVal(tp.target_1) ? Number(tp.target_1) : null);
+          const tgtUpsidePct = (mainTargetPx !== null && isNumVal(tp.price) && Number(tp.price) > 0)
+            ? `+${Math.max(0, ((mainTargetPx / Number(tp.price)) - 1) * 100).toFixed(1)}%`
+            : "";
+          const rawStopPct = tp.stop_pct_from_now ?? tp.stop_dist_pct ?? (
+            (isNumVal(tp.price) && Number(tp.price) > 0 && isNumVal(tp.stop_loss))
+              ? (((Number(tp.price) - Number(tp.stop_loss)) / Number(tp.price)) * 100)
+              : null
+          );
+          const stopPctTxt = isNumVal(rawStopPct) ? `-${Math.abs(Number(rawStopPct)).toFixed(1)}%` : "";
+          const etfSubShort = etfSettleLbl === "行业/宽基ETF" ? "行业/宽基" : etfSettleLbl;
+          const cardStopAnchor = tp.stop_loss_anchor_label || tp.stop_anchor_type || tp.support_1_label || "日线结构";
           const cardInvRule = x.invalidation_rule || r.invalidation_rule || r.risk_guard || x.action_plan || "";
           const cardResNotes = Array.isArray(x.core_resistance_notes) && x.core_resistance_notes.length
             ? x.core_resistance_notes
@@ -8338,11 +8407,11 @@
                 <div class="sk-col">
                   <span class="sk-lbl">距52周高</span>
                   <strong class="sk-val" style="color:var(--terra);">${dd}</strong>
-                  <span class="sk-sub">${isEtfCard ? esc(`ETF分轨 · ${etfSettleLbl}`) : (hasOsrVal ? `<span class="sk-sub-osr${isOsrHeavy ? " is-heavy" : (osrNum >= 0.55 ? " is-mid" : "")}">套牢压制 OSR ${osrNum.toFixed(2)}</span>${isNumVal(x.overhead_supply_pct) ? ` · ${x.overhead_supply_pct}%` : ""}` : `套牢筹码 ${x.overhead_supply_pct ?? "-"}%`)}</span>
+                  <span class="sk-sub">${isEtfCard ? esc(`ETF · ${etfSubShort}`) : (hasOsrVal ? `<span class="sk-sub-osr${isOsrHeavy ? " is-heavy" : (osrNum >= 0.55 ? " is-mid" : "")}" title="现价上方3%~18%套牢筹码压制比 OSR=${osrNum.toFixed(2)}${isNumVal(x.overhead_supply_pct) ? ` · 近90日套牢筹码占比 ${x.overhead_supply_pct}%` : ""}">套牢OSR ${osrNum.toFixed(2)}</span>` : `套牢比 ${x.overhead_supply_pct ?? "-"}%`)}</span>
                 </div>
                 <div class="sk-col">
-                  <span class="sk-lbl">${Number.isFinite(x.net_reward_risk) ? "扣费净赔率" : "盈亏比"}</span>
-                  <strong class="sk-val sk-val-rr" style="color:${rrColor};">${Number.isFinite(netRr) ? "1:" + Number(netRr).toFixed(2) : "--"}</strong>
+                  <span class="sk-lbl" title="扣除双边滑点与税费后的现价收益风险比">${Number.isFinite(x.net_reward_risk) ? "扣费净赔率" : "净收益风险比"}</span>
+                  <strong class="sk-val sk-val-rr" style="color:${rrColor};" title="现价口径收益风险比 ${netRrDisp}">${netRrDisp}</strong>
                   <span class="sk-sub">${esc(tier)}级 · ${cScore}分</span>
                 </div>
                 ${extRowHtml}
@@ -8353,9 +8422,9 @@
               ${!isRiskContrast && tier !== "D" ? `
                 <div>
                   <div class="ladder-labels setup-ladder-labels" style="margin-bottom:5px;">
-                    <span class="ll-item ll-stop" title="静态日线止损基准：${esc(cardStopAnchor)}"><span class="ll-top"><small>止损(${esc(cardStopAnchor)})</small><em>(-${tp.stop_pct_from_now}%)</em></span><b>${fmtPx(tp.stop_loss, cur)}</b></span>
-                    <span class="ll-item ll-buy"><small>理想买区</small><b>${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</b></span>
-                    <span class="ll-item ll-tgt"><small>目标</small><b>${fmtPx(tp.target_2, cur)}</b></span>
+                    <span class="ll-item ll-stop" title="止损依据：${esc(cardStopAnchor)}（详见下方风控底线）"><span class="ll-top"><small>止损</small>${stopPctTxt ? `<em>(${stopPctTxt})</em>` : ""}</span><b>${fmtPx(tp.stop_loss, cur)}</b></span>
+                    <span class="ll-item ll-buy"><span class="ll-top"><small>理想买区</small></span><b>${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</b></span>
+                    <span class="ll-item ll-tgt"><span class="ll-top"><small>目标</small>${tgtUpsidePct ? `<em>(${tgtUpsidePct})</em>` : ""}</span><b>${fmtPx(mainTargetPx, cur)}</b></span>
                   </div>
                   <div class="ladder-track">
                     <div class="ladder-band" style="left:${bL.toFixed(1)}%;width:${bW.toFixed(1)}%;"></div>
@@ -8385,7 +8454,7 @@
                 </details>` : ""}
 
               <div class="setup-foot">
-                <span>${esc(shareHint)} · 买区净赔率 ${netRrPbCard}:1</span>
+                <span>${esc(shareHint)} · 买区净赔率 ${netRrPbCard}</span>
                 <button type="button" class="jump-link" data-jump="${esc(x.symbol)}">查看 K 线诊断 ›</button>
               </div>
             </article>`;
@@ -8437,7 +8506,7 @@
                 <td class="num">${fmtPx(tp.price, cur)}${chg}${renderTblExtSub(x, cur)}</td>
                 <td class="num" style="color:var(--sage);font-weight:700;">${fmtPx(tp.ideal_buy_low, cur)} ~ ${fmtPx(tp.ideal_buy_high, cur)}</td>
                 <td class="num" style="color:var(--terra);">${fmtPx(tp.stop_loss, cur)}</td>
-                <td class="num">${fmtPx(tp.target_2, cur)} (${tp.rr_ideal}:1)</td>
+                <td class="num">${fmtPx(tp.target_2, cur)} (${tp.rr_ideal}x)</td>
                 <td class="muted">${esc(tags || "趋势偏强等回踩")}</td>
               </tr>`;
             }).join("")
@@ -8466,7 +8535,7 @@
                     <span>现价 ${fmtPx(tp.price, cur)}${chg}</span>
                     <span style="color:var(--terra);">止损 ${fmtPx(tp.stop_loss, cur)}</span>
                     <span style="color:var(--sage);font-weight:700;">买区 ${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</span>
-                    <span>目标 ${fmtPx(tp.target_2, cur)} (${tp.rr_ideal}:1)</span>
+                    <span>目标 ${fmtPx(tp.target_2, cur)} (${tp.rr_ideal}x)</span>
                     ${renderMobExtLine(x, cur)}
                   </div>
                   <div class="mob-row-note">${esc(tags || "趋势偏强等回踩")}</div>

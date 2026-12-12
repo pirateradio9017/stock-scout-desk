@@ -88,12 +88,16 @@ class CNL0Row:
     high_20d_ref: float
     pe_dyn: float | None = None
     pb: float | None = None
+    industry: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        eff_sec = self.cluster if (self.cluster and self.cluster != "CN_OTHER") else self.industry
         return {
             "symbol": self.symbol,
             "name": self.name,
             "cluster": self.cluster,
+            "sector": eff_sec,
+            "industry": self.industry,
             "price": self.price,
             "prev_close": self.prev_close,
             "open": self.open_px,
@@ -502,8 +506,27 @@ def coerce_to_l0_rows(
         hi20 = _sf(r.get("high_20d_ref") if r.get("high_20d_ref") is not None else r.get("high20"))
         if hi20 <= 0:
             hi20 = float(hi20_lookup.get(raw_sym) or _sf(r.get("week52_high")) or 0.0)
-        raw_cl = str(r.get("cluster") or "CN_OTHER")
-        cl = normalize_symbol_cluster("CN", raw_sym, raw_cl, name=nm)
+        raw_ind = str(
+            r.get("industry")
+            or r.get("board_name")
+            or r.get("sw_industry")
+            or r.get("theme")
+            or ""
+        ).strip()
+        if raw_ind in {"-", "--"}:
+            raw_ind = ""
+        raw_sec = str(r.get("sector") or "").strip()
+        if raw_sec in {"-", "--"}:
+            raw_sec = ""
+        raw_cl = str(r.get("cluster") or raw_sec or "CN_OTHER").strip()
+        cl = normalize_symbol_cluster(
+            "CN",
+            raw_sym,
+            raw_cl,
+            name=nm,
+            sector=raw_sec,
+            industry=raw_ind,
+        )
         pe_d = _sf_opt(r.get("pe_dyn"))
         pb_v = _sf_opt(r.get("pb"))
         seen.add(raw_sym)
@@ -528,6 +551,7 @@ def coerce_to_l0_rows(
                 high_20d_ref=round(hi20, 3),
                 pe_dyn=round(pe_d, 2) if (pe_d is not None and pe_d > 0) else None,
                 pb=round(pb_v, 2) if (pb_v is not None and pb_v > 0) else None,
+                industry=raw_ind or (raw_sec if not raw_sec.upper().startswith("CN_") else ""),
             )
         )
     return out
@@ -821,6 +845,7 @@ def _save_l0_disk_cache(thermometer: dict[str, Any], rows: list[CNL0Row], *, cac
             r.high_20d_ref,
             r.pe_dyn,
             r.pb,
+            r.industry,
         ]
         for r in rows
         if r.turnover_yi >= 0.8 or r.float_cap_yi >= 30.0
@@ -853,11 +878,17 @@ def _load_l0_disk_cache(*, cache_path: Path | None = None, max_age_days: int = 7
         rows: list[CNL0Row] = []
         for arr in obj.get("compact_rows") or []:
             if isinstance(arr, list) and len(arr) >= 17:
+                sym_c = str(arr[0])
+                nm_c = str(arr[1])
+                ind_c = str(arr[19]) if (len(arr) > 19 and arr[19] is not None) else ""
+                cl_c = str(arr[2] or "CN_OTHER")
+                if cl_c in {"", "CN_OTHER", "UNKNOWN", "UNCLASSIFIED"}:
+                    cl_c = normalize_symbol_cluster("CN", sym_c, "CN_OTHER", name=nm_c, industry=ind_c)
                 rows.append(
                     CNL0Row(
-                        symbol=str(arr[0]),
-                        name=str(arr[1]),
-                        cluster=str(arr[2]),
+                        symbol=sym_c,
+                        name=nm_c,
+                        cluster=cl_c,
                         price=float(arr[3]),
                         prev_close=float(arr[4]),
                         open_px=float(arr[5]),
@@ -874,6 +905,7 @@ def _load_l0_disk_cache(*, cache_path: Path | None = None, max_age_days: int = 7
                         high_20d_ref=float(arr[16]),
                         pe_dyn=float(arr[17]) if (len(arr) > 17 and arr[17] is not None) else None,
                         pb=float(arr[18]) if (len(arr) > 18 and arr[18] is not None) else None,
+                        industry=ind_c,
                     )
                 )
         th = dict(obj["thermometer"])

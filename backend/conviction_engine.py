@@ -1130,9 +1130,18 @@ def classify_setup_category(
         disc_str = f"（折价 {disc:.0f}%）" if (disc and disc >= 10) else ""
         return "dip", f"距52周高点回撤 {dd:.1f}%，{pe_str}{disc_str} 叠加基本面 {q_grade} 级安全垫，右侧企稳承接。"
 
-    # 4. Bottom Volume Ignition / Wyckoff Spring Reversal ("ignition" - 底部启动)
-    if item.get("bottom_vol_ignition") or "P4_LIQUIDITY_SWEEP" in trig_ids or (
-        "P5_RRG_IGNITION" in trig_ids and (_sf(ind.get("pos60_pct")) or 50.0) <= 55.0
+    # 4. Bottom Volume Ignition / Wyckoff Spring Reversal ("ignition" - 底部启动; forbidden near 52W high or high 60D range)
+    dist_252_v = _sf(ind.get("dist_high252_pct"))
+    pos60_v = _sf(ind.get("pos60_pct"))
+    near_high_no_bottom = bool(
+        (dist_252_v is not None and dist_252_v > -15.0)
+        or (dd > 0.0 and dd < 15.0)
+        or (pos60_v is not None and pos60_v > 65.0)
+    )
+    if not near_high_no_bottom and (
+        item.get("bottom_vol_ignition")
+        or "P4_LIQUIDITY_SWEEP" in trig_ids
+        or ("P5_RRG_IGNITION" in trig_ids and (pos60_v or 50.0) <= 55.0)
     ):
         return "ignition", "低位出现机构放量点火或扫损回收（Spring）信号，重回 BBI 多空线。"
 
@@ -1358,6 +1367,16 @@ def build_valuation_tag_and_score(
     elif dd >= 22.0 and len(bits) < 4:
         bits.append(f"距高点-{dd:.1f}%")
 
+    cl_up = str(item.get("cluster") or item.get("sector") or "").strip().upper()
+    nm_raw = str(item.get("name") or "").strip()
+    is_trad_value = bool(
+        cl_up in {
+            "CN_ENERGY", "CN_OIL", "CN_UTIL", "CN_BANK", "CN_DIV", "CN_INS",
+            "CN_INFRA", "CN_TRANS", "CN_REAL", "CN_ENV", "CN_TELECOM",
+            "US_ENERGY", "US_UTIL", "US_STAPLE", "US_TELECOM", "US_REIT",
+        }
+        or re.search(r"神华|煤业|煤炭|焦煤|电力|水电|核电|广核|华能|大唐|国电|电投|银行|高速|港口|水务|燃气|石油|石化|海油|电信|移动|联通", nm_raw)
+    )
     if pe is not None and 4.0 <= pe <= 18.0 and (disc is None or disc >= 12.0) and q_grade in {"A", "B", None}:
         head = "深度低估安全垫"
     elif (
@@ -1365,14 +1384,16 @@ def build_valuation_tag_and_score(
         or ((disc or 0.0) >= 18.0 and q_grade in {"A", "B"} and (pe is not None and 4.0 <= pe <= 45.0))
     ):
         head = "低估安全垫"
-    elif pe is None and growth_rate >= 22.0:
+    elif pe is None and growth_rate >= 22.0 and not is_trad_value:
         head = "未稳态盈利成长观察"
-    elif growth_rate >= 22.0 and q_grade in {"A", "B"}:
+    elif growth_rate >= 22.0 and q_grade in {"A", "B"} and not is_trad_value:
         head = "高景气成长溢价"
+    elif is_trad_value and disc is not None and disc <= -5.0:
+        head = "估值高于同业中枢"
     elif pe is not None and pe >= 60.0 and growth_rate < 20.0:
         head = "高估值波动观察"
     elif disc is not None and disc <= -8.0:
-        head = "估值中枢偏上"
+        head = "估值高于同业中枢" if is_trad_value else "估值中枢偏上"
     else:
         head = "合理估值区间"
 

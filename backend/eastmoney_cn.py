@@ -821,7 +821,7 @@ def fetch_cn_em_liquidity_snapshot(
                 "invt": 2,
                 "fid": "f6",
                 "fs": fs,
-                "fields": "f12,f13,f14,f2,f3,f5,f6,f8,f9,f20,f21,f23",
+                "fields": "f12,f13,f14,f2,f3,f5,f6,f8,f9,f20,f21,f23,f100",
             },
             force=force,
         )
@@ -851,10 +851,14 @@ def fetch_cn_em_liquidity_snapshot(
             if total_cap_yi is not None and total_cap_yi < float(min_cap_yi):
                 continue
             seen.add(sym)
+            raw_ind = str(row.get("f100") or "").strip()
+            ind_clean = "" if raw_ind in {"", "-", "--"} else raw_ind
             out.append(
                 {
                     "symbol": sym,
                     "name": name,
+                    "industry": ind_clean,
+                    "sector": ind_clean,
                     "price": round(price, 3),
                     "chg_pct": _safe_float(row.get("f3")),
                     "volume": _safe_float(row.get("f5")),
@@ -919,7 +923,7 @@ def fetch_cn_em_l0_cross_section(
                 "invt": 2,
                 "fid": "f6",
                 "fs": fs,
-                "fields": "f12,f13,f14,f2,f3,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23",
+                "fields": "f12,f13,f14,f2,f3,f6,f8,f9,f10,f15,f16,f17,f18,f20,f21,f23,f100",
             },
             force=force if pn == 1 else False,
         )
@@ -943,10 +947,14 @@ def fetch_cn_em_l0_cross_section(
             tcap_cny = _safe_float(row.get("f20")) or 0.0
             fcap_cny = _safe_float(row.get("f21")) or 0.0
             seen.add(sym)
+            raw_ind = str(row.get("f100") or "").strip()
+            ind_clean = "" if raw_ind in {"", "-", "--"} else raw_ind
             out.append(
                 {
                     "symbol": sym,
                     "name": name,
+                    "industry": ind_clean,
+                    "sector": ind_clean,
                     "price": round(px, 3),
                     "prev_close": round(prev_c, 3),
                     "open": _safe_float(row.get("f17")) or px,

@@ -90,7 +90,15 @@ def summarize_pick_card(card):
         return {}
     sp = card.get("strategy_pod") if isinstance(card.get("strategy_pod"), dict) else {}
     pod_id = sp.get("pod_id") or ""
-    tactic = sp.get("tactical_tag") or card.get("tactical_tag") or card.get("category_label") or ""
+    tactic = (
+        sp.get("pod_label")
+        or sp.get("tactical_tag")
+        or card.get("pod_label")
+        or card.get("tactic")
+        or card.get("tactical_tag")
+        or card.get("category_label")
+        or ""
+    )
     track = card.get("asset_track") or ("ETF" if (card.get("is_etf") or card.get("asset_class") == "etf") else "EQUITY")
     sig_track = card.get("signal_track") or ""
     osr = card.get("osr")
@@ -394,7 +402,15 @@ def _summarize_state_card(card: Any) -> dict[str, Any]:
         return {}
     sp = card.get("strategy_pod") if isinstance(card.get("strategy_pod"), dict) else {}
     pod_id = str(sp.get("pod_id") or "")
-    tactic = str(sp.get("tactical_tag") or card.get("tactical_tag") or card.get("category_label") or "")
+    tactic = str(
+        sp.get("pod_label")
+        or sp.get("tactical_tag")
+        or card.get("pod_label")
+        or card.get("tactic")
+        or card.get("tactical_tag")
+        or card.get("category_label")
+        or ""
+    )
     is_etf = bool(card.get("is_etf") or card.get("asset_class") == "etf")
     track = str(card.get("asset_track") or ("ETF" if is_etf else "EQUITY"))
     sig_track = str(card.get("signal_track") or "")
@@ -488,6 +504,19 @@ def build_audit_markdown(
     git_log3 = _run_cmd(["git", "log", "-n", "3", "--oneline"])["stdout"].strip()
     git_show_stat = _run_cmd(["git", "show", "--stat", "--format=medium", "HEAD"])["stdout"].strip()
     backend_diff_stat = _run_cmd(["git", "show", "--stat", "--format=", "HEAD", "--", "backend/"])["stdout"].strip()
+    diff_section_header = "--- backend/ diff stat (HEAD) ---"
+    if not backend_diff_stat:
+        for depth in (3, 2, 1):
+            fallback_res = _run_cmd(
+                ["git", "diff", f"HEAD~{depth}..HEAD", "--stat", "--", "backend/", "frontend/", "worker/"]
+            )
+            fb_txt = fallback_res["stdout"].strip()
+            if fallback_res["returncode"] == 0 and fb_txt:
+                backend_diff_stat = fb_txt
+                diff_section_header = (
+                    f"--- cumulative business diff (git diff HEAD~{depth}..HEAD --stat -- backend/ frontend/ worker/) ---"
+                )
+                break
     crlf_info = _scan_repo_crlf()
     pytest_ast = _scan_pytest_current_test_ast()
     local_spa = _compute_local_spa_fingerprints()
@@ -560,8 +589,8 @@ def build_audit_markdown(
         "```text",
         git_show_stat,
         "",
-        "--- backend/ diff stat ---",
-        backend_diff_stat or "(no backend/ changes in HEAD)",
+        diff_section_header,
+        backend_diff_stat or "(no backend/frontend/worker changes in recent 3 commits)",
         "```",
         "",
         "## 2. Local Verification Native Receipts",

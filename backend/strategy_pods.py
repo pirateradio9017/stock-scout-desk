@@ -2248,6 +2248,7 @@ def serialize_pod_signal(sig: PodSignal) -> dict[str, Any]:
     return {
         "pod_id": sig.pod_id,
         "pod_ids": list(sig.pod_ids),
+        "pod_label": sig.tactical_tag,
         "tactical_tag": sig.tactical_tag,
         "track": sig.track,
         "pod_score": sig.pod_score,
@@ -2329,6 +2330,9 @@ def evaluate_and_attach_pod_contract(
     merged = merge_symbol_pod_signals(sigs)
     payload = serialize_pod_signal(merged)
     ev["strategy_pod"] = payload
+    ev["pod_label"] = merged.tactical_tag
+    ev["tactical_tag"] = merged.tactical_tag
+    ev["tactic"] = merged.tactical_tag
     if merged.pod_id == "etf_momentum" or "etf_momentum" in merged.pod_ids:
         ev["etf_momentum_score"] = merged.pod_score
     qs = ev.get("quant_signals")

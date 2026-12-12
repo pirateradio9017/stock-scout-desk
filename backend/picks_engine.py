@@ -1332,6 +1332,8 @@ def _enrich_pick_item(
         base_weakest = sanitize_intraday_tail_copy(base_weakest, market, now_dt=now_dt)
         conv_label = sanitize_intraday_tail_copy(conv_label, market, now_dt=now_dt)
 
+    sp_item = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else None
+    pod_lbl_item = str((sp_item or {}).get("tactical_tag") or (sp_item or {}).get("pod_label") or "").strip()
     enriched_card = {
         "symbol": item["symbol"],
         "name": item["name"],
@@ -1374,6 +1376,9 @@ def _enrich_pick_item(
         "high_vol_speculative": is_spec_hv,
         "category": category,
         "category_label": CATEGORY_LABELS[category],
+        "pod_label": pod_lbl_item,
+        "tactical_tag": pod_lbl_item or CATEGORY_LABELS[category],
+        "tactic": pod_lbl_item or CATEGORY_LABELS[category],
         "leveraged": bool(item.get("leveraged", False)),
         "is_watchlist": bool(item.get("is_watchlist", False)),
         "as_of_date": item.get("as_of_date", ""),
@@ -1484,13 +1489,13 @@ def _enrich_pick_item(
     return apply_self_critique_gate(enriched_card, ohlcv_df=ohlcv_df, market=market)
 
 
-def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, int, float, float, float, float, str]:
+def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, int, int, float, float, float, float, str]:
     tier_ord = {"A": 4, "B": 3, "C": 2, "D": 1}.get(str(x.get("conviction_tier") or "C"), 2)
     dp = x.get("decision_plan") if isinstance(x.get("decision_plan"), dict) else {}
     sz = x.get("sizing") if isinstance(x.get("sizing"), dict) else {}
     has_sizing = (
         (dp.get("exec_shares") is not None and float(dp.get("campaign_max_pct") or 0.0) > 0.0)
-        or (sz.get("exec_shares") is not None and float(sz.get("campaign_max_pct") or sz.get("portfolio_position_pct") or 0.0) > 0.0)
+        or (sz.get("exec_shares") is not None and float(sz.get("portfolio_position_pct") or sz.get("campaign_max_pct") or 0.0) > 0.0)
         or (x.get("exec_shares") is not None and float(x.get("campaign_max_pct") or x.get("position_pct") or 0.0) > 0.0)
     )
     exec_sh = int(
@@ -1499,6 +1504,7 @@ def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, int, float, float, flo
         else (sz.get("exec_shares", sz.get("shares", 0)) if sz else (x.get("exec_shares") or 0))
     )
     unexec_pen = 1 if (has_sizing and exec_sh <= 0) else 0
+    crowded_pen = 1 if x.get("crowded_high_ivol_penalized") else 0
     c_score = int(x.get("conviction_score") or 0)
     pil = x.get("pillars") if isinstance(x.get("pillars"), dict) else {}
     raw_total = float(x.get("raw_total_score") or pil.get("raw_total_score") or dp.get("raw_total_score") or c_score)
@@ -1506,7 +1512,7 @@ def _setup_sort_key(x: dict[str, Any]) -> tuple[int, int, int, float, float, flo
     rs_rank = float(dt.get("rs_pct_rank") or x.get("rs_pct_rank") or 0.0)
     net_rr = float(x.get("net_reward_risk") or 0.0)
     r_score = float(x.get("rank_score") or x.get("fusion_score") or 0.0)
-    return (-tier_ord, unexec_pen, -c_score, -raw_total, -rs_rank, -net_rr, -r_score, x["symbol"])
+    return (-tier_ord, unexec_pen, crowded_pen, -c_score, -raw_total, -rs_rank, -net_rr, -r_score, x["symbol"])
 
 
 _DEFENSIVE_HEDGE_ETFS: frozenset[str] = frozenset({
@@ -1727,7 +1733,7 @@ def _route_production_dual_track_portfolio(
 
     synced_picks: list[dict[str, Any]] = []
     for it in routed_picks:
-        cp = dict(it)
+        cp = apply_self_critique_gate(dict(it), market=mkt_u)
         if isinstance(cp.get("decision_plan"), dict):
             dp_cp = dict(cp["decision_plan"])
             dp_cp["signal_track"] = cp.get("signal_track")
@@ -4871,7 +4877,7 @@ def _run_daily_picks_locked(
             {
                 "ok": True,
                 "engine_version": "TRADING_DESK_FUSION_V4",
-                "schema_version": "4.4_DUAL_REALTIME_2_0",
+                "schema_version": "phase3b",
                 "snapshot_role": "OFFICIAL_BENCHMARK",
                 "official_session_phase": official_phase,
                 "execution_mode": "LIVE" if live else "OFFLINE",
@@ -4942,7 +4948,7 @@ def _run_daily_picks_locked(
                 "etf_top_picks": etf_top_picks,
                 "etf_pullback_watch": etf_pullback_watch,
                 "bottom_ignition_picks": bottom_ignition_picks,
-                "schema_version": "phase3a",
+                "schema_version": "phase3b",
                 "legacy_schema_needs_rebalance": False,
             }
         )
@@ -8431,10 +8437,10 @@ def _trigger_picks_bg_refresh_async(mkt: str, snapshot: dict[str, Any]) -> None:
 
 
 def _is_legacy_pre_phase3a_snapshot(snapshot: dict[str, Any] | None, market: str = "US") -> bool:
-    """Detect snapshots persisted prior to Phase 3A schema (missing asset track / OSR / critique audit fields)."""
+    """Detect snapshots persisted prior to Phase 3A/3B schema (missing asset track / OSR / critique audit fields)."""
     if not isinstance(snapshot, dict):
         return False
-    if snapshot.get("schema_version") == "phase3a":
+    if snapshot.get("schema_version") in {"phase3b", "phase3a"}:
         return False
     for lk in ("top_picks", "etf_top_picks", "pullback_watch"):
         arr = snapshot.get(lk)
@@ -8445,7 +8451,7 @@ def _is_legacy_pre_phase3a_snapshot(snapshot: dict[str, Any] | None, market: str
                 continue
             if "is_etf" not in it or "osr" not in it or "critique_passed" not in it:
                 return True
-    return snapshot.get("schema_version") not in {"phase3a", "phase3a_upgraded"}
+    return snapshot.get("schema_version") not in {"phase3b", "phase3a", "phase3a_upgraded"}
 
 
 def _upgrade_legacy_snapshot_in_place(snapshot: dict[str, Any], market: str) -> bool:

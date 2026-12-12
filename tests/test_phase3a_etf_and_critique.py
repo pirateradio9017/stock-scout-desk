@@ -699,7 +699,7 @@ def test_e2e_run_daily_picks_phase3a_etf_split_and_osr_veto(monkeypatch, tmp_pat
         assert e_card["is_intraday_t0"] == tr["is_intraday_t0"]
         assert e_card["etf_settlement_label"] == tr["etf_settlement_label"]
         assert e_card["osr"] == 0.0
-    assert snap.get("schema_version") == "phase3a"
+    assert snap.get("schema_version") == "phase3b"
     assert snap.get("legacy_schema_needs_rebalance") is False
 
 

@@ -36,8 +36,11 @@ OSR_BAND_LOW_MULT = 1.03
 OSR_BAND_HIGH_MULT = 1.18
 OSR_VETO_THRESHOLD = 0.85
 OSR_VOL_THRUST_LIBERATION = 1.35
-HIGH_POS_60D_THRESHOLD = 0.70
+HIGH_POS_60D_THRESHOLD = 0.65
 HIGH_MA20_EXT_THRESHOLD = 0.12
+NEAR_52W_HIGH_THRESHOLD = -0.15
+PULLBACK_HIGH_OSR_THRESHOLD = 0.60
+EXTREME_CROWDING_PCT_THRESHOLD = 95.0
 
 LEADER_BREAKOUT_POD_IDS: frozenset[str] = frozenset({
     "US_PEAD_AVWAP",
@@ -47,6 +50,27 @@ LEADER_BREAKOUT_POD_IDS: frozenset[str] = frozenset({
     "CN_20CM_HTF",
 })
 REVERSAL_POD_IDS: frozenset[str] = frozenset({"US_CONNORS_MR", "CN_FREEZE_SURVIVOR"})
+TRADITIONAL_VALUE_CLUSTERS: frozenset[str] = frozenset({
+    "CN_ENERGY",
+    "CN_OIL",
+    "CN_UTIL",
+    "CN_BANK",
+    "CN_DIV",
+    "CN_INS",
+    "CN_INFRA",
+    "CN_TRANS",
+    "CN_REAL",
+    "CN_ENV",
+    "CN_TELECOM",
+    "US_ENERGY",
+    "US_UTIL",
+    "US_STAPLE",
+    "US_TELECOM",
+    "US_REIT",
+})
+_TRADITIONAL_VALUE_NAME_RE = re.compile(
+    r"神华|煤业|煤炭|焦煤|电力|水电|核电|广核|华能|大唐|国电|电投|银行|高速|港口|水务|燃气|石油|石化|海油|电信|移动|联通"
+)
 
 _OVERHEAD_BREAKOUT_RE = re.compile(
     r"突破主升|右侧主升|主升突破|上方无阻力|无明显阻力|阻力真空|蓝天行情"
@@ -55,8 +79,9 @@ _LEADER_LABEL_RE = re.compile(
     r"领涨龙头|右侧主升|主线进攻突破轨|主升突破|主升通道|主升浪|强势领涨|领涨|领跑"
 )
 _BOTTOM_IGNITION_RE = re.compile(
-    r"低位出现机构放量点火|底部放量点火|低位放量点火|底部启动|低位潜伏|底部吸筹|底部点火"
+    r"低位出现机构放量点火|底部放量点火|低位放量点火|底部启动|底部潜伏|低位潜伏|底部吸筹|底部点火|低位启动"
 )
+_GROWTH_PREMIUM_RE = re.compile(r"高景气成长溢价")
 _VALUATION_SAFE_RE = re.compile(
     r"高安全边际|深度低估安全垫|低估安全垫|低估价值底|低估价值|安全边际高|安全边际充足|价值洼地|估值低估|估值便宜"
 )
@@ -264,16 +289,20 @@ def _rewrite_card_texts(
 
     sp = card.get("strategy_pod")
     if isinstance(sp, dict):
-        tt = sp.get("tactical_tag")
-        if isinstance(tt, str) and tt and pattern.search(tt):
-            sp_copy = dict(sp)
-            sp_copy["tactical_tag"] = pattern.sub(replacement, tt)
+        sp_copy = dict(sp)
+        sp_changed = False
+        for sk in ("tactical_tag", "pod_label"):
+            tt = sp_copy.get(sk)
+            if isinstance(tt, str) and tt and pattern.search(tt):
+                sp_copy[sk] = pattern.sub(replacement, tt)
+                sp_changed = True
+        if sp_changed:
             card["strategy_pod"] = sp_copy
             changed = True
             qs = card.get("quant_signals")
             if isinstance(qs, dict):
                 qs_copy = dict(qs)
-                qs_copy["tactical_tag"] = sp_copy["tactical_tag"]
+                qs_copy["tactical_tag"] = sp_copy.get("tactical_tag")
                 card["quant_signals"] = qs_copy
 
     for list_k in ("triggered_labels", "short_playbooks"):
@@ -432,6 +461,113 @@ def _detect_valuation_or_loss_risk(card: Mapping[str, Any]) -> bool:
     if isinstance(pil, Mapping) and isinstance(pil.get("hard_cap_notes"), list):
         risk_blobs.extend(str(x) for x in pil["hard_cap_notes"])
     return any(_VALUATION_RISK_TEXT_RE.search(b) for b in risk_blobs if b)
+
+
+def _resolve_pct_from_52w_high(
+    card: Mapping[str, Any],
+    ind: Mapping[str, Any],
+    tp: Mapping[str, Any],
+    ohlcv_df: pd.DataFrame | Mapping[str, Any] | None = None,
+) -> float | None:
+    """Resolve signed fractional distance from 52-week high (e.g. -0.048 for 4.8% below 52w high)."""
+    for src in (card, ind):
+        raw_frac = _sf(src.get("pct_from_52w_high"))
+        if raw_frac is not None:
+            return (raw_frac / 100.0) if (raw_frac < -1.0 or raw_frac > 1.0) else raw_frac
+
+    dist_252 = _sf(ind.get("dist_high252_pct"))
+    if dist_252 is None:
+        dist_252 = _sf(card.get("dist_high252_pct"))
+    if dist_252 is not None:
+        return dist_252 / 100.0
+
+    for dd_src in (card, card.get("valuation"), card.get("setup_valuation")):
+        if isinstance(dd_src, Mapping) and dd_src.get("drawdown_52w_pct") is not None:
+            dd_v = _sf(dd_src.get("drawdown_52w_pct"))
+            # Guard against 0.0 default when dist_high252_pct was absent unless high_52w confirms it
+            if dd_v is not None and abs(dd_v) > 0.0:
+                return -abs(dd_v) / 100.0
+
+    px = _sf(tp.get("price")) or _sf(card.get("price")) or _sf(ind.get("close"))
+    hi52 = _sf(card.get("high_52w")) or _sf(ind.get("high_52w"))
+    if px is not None and hi52 is not None and px > 0 and hi52 > 0:
+        return (px / hi52) - 1.0
+
+    if ohlcv_df is not None:
+        h_arr, _, c_arr, _ = _extract_hlcv_arrays(ohlcv_df)
+        if len(c_arr) >= 60 and len(h_arr) >= 60:
+            hi_w = float(np.max(h_arr[-min(len(h_arr), 252) :]))
+            if hi_w > 0:
+                return (float(c_arr[-1]) / hi_w) - 1.0
+    return None
+
+
+def _is_traditional_value_sector(card: Mapping[str, Any]) -> bool:
+    cl = str(card.get("cluster") or card.get("sector") or "").strip().upper()
+    if cl in TRADITIONAL_VALUE_CLUSTERS:
+        return True
+    nm = str(card.get("name") or "").strip()
+    return bool(nm and _TRADITIONAL_VALUE_NAME_RE.search(nm))
+
+
+def _is_high_ivol_flagged(card: Mapping[str, Any]) -> bool:
+    if bool(card.get("high_ivol_top_decile")):
+        return True
+    qs = card.get("quant_signals")
+    if isinstance(qs, Mapping) and bool(qs.get("high_ivol_top_decile")):
+        return True
+    badges = card.get("quant_badges")
+    if isinstance(badges, list):
+        for b in badges:
+            if isinstance(b, Mapping) and (
+                str(b.get("key") or "") == "ivol" and "高IVOL" in str(b.get("label") or "")
+            ):
+                return True
+            if isinstance(b, str) and "高IVOL" in b:
+                return True
+    return False
+
+
+def _apply_conviction_deduction_and_tier_cap(
+    card: dict[str, Any],
+    *,
+    deduct_pts: int,
+    max_tier: str = "B",
+    min_score: int = 35,
+) -> None:
+    cur_sc = _sf(card.get("conviction_score"))
+    if cur_sc is not None:
+        new_sc = max(min_score, int(round(cur_sc)) - int(deduct_pts))
+        card["conviction_score"] = new_sc
+    else:
+        new_sc = None
+
+    raw_tot = _sf(card.get("raw_total_score"))
+    if raw_tot is not None:
+        card["raw_total_score"] = max(min_score, int(round(raw_tot)) - int(deduct_pts))
+
+    tier_rank = {"A": 4, "B": 3, "C": 2, "D": 1}
+    cur_tier = str(card.get("conviction_tier") or "").strip().upper()
+    if cur_tier in tier_rank:
+        eff_tier = cur_tier
+        if tier_rank[eff_tier] > tier_rank.get(max_tier, 3):
+            eff_tier = max_tier
+        if new_sc is not None and new_sc < 62 and eff_tier in {"A", "B"}:
+            eff_tier = "C"
+        card["conviction_tier"] = eff_tier
+
+    rk_sc = _sf(card.get("rank_score"))
+    if rk_sc is not None:
+        card["rank_score"] = round(max(10.0, rk_sc - float(deduct_pts)), 2)
+
+    dp = card.get("decision_plan")
+    if isinstance(dp, dict):
+        dp_cp = dict(dp)
+        if new_sc is not None:
+            dp_cp["conviction_score"] = new_sc
+        if card.get("conviction_tier"):
+            dp_cp["conviction_tier"] = card["conviction_tier"]
+        card["decision_plan"] = dp_cp
 
 
 def enforce_card_consistency(
@@ -596,7 +732,8 @@ def enforce_card_consistency(
                 adjustments.append(f"rule1_neg_resid_vetoed_leader(ir60={resid_ir60})")
 
     # ------------------------------------------------------------------
-    # Rule 2: High Position Forbids "底部启动 / 低位潜伏 / 底部吸筹"
+    # Rule 2 (Dead-Angle A): Near 52W High (<15% drawdown) OR High 60D Position (>0.65)
+    # Forbids "底部启动 / 底部潜伏 / 低位潜伏 / 底部吸筹" across ALL tracks
     # ------------------------------------------------------------------
     raw_pos60 = _sf(out.get("price_pos_60d"))
     if raw_pos60 is None:
@@ -604,6 +741,9 @@ def enforce_card_consistency(
     if raw_pos60 is None:
         raw_pos60 = _sf(ind.get("pos60_pct"))
     price_pos_60d = (raw_pos60 / 100.0) if (raw_pos60 is not None and raw_pos60 > 1.0) else raw_pos60
+
+    pct_from_52w_high = _resolve_pct_from_52w_high(out, ind, tp, ohlcv_df=ohlcv_df)
+    near_52w_high = bool(pct_from_52w_high is not None and pct_from_52w_high > NEAR_52W_HIGH_THRESHOLD)
 
     ma20_ext = _sf(out.get("ma20_ext"))
     if ma20_ext is None:
@@ -621,26 +761,39 @@ def enforce_card_consistency(
                     ma20_ext = float(c_arr[-1]) / m20 - 1.0
 
     is_high_pos = bool(
-        (price_pos_60d is not None and price_pos_60d > HIGH_POS_60D_THRESHOLD)
+        near_52w_high
+        or (price_pos_60d is not None and price_pos_60d > HIGH_POS_60D_THRESHOLD)
         or (ma20_ext is not None and ma20_ext > HIGH_MA20_EXT_THRESHOLD)
     )
+    sig_trk_now = str(out.get("signal_track") or "").strip().upper()
+    is_pullback_track = bool(
+        sig_trk_now == "PULLBACK_DIP"
+        or str(out.get("category") or "").strip().lower() == "dip"
+    )
     if is_high_pos:
-        high_repl = (
-            "高位博弈"
-            if (
-                (ma20_ext is not None and ma20_ext > HIGH_MA20_EXT_THRESHOLD)
-                or (price_pos_60d is not None and price_pos_60d > 0.85)
+        if is_pullback_track:
+            high_repl = "强势回踩" if near_52w_high else "趋势中继"
+        else:
+            high_repl = (
+                "高位博弈"
+                if (
+                    near_52w_high
+                    or (ma20_ext is not None and ma20_ext > HIGH_MA20_EXT_THRESHOLD)
+                    or (price_pos_60d is not None and price_pos_60d > 0.80)
+                )
+                else "趋势中继"
             )
-            else "趋势中继"
-        )
         scrubbed_r2 = _rewrite_card_texts(
             out,
             _BOTTOM_IGNITION_RE,
             high_repl,
-            fields=("category_label", "tactical_tag", "catalyst_note", "action_plan", "valuation_tag", "why_now", "risk_note"),
+            fields=("category_label", "tactic", "tactical_tag", "pod_label", "catalyst_note", "action_plan", "valuation_tag", "why_now", "risk_note"),
         )
+        if bool(out.get("bottom_vol_ignition")):
+            out["bottom_vol_ignition"] = False
+            scrubbed_r2 = True
         if str(out.get("category") or "").lower() == "ignition":
-            out["category"] = "watch" if (neg_resid_mom or not critique_passed) else "leader"
+            out["category"] = "dip" if is_pullback_track else ("watch" if (neg_resid_mom or not critique_passed) else "leader")
             out["category_label"] = high_repl
             scrubbed_r2 = True
         if scrubbed_r2:
@@ -648,18 +801,142 @@ def enforce_card_consistency(
 
     # ------------------------------------------------------------------
     # Rule 3: High Valuation / Loss Risk Forbids "高安全边际 / 低估价值底"
+    #         + Traditional Value Sector Forbids "高景气成长溢价"
     # ------------------------------------------------------------------
     if (not is_etf) and _detect_valuation_or_loss_risk(out):
         scrubbed_r3 = _rewrite_card_texts(
             out,
             _VALUATION_SAFE_RE,
             "技术博弈·严守止损纪律",
-            fields=("valuation_tag", "catalyst_note", "action_plan", "why_now", "risk_note", "tactical_tag", "category_label"),
+            fields=("valuation_tag", "catalyst_note", "action_plan", "why_now", "risk_note", "tactic", "tactical_tag", "category_label"),
         )
         if scrubbed_r3:
             _append_resistance_note(out, "技术博弈·严守止损纪律")
             adjustments.append("rule3_valuation_risk_aligned_tech_discipline")
 
+    if (not is_etf) and _is_traditional_value_sector(out):
+        val_obj = out.get("valuation") or out.get("setup_valuation") or {}
+        disc_v = _sf(val_obj.get("pe_discount_pct")) if isinstance(val_obj, Mapping) else None
+        val_repl = (
+            "估值高于同业中枢"
+            if ((disc_v is not None and disc_v < 0.0) or "溢价" in str(out.get("valuation_tag") or ""))
+            else "周期盈利修复·估值中性"
+        )
+        scrubbed_val_sec = _rewrite_card_texts(
+            out,
+            _GROWTH_PREMIUM_RE,
+            val_repl,
+            fields=("valuation_tag", "catalyst_note", "action_plan", "why_now", "risk_note"),
+        )
+        if scrubbed_val_sec:
+            adjustments.append(f"rule3_value_sector_pe_premium_aligned({val_repl})")
+
+    # ------------------------------------------------------------------
+    # Dead-Angle B: >=95% Extreme Sector Crowding + High IVOL in RIGHT_SIDE_LEADER
+    # ------------------------------------------------------------------
+    crowd_pct = _sf(out.get("sector_crowding_pct"))
+    high_ivol = _is_high_ivol_flagged(out)
+    sig_trk_cur = str(out.get("signal_track") or "").strip().upper()
+    in_right_leader = bool(
+        sig_trk_cur == "RIGHT_SIDE_LEADER"
+        or str(out.get("category") or "").strip().lower() == "leader"
+    )
+    if (
+        not is_etf
+        and crowd_pct is not None
+        and crowd_pct >= EXTREME_CROWDING_PCT_THRESHOLD
+        and high_ivol
+        and in_right_leader
+        and not any(str(a).startswith("crowded_high_ivol_leader_penalty") for a in adjustments)
+    ):
+        _apply_conviction_deduction_and_tier_cap(out, deduct_pts=10, max_tier="B")
+        out["crowded_high_ivol_penalized"] = True
+        if isinstance(out.get("dual_track"), dict):
+            dt_cr = dict(out["dual_track"])
+            if _sf(dt_cr.get("track_a_score")) is not None:
+                dt_cr["track_a_score"] = round(max(0.0, float(dt_cr["track_a_score"]) - 18.0), 2)
+            out["dual_track"] = dt_cr
+        if str(out.get("action") or "").upper() == "BUY_BREAKOUT":
+            out["action"] = "WAIT_PULLBACK"
+            if "action_short" in out:
+                out["action_short"] = "等回踩"
+        _append_resistance_note(
+            out,
+            f"板块拥挤度达 {crowd_pct:.0f}% 分位且叠加高IVOL警戒(前10%)，严禁右侧追高，已扣分压降顺位",
+        )
+        adjustments.append(f"crowded_high_ivol_leader_penalty(crowd={crowd_pct:.0f}%,deduct=10)")
+
+    # ------------------------------------------------------------------
+    # Dead-Angle C: High OSR (>=0.60) in PULLBACK_DIP Penalty & Bounce-Only Warning
+    # ------------------------------------------------------------------
+    sig_trk_pb = str(out.get("signal_track") or "").strip().upper()
+    in_pullback_dip = bool(
+        sig_trk_pb == "PULLBACK_DIP"
+        or str(out.get("category") or "").strip().lower() == "dip"
+    )
+    if (
+        not is_etf
+        and osr_val >= PULLBACK_HIGH_OSR_THRESHOLD
+        and in_pullback_dip
+        and critique_passed
+        and not any(str(a).startswith("pullback_high_osr_penalty") for a in adjustments)
+    ):
+        osr_deduct = 8 if osr_val >= 0.70 else 6
+        _apply_conviction_deduction_and_tier_cap(out, deduct_pts=osr_deduct, max_tier="B")
+        if isinstance(out.get("dual_track"), dict):
+            dt_osr = dict(out["dual_track"])
+            if _sf(dt_osr.get("track_b_score")) is not None:
+                dt_osr["track_b_score"] = round(max(0.0, float(dt_osr["track_b_score"]) - float(osr_deduct)), 2)
+            out["dual_track"] = dt_osr
+        _append_resistance_note(
+            out,
+            f"上方密集套牢区（OSR {osr_val:.2f}），仅限快进快出博反抽",
+        )
+        _append_quant_badge(
+            out,
+            key="overhead_osr_pb",
+            label=f"密集套牢 OSR {osr_val:.2f}",
+            tone="ochre",
+            tip=f"上方密集套牢区（OSR {osr_val:.2f} >= 0.60），已扣减 {osr_deduct} 分并锁 B 级上限，仅限快进快出博反抽",
+        )
+        adjustments.append(f"pullback_high_osr_penalty(osr={osr_val:.2f},deduct={osr_deduct})")
+
+    # ------------------------------------------------------------------
+    # Track-Tactic Alignment & Phase 3B Pod Label Passthrough
+    #   - Active Strategy Pod -> expose `pod_label` / `tactic` / `tactical_tag`
+    #   - Generic card on `PULLBACK_DIP` -> NEVER display contradictory `右侧主升`
+    # ------------------------------------------------------------------
+    sp_final = out.get("strategy_pod") if isinstance(out.get("strategy_pod"), Mapping) else None
+    if sp_final and sp_final.get("pod_id"):
+        pod_lbl = str(sp_final.get("tactical_tag") or sp_final.get("pod_label") or "").strip()
+        if pod_lbl:
+            sp_mut = dict(sp_final)
+            sp_mut["pod_label"] = pod_lbl
+            out["strategy_pod"] = sp_mut
+            out["pod_label"] = pod_lbl
+            out["tactical_tag"] = pod_lbl
+            out["tactic"] = pod_lbl
+    else:
+        out["pod_label"] = ""
+        final_trk = str(out.get("signal_track") or "").strip().upper()
+        if final_trk == "PULLBACK_DIP":
+            pb_lbl = "强势回踩" if is_high_pos else "回踩低吸"
+            if str(out.get("category") or "").strip().lower() == "leader" or str(out.get("category_label") or "").strip() == "右侧主升":
+                out["category"] = "dip"
+                out["category_label"] = pb_lbl
+                adjustments.append(f"track_tactic_aligned({pb_lbl})")
+            for tk_k in ("tactic", "tactical_tag"):
+                cur_tv = str(out.get(tk_k) or "").strip()
+                if cur_tv in {"", "右侧主升"}:
+                    out[tk_k] = str(out.get("category_label") or pb_lbl)
+        else:
+            base_lbl = str(out.get("tactical_tag") or out.get("tactic") or out.get("category_label") or "").strip()
+            if base_lbl:
+                out.setdefault("tactic", base_lbl)
+                out.setdefault("tactical_tag", base_lbl)
+
+    if pct_from_52w_high is not None:
+        out["pct_from_52w_high"] = round(float(pct_from_52w_high), 4)
     out["critique_passed"] = bool(critique_passed)
     out["osr"] = round(float(osr_val), 4)
     out["osr_vol_thrust"] = round(float(vol_thrust_val), 4)

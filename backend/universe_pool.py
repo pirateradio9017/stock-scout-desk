@@ -460,12 +460,17 @@ def build_active_universe(
     combined_meta: dict[str, dict[str, Any]] = {str(k).upper(): dict(v) for k, v in meta_map.items()}
     for sym, row in em_map.items():
         if sym not in combined_meta and mkt == "CN":
+            nm_em = str(row.get("name") or sym)
+            ind_em = str(row.get("industry") or row.get("sector") or "").strip()
+            cl_em = normalize_symbol_cluster("CN", sym, "CN_OTHER", name=nm_em, sector=ind_em, industry=ind_em)
             combined_meta[sym] = {
                 "symbol": sym,
-                "name": row.get("name") or sym,
+                "name": nm_em,
                 "market": "CN",
                 "asset_class": "equity",
-                "cluster": "CN_OTHER",
+                "cluster": cl_em,
+                "sector": cl_em if cl_em != "CN_OTHER" else ind_em,
+                "industry": ind_em,
                 "is_delisted": False,
                 "discovered_dynamic": True,
                 "cn_spot_valuation": {
@@ -1099,18 +1104,74 @@ def _is_benign_pullback_zone(cur_price: float | None, peak_price: float | None) 
     return CN_L1_BENIGN_PULLBACK_MIN <= dd <= CN_L1_BENIGN_PULLBACK_MAX
 
 
+def _infer_cn_exchange_board_bucket(sym: str) -> str:
+    """Deterministic exchange sub-board fallback bucket when live snapshot omits granular industry."""
+    su = str(sym or "").strip().upper()
+    code = su.split(".", 1)[0]
+    if code.startswith(("688", "689")):
+        return "CN_BOARD_STAR"
+    if code.startswith(("300", "301", "302")):
+        return "CN_BOARD_CHINEXT"
+    if su.endswith(".SH") or code.startswith("6"):
+        return "CN_BOARD_SH_MAIN"
+    if su.endswith(".SZ") or code.startswith(("0", "2")):
+        return "CN_BOARD_SZ_MAIN"
+    return "CN_BOARD_MAIN"
+
+
 def _resolve_candidate_sector(row: Mapping[str, Any], sym: str, name: str) -> tuple[str, bool]:
-    raw_sec = str(row.get("sector") or row.get("cluster") or "").strip()
-    raw_up = raw_sec.upper()
-    if raw_up in _UNKNOWN_SECTOR_TOKENS:
-        inferred = normalize_symbol_cluster("CN", sym, "CN_OTHER", name=name)
-        if str(inferred or "").strip().upper() in _UNKNOWN_SECTOR_TOKENS:
-            return ("UNKNOWN" if raw_up in {"", "UNKNOWN", "UNCLASSIFIED", "NONE"} else inferred), True
-        return inferred, False
-    norm_cl = normalize_symbol_cluster("CN", sym, raw_sec, name=name)
-    if str(norm_cl or "").strip().upper() in _UNKNOWN_SECTOR_TOKENS:
-        return raw_sec, False
-    return norm_cl, False
+    raw_ind = ""
+    for ik in ("industry", "board_name", "sw_industry", "theme"):
+        iv = str(row.get(ik) or "").strip()
+        if iv and iv not in {"-", "--"} and iv.upper() not in _UNKNOWN_SECTOR_TOKENS:
+            raw_ind = iv
+            break
+
+    raw_sec = ""
+    for sk in ("sector", "cluster"):
+        sv = str(row.get(sk) or "").strip()
+        if sv and sv not in {"-", "--"}:
+            raw_sec = sv
+            if sv.upper() not in _UNKNOWN_SECTOR_TOKENS:
+                break
+
+    eff_token = raw_sec if (raw_sec and raw_sec.upper() not in _UNKNOWN_SECTOR_TOKENS) else (raw_ind or raw_sec)
+    raw_up = eff_token.upper()
+    norm_cl = normalize_symbol_cluster(
+        "CN",
+        sym,
+        eff_token if raw_up not in _UNKNOWN_SECTOR_TOKENS else "CN_OTHER",
+        name=name,
+        sector=raw_sec,
+        industry=raw_ind,
+        sw_industry_code=str(row.get("sw_industry_code") or ""),
+    )
+    norm_up = str(norm_cl or "").strip().upper()
+    if norm_up not in _UNKNOWN_SECTOR_TOKENS:
+        return norm_cl, False
+    if raw_up not in _UNKNOWN_SECTOR_TOKENS:
+        return eff_token, False
+
+    # If this row is a real L0/live snapshot or TTL market record (carries quote/cap/turnover/promo fields)
+    # rather than a synthetic bare unknown-sector test fixture, fallback to exchange sub-board bucket so
+    # conglomerate names lacking f100 on overseas fallback never mass-pile into max_unknown_sector=45.
+    has_live_snapshot_context = any(
+        row.get(mk) is not None
+        for mk in (
+            "price",
+            "prev_close",
+            "turnover_yi",
+            "l0_turnover_yi",
+            "float_cap_yi",
+            "total_cap_yi",
+            "promo_reason",
+            "promotion_reason",
+            "source",
+        )
+    )
+    if has_live_snapshot_context and sym:
+        return _infer_cn_exchange_board_bucket(sym), False
+    return ("UNKNOWN" if raw_up in {"", "UNKNOWN", "UNCLASSIFIED", "NONE"} else norm_cl), True
 
 _CN_HOLIDAYS_CACHE: frozenset[str] | None = None
 

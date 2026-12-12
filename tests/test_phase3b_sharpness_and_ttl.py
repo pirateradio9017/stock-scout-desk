@@ -681,3 +681,273 @@ def test_cn_pods_rrg_consensus_icepoint_resilient_and_20cm_htf() -> None:
     h3_runaway = h3.copy()
     h3_runaway[k0 + 2] = h3[k0] * 1.09
     assert sp_mod.eval_cn_20cm_htf_breakout(o3, h3_runaway, l3, c3, v3, meta_300) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Self-Critique Dead-Angles A/B/C, Track-Tactic Parity & CN L0->L1 Sector Coverage
+# ---------------------------------------------------------------------------
+
+
+def test_near_52w_high_pullback_never_labeled_bottom_ignition_and_value_pe_copy() -> None:
+    """Dead-Angle A: -4.8% off 52w high in PULLBACK_DIP MUST NOT carry 底部启动/底部潜伏 or 高景气成长溢价 on coal/utility."""
+    from backend.conviction_engine import build_valuation_tag_and_score
+    from backend.self_critique_gate import enforce_card_consistency
+
+    shenhua_card = {
+        "symbol": "601088.SH",
+        "name": "中国神华",
+        "market": "CN",
+        "asset_class": "equity",
+        "cluster": "CN_ENERGY",
+        "signal_track": "PULLBACK_DIP",
+        "category": "ignition",
+        "category_label": "底部启动",
+        "tactic": "底部启动",
+        "tactical_tag": "底部潜伏",
+        "bottom_vol_ignition": True,
+        "drawdown_52w_pct": 4.8,
+        "valuation": {
+            "forward_pe": 14.5,
+            "pe_discount_pct": -16.0,
+            "drawdown_52w_pct": 4.8,
+            "quality_grade": "A",
+            "ni_yoy_pct": 26.0,
+        },
+        "valuation_tag": "高景气成长溢价 (14.50x 动态PE / 较同业中枢溢价16.0%)",
+        "catalyst_note": "底部启动放量信号，低位潜伏配置。",
+        "indicators": {"dist_high252_pct": -4.8, "pos60_pct": 46.0, "resid_ir60": 0.65},
+        "reasoning": {"why_now": "底部启动叠加高景气成长溢价", "short_why": "底部潜伏"},
+    }
+    res = enforce_card_consistency(shenhua_card)
+    assert res["critique_passed"] is True
+    assert res["bottom_vol_ignition"] is False
+    assert res["category"] == "dip"
+    assert res["category_label"] == "强势回踩"
+    assert res["tactic"] == "强势回踩"
+    for forbidden in ("底部启动", "底部潜伏", "低位潜伏", "高景气成长溢价"):
+        assert forbidden not in res["category_label"]
+        assert forbidden not in res["tactic"]
+        assert forbidden not in res["tactical_tag"]
+        assert forbidden not in res["valuation_tag"]
+        assert forbidden not in res["catalyst_note"]
+        assert forbidden not in res["reasoning"]["why_now"]
+    assert "估值高于同业中枢" in res["valuation_tag"]
+
+    # Upstream valuation tag builder must also refuse 高景气成长溢价 on traditional coal/utility stocks
+    v_tag, _ = build_valuation_tag_and_score(
+        "CN",
+        {"symbol": "601088.SH", "name": "中国神华", "cluster": "CN_ENERGY", "asset_class": "equity"},
+        {"trailing_pe": 29.0, "pe_discount_pct": -14.0, "quality_grade": "A", "ni_yoy_pct": 28.0},
+        "dip",
+    )
+    assert "高景气成长溢价" not in v_tag
+    assert "估值高于同业中枢" in v_tag
+
+    # Generic non-pod PULLBACK_DIP card must never retain contradictory 右侧主升 tactic
+    generic_pb = enforce_card_consistency(
+        {
+            "symbol": "000333.SZ",
+            "name": "美的集团",
+            "market": "CN",
+            "asset_class": "equity",
+            "signal_track": "PULLBACK_DIP",
+            "category": "leader",
+            "category_label": "右侧主升",
+            "tactic": "右侧主升",
+            "tactical_tag": "右侧主升",
+            "indicators": {"dist_high252_pct": -18.5, "pos60_pct": 48.0, "resid_ir60": 0.8},
+        }
+    )
+    assert generic_pb["category"] == "dip"
+    assert generic_pb["category_label"] != "右侧主升"
+    assert generic_pb["tactic"] != "右侧主升"
+
+
+def test_pullback_dip_high_osr_triggers_score_deduction_and_bounce_warning() -> None:
+    """Dead-Angle C: osr >= 0.65 in PULLBACK_DIP must deduct 6~10 pts, cap tier at B, and warn fast bounce only."""
+    from backend.self_critique_gate import enforce_card_consistency
+
+    tcl_card = {
+        "symbol": "000100.SZ",
+        "name": "TCL科技",
+        "market": "CN",
+        "asset_class": "equity",
+        "signal_track": "PULLBACK_DIP",
+        "category": "dip",
+        "category_label": "错杀回撤",
+        "conviction_score": 78,
+        "raw_total_score": 78,
+        "conviction_tier": "A",
+        "rank_score": 79.0,
+        "dual_track": {"assigned_track": "PULLBACK_DIP", "track_b_eligible": True, "track_b_score": 76.0},
+        "decision_plan": {"conviction_score": 78, "conviction_tier": "A", "core_resistance_notes": []},
+    }
+    res = enforce_card_consistency(tcl_card, osr=0.74, vol_thrust=1.05)
+    assert res["critique_passed"] is True
+    assert res["conviction_score"] == 70  # 78 - 8 = 70
+    assert res["conviction_tier"] == "B"  # A-tier capped at B
+    assert res["decision_plan"]["conviction_tier"] == "B"
+    assert float(res["dual_track"]["track_b_score"]) == 68.0
+    assert any("pullback_high_osr_penalty" in a for a in res["critique_adjustments"])
+    assert any("上方密集套牢区（OSR 0.74），仅限快进快出博反抽" in n for n in res["core_resistance_notes"])
+
+
+def test_extreme_crowding_plus_high_ivol_penalized_and_demoted_in_leader_track() -> None:
+    """Dead-Angle B: sector crowding >= 95% + high IVOL in RIGHT_SIDE_LEADER must deduct score, cap B, and lose #1 seat."""
+    from backend.regime_router import route_dual_track_portfolio
+    from backend.self_critique_gate import enforce_card_consistency
+
+    crowded_leader = enforce_card_consistency(
+        {
+            "symbol": "000700.SZ",
+            "name": "模塑科技",
+            "market": "CN",
+            "asset_class": "equity",
+            "cluster": "CN_AUTO",
+            "signal_track": "RIGHT_SIDE_LEADER",
+            "category": "leader",
+            "category_label": "右侧主升",
+            "action": "BUY_BREAKOUT",
+            "conviction_score": 76,
+            "conviction_tier": "A",
+            "rank_score": 88.0,
+            "sector_crowding_pct": 99.0,
+            "quant_signals": {"high_ivol_top_decile": True},
+            "indicators": {
+                "dist_high252_pct": -3.0,
+                "ret_60d_pct": 42.0,
+                "resid_ir60": 1.35,
+                "above_bbi": True,
+                "rs_new_high_60": True,
+            },
+            "rs_pct_rank": 0.96,
+            "liquidity_pct_rank": 0.92,
+            "track_a_liquidity_ok": True,
+            "avg_amount_20d_yi": 18.0,
+            "trade_plan": {"price": 10.0, "stop_loss": 9.2, "ideal_buy_low": 9.7, "ideal_buy_high": 10.1, "target_1": 11.2, "target_2": 12.0},
+        }
+    )
+    assert crowded_leader["crowded_high_ivol_penalized"] is True
+    assert crowded_leader["conviction_score"] == 66  # 76 - 10
+    assert crowded_leader["conviction_tier"] == "B"
+    assert crowded_leader["action"] == "WAIT_PULLBACK"
+    assert any("crowded_high_ivol_leader_penalty" in a for a in crowded_leader["critique_adjustments"])
+
+    clean_leader = enforce_card_consistency(
+        {
+            "symbol": "300760.SZ",
+            "name": "迈瑞医疗",
+            "market": "CN",
+            "asset_class": "equity",
+            "cluster": "CN_PHARMA",
+            "signal_track": "RIGHT_SIDE_LEADER",
+            "category": "leader",
+            "category_label": "右侧主升",
+            "action": "BUY_NOW",
+            "conviction_score": 84,
+            "conviction_tier": "A",
+            "rank_score": 85.0,
+            "sector_crowding_pct": 58.0,
+            "quant_signals": {"high_ivol_top_decile": False},
+            "indicators": {
+                "dist_high252_pct": -6.0,
+                "ret_60d_pct": 24.0,
+                "resid_ir60": 1.15,
+                "above_bbi": True,
+                "rs_new_high_60": True,
+            },
+            "rs_pct_rank": 0.90,
+            "liquidity_pct_rank": 0.94,
+            "track_a_liquidity_ok": True,
+            "avg_amount_20d_yi": 25.0,
+            "trade_plan": {"price": 260.0, "stop_loss": 245.0, "ideal_buy_low": 255.0, "ideal_buy_high": 262.0, "target_1": 285.0, "target_2": 305.0},
+        }
+    )
+    routed, _ = route_dual_track_portfolio(
+        [crowded_leader, clean_leader],
+        market="CN",
+        regime_result={"regime_state": "RISK_ON"},
+        max_picks=6,
+    )
+    assert routed[0]["symbol"] == "300760.SZ", "Clean A-tier leader must rank #1 ahead of 99%-crowded high-IVOL stock"
+
+
+def test_cn_l0_to_l1_industry_resolution_prevents_unknown_bucket_starvation(tmp_path: Path) -> None:
+    """Verify CN L0->L1 maps real A-share rows via industry/SW/name/sub-board instead of dumping 85%+ into UNKNOWN."""
+    real_samples = [
+        ("601088.SH", "中国神华", ""),
+        ("000100.SZ", "TCL科技", "光学光电子"),
+        ("300760.SZ", "迈瑞医疗", "医疗器械"),
+        ("000700.SZ", "模塑科技", "汽车零部件"),
+        ("600519.SH", "贵州茅台", ""),
+        ("688981.SH", "中芯国际", ""),
+        ("601318.SH", "中国平安", ""),
+        ("002594.SZ", "比亚迪", ""),
+        ("300750.SZ", "宁德时代", ""),
+        ("600036.SH", "招商银行", ""),
+        ("601899.SH", "紫金矿业", ""),
+        ("000333.SZ", "美的集团", ""),
+        ("600900.SH", "长江电力", ""),
+        ("601888.SH", "中国中免", ""),
+        ("600309.SH", "万华化学", ""),
+        ("600150.SH", "中国船舶", ""),
+        ("002475.SZ", "立讯精密", ""),
+        ("300059.SZ", "东方财富", ""),
+        ("600030.SH", "中信证券", ""),
+        ("600600.SH", "青岛啤酒", ""),
+    ]
+    # Generate 420 realistic L0 anomaly rows (including holding-company names without f100 industry)
+    prefixes = ("600", "601", "603", "688", "000", "002", "300", "301")
+    name_roots = (
+        "华芯微电", "神州软件", "康泰生物", "精工机械", "远洋航运", "天赐新材",
+        "东方电力", "北方矿业", "国信证券", "海信家电", "中航防务", "阳光光伏",
+        "厦门国贸", "浙江东方", "鲁信实业", "申达股份",
+    )
+    l0_batch: list[dict[str, Any]] = []
+    for idx, (sym, nm, ind_lbl) in enumerate(real_samples):
+        l0_batch.append(
+            {
+                "symbol": sym,
+                "name": nm,
+                "industry": ind_lbl,
+                "price": 30.0 + idx,
+                "prev_close": 29.0 + idx,
+                "turnover_yi": 6.0 + (idx % 5),
+                "float_cap_yi": 200.0,
+                "vol_ratio": 1.8,
+            }
+        )
+    for k in range(400):
+        pfx = prefixes[k % len(prefixes)]
+        sfx = "SH" if pfx.startswith("6") else "SZ"
+        sym_k = f"{pfx}{100 + (k % 800):03d}.{sfx}"
+        if any(r["symbol"] == sym_k for r in l0_batch):
+            continue
+        nm_k = f"{name_roots[k % len(name_roots)]}"
+        l0_batch.append(
+            {
+                "symbol": sym_k,
+                "name": nm_k,
+                "price": 20.0 + (k % 30),
+                "prev_close": 19.2 + (k % 30),
+                "turnover_yi": 3.2 + (k % 9) * 0.5,
+                "float_cap_yi": 85.0 + (k % 120),
+                "vol_ratio": 1.9,
+            }
+        )
+
+    added, _ = up_mod.discover_additive_dynamic_universe(
+        "CN",
+        {},
+        allow_network=False,
+        max_additions=360,
+        cache_dir=tmp_path,
+        l0_rows=l0_batch,
+        trade_date="2026-12-11",
+    )
+    exp_disk = json.loads((tmp_path / "dynamic_universe_expansion_CN.json").read_text(encoding="utf-8"))
+    audit = exp_disk["ttl_sector_audit"]
+    unk_count = int((audit.get("sector_counts") or {}).get("UNKNOWN") or 0)
+    assert unk_count == 0, f"Live L0 rows must map to industry or board bucket, got UNKNOWN={unk_count}"
+    assert len(added) >= 320, f"Expected L1 dynamic budget (~360) to fill without UNKNOWN starvation, got {len(added)}"
+
