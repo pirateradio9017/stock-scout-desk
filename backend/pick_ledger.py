@@ -10,6 +10,8 @@ Closes the feedback loop on every official `run_daily_picks` snapshot:
 from __future__ import annotations
 
 import copy
+import ctypes
+import gc
 import json
 import math
 import os
@@ -35,7 +37,7 @@ TZ_CN = timezone(timedelta(hours=8))
 _LEDGER_LOCK = threading.RLock()
 _SETTLE_CACHE: dict[tuple[Any, ...], tuple[float, int, int, str, dict[str, Any]]] = {}
 _SETTLE_CACHE_TTL_SEC = 300.0
-_SETTLE_DISK_CACHE_SCHEMA = 2
+_SETTLE_DISK_CACHE_SCHEMA = 3
 
 POD_LABELS_CN: dict[str, str] = {
     "CN_FREEZE_SURVIVOR": "冰点缩量活口",
@@ -1069,7 +1071,7 @@ def compute_pod_rolling_attribution(
         recent_all_rets = [rv for _, rv, _ in recent_all_pairs]
         recent_all_rows = [rw for _, _, rw in recent_all_pairs]
         overall_m = _compute_bayesian_quota_metrics(recent_all_rets, cross_samples=None)
-        if p_rows or overall_m["settled_count"] > 0:
+        if p_rows or overall_m["settled_count"] > 0 or pid in CANONICAL_TACTICAL_PODS[mkt]:
             by_pod[pid] = {
                 "pod_id": pid,
                 "pod_label": POD_LABELS_CN.get(pid, pid),
@@ -1210,7 +1212,22 @@ def settle_pick_ledger(
         picked: list[dict[str, Any]] = []
         for grp in grouped.values():
             grp.sort(key=lambda x: str(x.get("published_at") or x.get("generated_at") or ""))
-            picked.append(grp[0] if selection_mode == "first" else grp[-1])
+            chosen = dict(grp[0] if selection_mode == "first" else grp[-1])
+            if selection_mode == "first" and len(grp) > 1 and not str(chosen.get("pod_id") or "").strip():
+                for newer in reversed(grp[1:]):
+                    n_pid = str(newer.get("pod_id") or "").strip()
+                    if n_pid:
+                        chosen["pod_id"] = n_pid
+                        if newer.get("pod_ids"):
+                            chosen["pod_ids"] = list(newer["pod_ids"])
+                        if not chosen.get("signal_track") and newer.get("signal_track"):
+                            chosen["signal_track"] = newer["signal_track"]
+                        if chosen.get("osr") is None and newer.get("osr") is not None:
+                            chosen["osr"] = newer["osr"]
+                        if not isinstance(chosen.get("exit_contract"), dict) and isinstance(newer.get("exit_contract"), dict):
+                            chosen["exit_contract"] = dict(newer["exit_contract"])
+                        break
+            picked.append(chosen)
         rows = picked
     if only_allocated:
         rows = [r for r in rows if float(r.get("target_position_pct") or 0.0) > 0.0]
@@ -1502,10 +1519,20 @@ def settle_pick_ledger(
     }
     if cache_key is not None and file_sig is not None:
         with _LEDGER_LOCK:
-            if len(_SETTLE_CACHE) > 24:
+            if len(_SETTLE_CACHE) > 6:
                 _SETTLE_CACHE.clear()
             _SETTLE_CACHE[cache_key] = (time.monotonic(), file_sig[0], file_sig[1], trade_day_fp, copy.deepcopy(result))
             _save_disk_settle_cache(ledger_path, disk_subkey, file_sig, trade_day_fp, result)
+    if frames is None and (frame_cache or bench_df is not None or hoisted_meta is not None):
+        frame_cache.clear()
+        bench_df = None
+        hoisted_meta = None
+        gc.collect()
+        if sys.platform.startswith("linux"):
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
     return result
 
 

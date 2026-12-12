@@ -594,6 +594,11 @@ def test_cn_neutral_and_risk_off_anti_white_horse_monopoly_routing() -> None:
         wh["valuation"] = {"quality_grade": "A", "pe_discount_pct": 22.0, "forward_pe": 12.0}
         wh["visibility_boost"] = 6.0
         wh["quant_signals"] = {"avwap_sweet_spot": True}
+        # Mirror production `_enrich_pick_item` pre-allocation state (`exec_shares=0`, `sizing.shares>0`)
+        wh["exec_shares"] = 0
+        wh["executable_position_pct"] = 0.0
+        wh["decision_plan"] = {"exec_shares": 0}
+        wh["sizing"] = {"shares": 300}
         white_horses.append(wh)
 
     freeze_pods: list[dict[str, Any]] = []
@@ -613,6 +618,10 @@ def test_cn_neutral_and_risk_off_anti_white_horse_monopoly_routing() -> None:
         fp["osr"] = 0.38
         fp["indicators"].update({"dist_high252_pct": -25.0, "ret_60d_pct": -4.0, "ema20": 106.0})
         fp["valuation"] = {"quality_grade": "B", "pe_discount_pct": 2.0, "forward_pe": 28.0}
+        fp["exec_shares"] = 0
+        fp["executable_position_pct"] = 0.0
+        fp["decision_plan"] = {"exec_shares": 0}
+        fp["sizing"] = {"shares": 200}
         freeze_pods.append(fp)
 
     pool = white_horses + freeze_pods
@@ -635,6 +644,7 @@ def test_cn_neutral_and_risk_off_anti_white_horse_monopoly_routing() -> None:
         )
         pod_hits = [x for x in routed if (x.get("strategy_pod") or {}).get("pod_id") == "CN_FREEZE_SURVIVOR"]
         assert len(pod_hits) >= 2, f"Expected >=2 CN_FREEZE_SURVIVOR seats in CN {reg_st}, got {len(pod_hits)}"
+        assert meta["pod_quota_routing"]["pod_floor_target"] >= 2
         assert meta["pod_quota_routing"]["picked_by_pod"].get("CN_FREEZE_SURVIVOR", 0) >= 2
 
     # 2. When ledger puts CN_FREEZE_SURVIVOR into COOLDOWN_0, router shrinks its seats to 0 and returns seats to white horses
