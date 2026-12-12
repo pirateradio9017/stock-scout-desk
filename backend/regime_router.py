@@ -511,6 +511,15 @@ def evaluate_dual_track_profile(
             track_a_liq_ok = vis_tier not in {"COLD_ILLIQUID", "ST_EXCLUDED"}
 
     hard_veto = bool(veto.get("blacklist_veto") or veto.get("ice_veto") or cat == "avoid")
+    osr_val = _sf(item.get("osr"))
+    vol_r20 = _sf(ind.get("vol_ratio20")) or _sf(item.get("vol_ratio20")) or 1.0
+    sp_pre = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
+    sp_pre_pids = set(sp_pre.get("pod_ids") or ([sp_pre.get("pod_id")] if sp_pre.get("pod_id") else []))
+    is_pure_mean_rev_pod = bool(
+        (not is_etf_f)
+        and bool(sp_pre_pids)
+        and sp_pre_pids.issubset({"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"})
+    )
 
     # ---- Track A: RIGHT_SIDE_LEADER Hard Eligibility Gates ----
     block_reasons: list[str] = []
@@ -518,6 +527,8 @@ def evaluate_dual_track_profile(
         block_reasons.append("触发硬风控否决/回避")
     if cat == "hedge":
         block_reasons.append("属防守避险对冲资产")
+    if is_pure_mean_rev_pod:
+        block_reasons.append("命中均值回归/冰点活口战术，归入回踩潜伏轨")
     if stage_code == "STAGE_4_DOWNTREND":
         block_reasons.append("处于四阶段下跌通道")
     if dist_52w is None or dist_52w < -20.0:
@@ -530,6 +541,8 @@ def evaluate_dual_track_profile(
         block_reasons.append(f"上方90日套牢筹码过重({overhang_pct:.0f}% >= 30%)")
     if (not is_etf_f) and bool(item.get("overhead_supply_veto")):
         block_reasons.append("上方筹码密集压制(OSR>=0.85且缩量，否决右侧突破)")
+    if (not is_etf_f) and osr_val is not None and osr_val >= 0.60 and vol_r20 < 1.80:
+        block_reasons.append(f"上方套牢密集(OSR={osr_val:.2f}>=0.60)且未见>=1.8x倍量突破({vol_r20:.2f}x)")
     if (not is_etf_f) and ir60 is not None and ir60 < 0.0:
         block_reasons.append(f"60日独立残差IR为负({ir60:+.2f}<0，禁标领涨龙头)")
     if eff_rs_rank < 0.75:
@@ -589,6 +602,8 @@ def evaluate_dual_track_profile(
         if not is_etf_f and crowd_ta is not None and crowd_ta >= 95.0 and high_ivol_ta:
             ta_score -= 18.0
         if not is_etf_f:
+            if osr_val is not None and osr_val >= 0.60:
+                ta_score -= (12.0 if osr_val >= 0.85 else (10.0 if osr_val >= 0.78 else 8.0))
             if roe_pct is not None and roe_pct <= 0.0:
                 ta_score -= 10.0
             elif pe is not None and pe > 150.0:
@@ -598,13 +613,6 @@ def evaluate_dual_track_profile(
         ta_score = round(max(0.0, min(100.0, ta_score)), 2)
 
     # ---- Track B: PULLBACK_DIP Eligibility & Turnaround Guard (ETFs exempt from equity ROE/overhang traps) ----
-    turnaround_watch_only = bool(
-        (not is_etf_f)
-        and (
-            (roe_pct is not None and roe_pct < 0.0)
-            or overhang_pct >= 50.0
-        )
-    )
     sp_cur = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
     sp_pids = set(sp_cur.get("pod_ids") or ([sp_cur.get("pod_id")] if sp_cur.get("pod_id") else []))
     freeze_survivor_pod = bool(
@@ -615,6 +623,25 @@ def evaluate_dual_track_profile(
             or item.get("freeze_survivor_active")
         )
     )
+    us_risk_off_tactical_pod = bool(
+        (not is_etf_f)
+        and mkt == "US"
+        and bool(sp_pids & {"US_CONNORS_MR", "US_PEAD_AVWAP"})
+    )
+    has_clean_tactical_pod = bool(
+        (not is_etf_f)
+        and (freeze_survivor_pod or us_risk_off_tactical_pod)
+        and (osr_val is None or osr_val < 0.60)
+        and stage_code != "STAGE_4_DOWNTREND"
+    )
+    turnaround_watch_only = bool(
+        (not is_etf_f)
+        and (
+            (roe_pct is not None and roe_pct < 0.0)
+            or (osr_val is not None and osr_val >= 0.60 and overhang_pct >= 50.0)
+            or (not has_clean_tactical_pod and overhang_pct >= 50.0)
+        )
+    )
     in_uptrend_pullback = bool(
         not hard_veto
         and stage_code != "STAGE_4_DOWNTREND"
@@ -623,6 +650,7 @@ def evaluate_dual_track_profile(
             or bool(ind.get("liquidity_sweep_bull"))
             or bool(item.get("bottom_vol_ignition"))
             or freeze_survivor_pod
+            or us_risk_off_tactical_pod
             or (ema20 is not None and price >= ema20 * 0.96)
         )
     )
@@ -634,6 +662,7 @@ def evaluate_dual_track_profile(
     )
 
     tb_score = 0.0
+    osr_tb_penalized = False
     if track_b_eligible:
         conv_sc = float(item.get("conviction_score") or item.get("fusion_score") or 55.0)
         tb_score = conv_sc * 0.72
@@ -645,7 +674,8 @@ def evaluate_dual_track_profile(
             tb_score += 7.5 if bool(sp_cur.get("in_buy_zone", True)) else 4.0
         osr_tb = _sf(item.get("osr"))
         if not is_etf_f and osr_tb is not None and osr_tb >= 0.60:
-            tb_score -= (8.0 if osr_tb >= 0.70 else 6.0)
+            tb_score -= (12.0 if osr_tb >= 0.85 else (10.0 if osr_tb >= 0.78 else 8.0))
+            osr_tb_penalized = True
         if ema20 is not None and price > 0:
             dev20 = abs(price / ema20 - 1.0)
             if dev20 <= 0.03:
@@ -696,6 +726,8 @@ def evaluate_dual_track_profile(
         "is_intraday_t0": bool(track_info["is_intraday_t0"]),
         "etf_settlement_label": str(track_info["etf_settlement_label"]),
         "freeze_survivor_pod": freeze_survivor_pod,
+        "us_risk_off_tactical_pod": us_risk_off_tactical_pod,
+        "osr_tb_penalized": osr_tb_penalized if track_b_eligible else False,
         "blue_sky_momentum_mode": bool(track_a_eligible and overhang_pct < 20.0),
     }
 
@@ -967,14 +999,70 @@ def route_dual_track_portfolio(
                     a_filled += 1
     else:  # RISK_OFF
         b_filled = 0
+        # US RISK_OFF tactical pod guarantee: reserve 1~2 seats for clean (`osr < 0.60`, critique-passed, tier A/B)
+        # `US_CONNORS_MR` / `US_PEAD_AVWAP` equities so institutional forced-behavior setups aren't drowned by generic cards.
+        us_pod_pool: list[dict[str, Any]] = []
+        if mkt == "US":
+            for x in annotated:
+                if _is_cand_etf(x) or _is_primary_disqualified(x):
+                    continue
+                if x.get("conviction_tier") not in {"A", "B", None}:
+                    continue
+                osr_x = _sf(x.get("osr"))
+                if osr_x is not None and osr_x >= 0.60:
+                    continue
+                sp_x = x.get("strategy_pod") if isinstance(x.get("strategy_pod"), dict) else {}
+                pids_x = set(sp_x.get("pod_ids") or ([sp_x.get("pod_id")] if sp_x.get("pod_id") else []))
+                if pids_x & {"US_CONNORS_MR", "US_PEAD_AVWAP"}:
+                    us_pod_pool.append(x)
+            us_pod_pool.sort(
+                key=lambda x: (
+                    _is_unexecutable(x, sizing_enabled_b),
+                    -float(x.get("conviction_score") or 0.0),
+                    -float((x.get("strategy_pod") or {}).get("pod_score") or 0.0),
+                    -_extract_raw_total_score(x),
+                    str(x.get("symbol") or ""),
+                )
+            )
+
+        if mkt == "US" and us_pod_pool:
+            pod_target = min(2, max(1, max_picks // 3), len(us_pod_pool))
+            hedge_first_cap = max(0, min(eff_etf_cap, max_picks - pod_target))
+            for cand in track_b_pool:
+                if b_filled >= target_b or etf_picked_cnt >= hedge_first_cap:
+                    break
+                if cand["dual_track"]["assigned_track"] != "DEFENSIVE_HEDGE":
+                    continue
+                if _try_pick(cand, "DEFENSIVE_HEDGE"):
+                    b_filled += 1
+            pod_filled = 0
+            for cand in us_pod_pool:
+                if pod_filled >= pod_target or len(selected) >= max_picks:
+                    break
+                sp_c = cand.get("strategy_pod") if isinstance(cand.get("strategy_pod"), dict) else {}
+                pids_c = set(sp_c.get("pod_ids") or ([sp_c.get("pod_id")] if sp_c.get("pod_id") else []))
+                use_leader_trk = bool(
+                    "US_PEAD_AVWAP" in pids_c
+                    and "US_CONNORS_MR" not in pids_c
+                    and cand["dual_track"]["track_a_eligible"]
+                    and not cand["dual_track"]["exceeds_chase_redline"]
+                )
+                tr_pod: TrackCode = "RIGHT_SIDE_LEADER" if use_leader_trk else "PULLBACK_DIP"
+                if _try_pick(cand, tr_pod):
+                    pod_filled += 1
+                    if tr_pod == "RIGHT_SIDE_LEADER":
+                        a_filled += 1
+                    else:
+                        b_filled += 1
+
         for cand in track_b_pool:
-            if b_filled >= target_b:
+            if b_filled >= target_b or len(selected) >= max_picks:
                 break
             tr = "DEFENSIVE_HEDGE" if cand["dual_track"]["assigned_track"] == "DEFENSIVE_HEDGE" else "PULLBACK_DIP"
             if _try_pick(cand, tr):
                 b_filled += 1
         for cand in track_a_pool:
-            if a_filled >= target_a:
+            if a_filled >= target_a or len(selected) >= max_picks:
                 break
             if float(cand["dual_track"]["track_a_score"]) >= 80.0 and _try_pick(cand, "RIGHT_SIDE_LEADER"):
                 a_filled += 1

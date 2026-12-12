@@ -96,6 +96,7 @@ from backend.strategy_pods import (  # noqa: E402
     build_sector_rrg_map_from_frames,
     build_symbol_meta_from_eval_item,
     evaluate_and_attach_pod_contract,
+    reconcile_pod_exit_with_trade_plan,
     route_orthogonal_pods,
 )
 from backend.conviction_engine import (  # noqa: E402
@@ -1149,6 +1150,9 @@ def _enrich_pick_item(
     ohlcv_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     cur = "$" if market == "US" else "¥"
+    if isinstance(item.get("strategy_pod"), dict) and isinstance(item.get("trade_plan"), dict):
+        item = {**item, "trade_plan": dict(item["trade_plan"]), "strategy_pod": dict(item["strategy_pod"])}
+        reconcile_pod_exit_with_trade_plan(item, market)
     tp = item["trade_plan"]
     ind = item["indicators"]
     fund = item["fundamentals"]
@@ -1354,7 +1358,11 @@ def _enrich_pick_item(
         net_rr=net_rr,
     )
     act_for_lbl = "BREAKOUT_ACTION" if act == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if act == "BUY_NOW" else act)
-    conv_label = resolve_action_consistent_conviction_label(conv_tier, act_for_lbl)
+    conv_label = resolve_action_consistent_conviction_label(
+        conv_tier,
+        act_for_lbl,
+        signal_track=str(dual_track["assigned_track"]),
+    )
 
     catalyst_note, entry_zone, action_plan = build_buyer_catalyst_and_plan(
         market,
@@ -2126,26 +2134,7 @@ def _apply_pre_shortlist_regime_and_dual_track(
             pod_signals_pool.append(pod_hit)
             if any(pid in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} for pid in pod_hit.pod_ids):
                 ev["freeze_survivor_active"] = True
-            tp_ev = ev.get("trade_plan")
-            if isinstance(tp_ev, dict) and pod_hit.in_buy_zone:
-                px_pod = float(tp_ev.get("price") or pod_hit.last_close or 0.0)
-                cur_stop_pod = float(tp_ev.get("stop_loss") or 0.0)
-                pod_stop_px = float(pod_hit.exit_contract.stop_price or 0.0)
-                if px_pod > 0.0 and 0.0 < pod_stop_px < px_pod:
-                    pod_risk_frac = (px_pod - pod_stop_px) / px_pod
-                    if 0.006 <= pod_risk_frac <= 0.085 and (cur_stop_pod <= 0.0 or pod_stop_px > cur_stop_pod):
-                        nd_tp = 3 if bool(track_pre["is_etf"]) and mkt_u == "CN" else 2
-                        new_stop_r = round(pod_stop_px, nd_tp)
-                        if new_stop_r < px_pod:
-                            tp_ev["stop_loss"] = new_stop_r
-                            tp_ev["stop_pct_from_now"] = round(-pod_risk_frac * 100.0, 2)
-                            tp_ev["stop_loss_anchor_label"] = f"{pod_hit.tactical_tag}契约止损"
-                            b_lo_cur = float(tp_ev.get("ideal_buy_low") or px_pod)
-                            b_hi_cur = float(tp_ev.get("ideal_buy_high") or px_pod)
-                            if b_lo_cur <= new_stop_r:
-                                safe_lo = round(max(new_stop_r + (0.002 if nd_tp == 3 else 0.02), px_pod * (1.0 - min(0.025, pod_risk_frac * 0.55))), nd_tp)
-                                tp_ev["ideal_buy_low"] = min(safe_lo, round(px_pod, nd_tp))
-                                tp_ev["ideal_buy_high"] = max(round(b_hi_cur, nd_tp), tp_ev["ideal_buy_low"])
+            reconcile_pod_exit_with_trade_plan(ev, mkt_u)
 
         dt_pre = evaluate_dual_track_profile(
             ev,
@@ -3448,6 +3437,7 @@ def _apply_anchor_hysteresis_lock(
     max_voluntary_swaps: int = 2,
     upgrade_margin: int = 8,
     max_etf_seats: int = 2,
+    regime_state: str = "NEUTRAL",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Stabilize daily top picks via hysteresis lock: keep healthy incumbents & cap voluntary swaps <= 2."""
     def _is_etf_item(item: dict[str, Any]) -> bool:
@@ -3628,6 +3618,65 @@ def _apply_anchor_hysteresis_lock(
                 "score_delta": ch_sc - wk_sc,
             }
         )
+
+    # 3) US RISK_OFF Orthogonal Tactical Pod Seat Guarantee (1~2 seats for qualified US_CONNORS_MR / US_PEAD_AVWAP):
+    # Prevents stale non-pod RIGHT_SIDE_LEADER ('高位博弈') incumbents from locking out 100% of RISK_OFF tactical pods.
+    if str(market).upper() == "US" and str(regime_state).upper() == "RISK_OFF":
+        def _has_us_risk_off_pod(item_p: dict[str, Any]) -> bool:
+            if _is_etf_item(item_p) or item_p.get("critique_passed") is False:
+                return False
+            osr_p = item_p.get("osr")
+            if osr_p is not None and float(osr_p) >= 0.60:
+                return False
+            sp_p = item_p.get("strategy_pod")
+            if not isinstance(sp_p, dict):
+                return False
+            pids_p = set(sp_p.get("pod_ids") or ([sp_p.get("pod_id")] if sp_p.get("pod_id") else []))
+            return bool(pids_p & {"US_CONNORS_MR", "US_PEAD_AVWAP"})
+
+        qual_pod_challengers = [
+            ch for ch in challengers
+            if str(ch["symbol"]).upper() not in final_syms
+            and _has_us_risk_off_pod(ch)
+        ]
+        cur_pod_cnt = sum(1 for x in final_list if _has_us_risk_off_pod(x))
+        target_pod_seats = min(2, max(1, max_picks // 3), cur_pod_cnt + len(qual_pod_challengers))
+        for pod_ch in qual_pod_challengers:
+            if cur_pod_cnt >= target_pod_seats:
+                break
+            replaceable = [
+                x for x in final_list
+                if not _is_etf_item(x) and not _has_us_risk_off_pod(x)
+            ]
+            if not replaceable:
+                break
+            # In RISK_OFF, displace RIGHT_SIDE_LEADER / 高位博弈 non-pod incumbents first, then weakest conviction
+            victim = max(
+                replaceable,
+                key=lambda x: (
+                    1 if str(x.get("signal_track") or "").upper() == "RIGHT_SIDE_LEADER" else 0,
+                    1 if str(x.get("tactical_tag") or "") == "高位博弈" else 0,
+                    _setup_sort_key(x),
+                ),
+            )
+            vic_sym = str(victim["symbol"]).upper()
+            pch_sym = str(pod_ch["symbol"]).upper()
+            final_list = [x for x in final_list if str(x["symbol"]).upper() != vic_sym]
+            final_list.append(pod_ch)
+            final_syms.discard(vic_sym)
+            final_syms.add(pch_sym)
+            promoted_syms.append(pch_sym)
+            cur_pod_cnt += 1
+            voluntary_swaps.append(
+                {
+                    "out": vic_sym,
+                    "out_score": int(victim.get("conviction_score") or 0),
+                    "in": pch_sym,
+                    "in_score": int(pod_ch.get("conviction_score") or 0),
+                    "score_delta": int(pod_ch.get("conviction_score") or 0) - int(victim.get("conviction_score") or 0),
+                    "reason": "US_RISK_OFF_TACTICAL_POD_RESERVE",
+                }
+            )
 
     final_list.sort(key=_setup_sort_key)
     retained_syms: list[str] = []
@@ -4385,7 +4434,16 @@ def _run_daily_picks_locked(
             and not x.get("leveraged", False)
             and not (x.get("veto") or {}).get("blacklist_veto")
         ]
-        pod_eq_shortlist.sort(key=lambda x: float(x.get("rank_score") or 0.0), reverse=True)
+        pod_eq_shortlist.sort(
+            key=lambda x: (
+                float(x.get("osr") or 0.0) < 0.60,
+                bool(set((x.get("strategy_pod") or {}).get("pod_ids") or []) & {"US_CONNORS_MR", "US_PEAD_AVWAP"})
+                if (mkt == "US" and str((raw.get("regime") or {}).get("regime_state") or "").upper() == "RISK_OFF")
+                else False,
+                float(x.get("rank_score") or 0.0),
+            ),
+            reverse=True,
+        )
         pod_etf_shortlist = [
             x for x in all_evaluated
             if isinstance(x.get("strategy_pod"), dict)
@@ -4493,8 +4551,10 @@ def _run_daily_picks_locked(
                             sentiment_level=stale_sent_lvl,
                             sentiment_freeze=stale_freeze,
                         )
-                        if pod_re is not None and any(pid in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} for pid in pod_re.pod_ids):
-                            re_eval["freeze_survivor_active"] = True
+                        if pod_re is not None:
+                            if any(pid in {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"} for pid in pod_re.pod_ids):
+                                re_eval["freeze_survivor_active"] = True
+                            reconcile_pod_exit_with_trade_plan(re_eval, "CN")
                         dt_re = evaluate_dual_track_profile(
                             re_eval,
                             market="CN",
@@ -4658,7 +4718,7 @@ def _run_daily_picks_locked(
                 latest_market_date=latest_mkt_date if live else None,
             )
         else:
-            prelim_picks, prelim_avoids, _ = _route_production_dual_track_portfolio(
+            prelim_picks, prelim_avoids, prelim_us_meta = _route_production_dual_track_portfolio(
                 list(prelim_map.values()),
                 market="US",
                 regime_info=raw["regime"],
@@ -4673,6 +4733,7 @@ def _run_daily_picks_locked(
                     prelim_picks,
                     market=mkt,
                     max_picks=n,
+                    regime_state=str(prelim_us_meta.get("regime_state") or "NEUTRAL"),
                 )
         prev_anchor_alerts = _collect_prev_anchor_alerts(prev_snapshot, prelim_map, mkt)
 
@@ -4880,7 +4941,7 @@ def _run_daily_picks_locked(
                 it["anchor_retained"] = False
                 it["anchor_badge"] = it.get("cn_track_label") or "本批精选"
         else:
-            selected_picks_raw, risk_warnings, _ = _route_production_dual_track_portfolio(
+            selected_picks_raw, risk_warnings, final_us_meta = _route_production_dual_track_portfolio(
                 list(enriched_map.values()),
                 market="US",
                 regime_info=raw["regime"],
@@ -4894,6 +4955,7 @@ def _run_daily_picks_locked(
                 selected_picks_raw,
                 market=mkt,
                 max_picks=n,
+                regime_state=str(final_us_meta.get("regime_state") or "NEUTRAL"),
             )
             us_is_reg_now = bool(live and us_sess and us_sess.get("session") == "REGULAR")
             incumbent_tracking = _build_us_incumbent_tracking(

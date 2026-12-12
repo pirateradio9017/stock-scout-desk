@@ -1222,3 +1222,406 @@ def test_pod_hit_counts_telemetry_and_rebalance_memory_release() -> None:
     assert isinstance(mem_res["malloc_trimmed"], bool)
 
 
+def test_high_osr_cannot_escape_via_cn_freeze_survivor_into_leader_or_a_tier() -> None:
+    """000100.SZ regression: osr=0.74 hitting CN_FREEZE_SURVIVOR can NEVER enter RIGHT_SIDE_LEADER or earn A-tier."""
+    from backend.conviction_engine import enforce_hard_risk_gates
+    from backend.regime_router import evaluate_dual_track_profile
+    from backend.self_critique_gate import enforce_card_consistency
+
+    raw_tcl = {
+        "symbol": "000100.SZ",
+        "name": "TCL科技",
+        "market": "CN",
+        "asset_class": "equity",
+        "cluster": "CN_TECH",
+        "osr": 0.74,
+        "osr_vol_thrust": 1.08,
+        "category": "leader",
+        "category_label": "高位博弈",
+        "action": "BUY_BREAKOUT",
+        "conviction_score": 76,
+        "raw_total_score": 76,
+        "conviction_tier": "A",
+        "rank_score": 82.0,
+        "avg_amount_20d_yi": 48.0,
+        "liquidity_pct_rank": 0.95,
+        "full_universe_rs_pct_rank": 0.88,
+        "track_a_liquidity_ok": True,
+        "overhead_supply_pct": 18.0,
+        "stage": {"code": "STAGE_2_UPTREND", "short_cn": "二阶段主升"},
+        "indicators": {
+            "dist_high252_pct": -6.5,
+            "ret_60d_pct": 24.0,
+            "resid_ir60": 0.92,
+            "vol_ratio20": 1.18,
+            "above_bbi": True,
+        },
+        "trade_plan": {"price": 5.12, "stop_loss": 4.86, "ideal_buy_low": 5.02, "ideal_buy_high": 5.15, "target_1": 5.55, "target_2": 5.88},
+        "strategy_pod": {
+            "pod_id": "CN_FREEZE_SURVIVOR",
+            "pod_ids": ["CN_FREEZE_SURVIVOR"],
+            "pod_label": "冰点逆势活口",
+            "tactical_tag": "冰点逆势活口",
+            "track": "MEAN_REVERSION",
+            "pod_score": 88.0,
+            "in_buy_zone": True,
+            "buy_zone_low": 5.04,
+            "buy_zone_high": 5.18,
+            "exit_contract": {"stop_price": 4.92, "stop_rule": "跌破冰点止跌低点", "target_rule": "分批止盈", "max_hold_days": 8},
+        },
+    }
+
+    dt_prof = evaluate_dual_track_profile(raw_tcl, market="CN", regime_state="NEUTRAL")
+    assert dt_prof["track_a_eligible"] is False
+    assert dt_prof["assigned_track"] == "PULLBACK_DIP"
+
+    escaped_card = {
+        **raw_tcl,
+        "signal_track": "RIGHT_SIDE_LEADER",
+        "signal_track_label": "主线进攻突破轨",
+        "dual_track": {**dt_prof, "track_a_eligible": True, "assigned_track": "RIGHT_SIDE_LEADER"},
+        "decision_plan": {"conviction_score": 76, "conviction_tier": "A", "signal_track": "RIGHT_SIDE_LEADER", "core_resistance_notes": []},
+    }
+    gated = enforce_card_consistency(escaped_card, osr=0.74, vol_thrust=1.08)
+    assert gated["signal_track"] == "PULLBACK_DIP"
+    assert gated["conviction_tier"] == "B"
+    assert gated["conviction_score"] <= 68
+    assert gated["decision_plan"]["conviction_tier"] == "B"
+    assert gated["decision_plan"]["signal_track"] == "PULLBACK_DIP"
+    assert any(a.startswith("high_osr_leader_downgraded") for a in gated["critique_adjustments"])
+    assert any(a.startswith("pullback_high_osr_penalty") for a in gated["critique_adjustments"])
+
+    # Even if downstream allocator re-runs enforce_hard_risk_gates with score >= 75, tier remains locked <= B
+    _, alloc_tier, _, gate_rs = enforce_hard_risk_gates(
+        gated,
+        score=79,
+        category="dip",
+        net_rr=1.85,
+        market="CN",
+    )
+    assert alloc_tier == "B"
+    assert any("OSR" in r or "密集套牢" in r for r in gate_rs)
+
+    # Pure right-side chase with osr=0.74, vol_ratio20 < 1.8x, and zero pullback/reversal basis -> outright vetoed
+    naked_chase = {
+        "symbol": "600999.SH",
+        "name": "纯追高无支撑",
+        "market": "CN",
+        "asset_class": "equity",
+        "signal_track": "RIGHT_SIDE_LEADER",
+        "category": "leader",
+        "action": "BUY_BREAKOUT",
+        "conviction_score": 77,
+        "conviction_tier": "A",
+        "indicators": {"vol_ratio20": 1.05, "above_bbi": False, "liquidity_sweep_bull": False, "resid_ir60": 0.4},
+        "dual_track": {"track_a_eligible": True, "track_b_eligible": False, "assigned_track": "RIGHT_SIDE_LEADER"},
+    }
+    vetoed_res = enforce_card_consistency(naked_chase, osr=0.74, vol_thrust=1.02)
+    assert vetoed_res["critique_passed"] is False
+    assert vetoed_res["veto_reason"] == "high_osr_right_side_veto"
+
+
+def test_cn_freeze_survivor_rejects_high_altitude_overextended_speculative_flyer() -> None:
+    """603626.SH regression: >+55% 60d gain & price_pos_60d > 0.88 speculative flyer must NEVER trigger CN_FREEZE_SURVIVOR."""
+    _, _, _, b_cn, _ = _stochastic_ohlcv(8101, n_bars=90, start_px=4.0, drift=-0.0005, sigma=0.007, base_vol=9_000_000.0)
+    b_cn[-10:] = b_cn[-11] * (1.0 - np.arange(1, 11, dtype=np.float64) * 0.0035)
+
+    o_hi, h_hi, l_hi, c_hi, v_hi = _stochastic_ohlcv(8102, n_bars=90, start_px=18.0, drift=0.0085, sigma=0.026, base_vol=5_000_000.0)
+    # Ensure 60d gain > +55% and price_pos_60d > 0.88
+    c_hi[-1] = max(float(c_hi[-1]), float(c_hi[-61]) * 1.62)
+    o_hi[-1] = c_hi[-1] * 0.975
+    h_hi[-1] = max(float(np.max(h_hi[-60:])), c_hi[-1] * 1.012)
+    l_hi[-1] = c_hi[-1] * 0.968
+
+    meta_flyer = sp_mod.SymbolMeta(
+        symbol="603626.SH",
+        market="CN",
+        sector="CN_TECH",
+        rs_pct_rank=95.0,
+        liquidity_pct_rank=88.0,
+        regime_state="NEUTRAL",
+        sentiment_level="NEUTRAL",
+        sentiment_freeze=False,
+        has_high_valuation_or_loss_risk=True,
+    )
+    assert sp_mod.eval_cn_freeze_survivor(o_hi, h_hi, l_hi, c_hi, v_hi, meta_flyer, benchmark_close=b_cn) is None
+
+    # Even under strict FREEZE / RISK_OFF, >+55% 60d gain at pos60 > 0.88 is rejected
+    meta_flyer_frz = sp_mod.SymbolMeta(
+        **{**meta_flyer.__dict__, "regime_state": "RISK_OFF", "sentiment_level": "FREEZE", "sentiment_freeze": True}
+    )
+    assert sp_mod.eval_cn_freeze_survivor(o_hi, h_hi, l_hi, c_hi, v_hi, meta_flyer_frz, benchmark_close=b_cn) is None
+
+
+def test_analyze_stock_wires_strategy_pods_into_playbooks_and_aligns_track_stop_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Step 2 regression: analyze_stock wires Strategy Pods into playbooks (hit >= 1, zero '0/6') and matches list track/score/stop."""
+    import json
+    import backend.engine as eng
+
+    o_s, h_s, l_s, c_s, v_s = _stochastic_ohlcv(8201, n_bars=120, start_px=26.0, drift=0.0012, sigma=0.021, base_vol=3_200_000.0)
+    dates = pd.date_range("2026-06-01", periods=120, freq="B", tz="UTC")
+    stock_df = pd.DataFrame(
+        {
+            "timestamp": dates.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "date_str": dates.strftime("%Y-%m-%d"),
+            "open": o_s,
+            "high": h_s,
+            "low": l_s,
+            "close": c_s,
+            "volume": v_s,
+            "amount": c_s * v_s,
+        }
+    )
+    _, h_b, l_b, c_b, v_b = _stochastic_ohlcv(8202, n_bars=120, start_px=4.0, drift=-0.0006, sigma=0.007, base_vol=20_000_000.0)
+    c_b[-10:] = c_b[-11] * (1.0 - np.arange(1, 11, dtype=np.float64) * 0.003)
+    bench_df = pd.DataFrame(
+        {
+            "timestamp": dates.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "date_str": dates.strftime("%Y-%m-%d"),
+            "open": c_b * 0.998,
+            "high": np.maximum(h_b, c_b * 1.004),
+            "low": np.minimum(l_b, c_b * 0.995),
+            "close": c_b,
+            "volume": v_b,
+            "amount": c_b * v_b,
+        }
+    )
+    as_of = str(stock_df["date_str"].iloc[-1])
+    px_now = round(float(stock_df["close"].iloc[-1]), 2)
+    stop_snap = round(px_now * 0.912, 2)
+
+    snap_card = {
+        "symbol": "603100.SH",
+        "name": "弹性测试股",
+        "market": "CN",
+        "asset_class": "equity",
+        "as_of_date": as_of,
+        "signal_track": "PULLBACK_DIP",
+        "signal_track_label": "好票回踩潜伏轨",
+        "conviction_score": 66,
+        "conviction_tier": "B",
+        "campaign_max_pct": 8.0,
+        "position_label": "回踩试仓 (8%)",
+        "position_tone": "ochre",
+        "track_a_liquidity_ok": False,
+        "avg_amount_20d_yi": 4.2,
+        "liquidity_pct_rank": 0.72,
+        "full_universe_rs_pct_rank": 0.84,
+        "trade_plan": {
+            "price": px_now,
+            "ideal_buy_low": round(px_now * 0.975, 2),
+            "ideal_buy_high": round(px_now * 0.995, 2),
+            "buy_zone_anchor_label": "日线EMA20结构买区",
+            "stop_loss": stop_snap,
+            "stop_loss_anchor_label": "日线EMA20·沪深主板(10cm)买区止损上限(9.0%)",
+            "stop_width_pct": 9.0,
+            "target_1": round(px_now * 1.09, 2),
+            "target_1_label": "T1",
+            "target_2": round(px_now * 1.16, 2),
+            "target_2_label": "T2",
+            "breakout_trigger": round(px_now * 1.03, 2),
+            "chase_redline": round(px_now * 1.07, 2),
+            "chase_limit": round(px_now * 1.07, 2),
+        },
+        "strategy_pod": {
+            "pod_id": "CN_FREEZE_SURVIVOR",
+            "pod_ids": ["CN_FREEZE_SURVIVOR"],
+            "pod_label": "冰点错杀修复",
+            "tactical_tag": "冰点错杀修复",
+            "track": "MEAN_REVERSION",
+            "pod_score": 86.0,
+            "last_close": px_now,
+            "buy_zone_low": round(px_now * 0.98, 2),
+            "buy_zone_high": round(px_now * 1.01, 2),
+            "in_buy_zone": True,
+            "resonance_count": 1,
+            "exit_contract": {
+                "stop_price": stop_snap,
+                "stop_rule": "跌破冰点止跌低点(-1.2%)即刻止损",
+                "target_rule": "反抽EMA10分批止盈",
+                "max_hold_days": 8,
+            },
+            "diagnostics": {"avg_amp_20d_pct": 3.4, "rel_excess_5d_pct": 3.1},
+        },
+    }
+    snap_dir = tmp_path / "data" / "daily_picks"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    (snap_dir / "latest_CN.json").write_text(
+        json.dumps(
+            {
+                "market": "CN",
+                "date": as_of,
+                "regime": {"regime": "SELECTIVE", "score": 32.0, "regime_router": {"regime_state": "NEUTRAL"}, "details": {}},
+                "mainlines": [{"id": "M1", "title": "测试主线", "score": 64}],
+                "top_picks": [snap_card],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _StubFundStore:
+        def get_snapshot(self, market: str, symbol: str, as_of_date: str | None = None) -> dict[str, Any]:
+            return {"available": True, "source": "PIT_SINA", "grade": "B", "roe_pct": 11.0, "metrics": {"roe_pct": 11.0}}
+
+    monkeypatch.setattr(eng, "APP_ROOT", tmp_path)
+    monkeypatch.setattr(eng, "_STOCK_CACHE", {})
+    monkeypatch.setattr(eng, "is_market_live_intraday", lambda m, **kw: {"is_intraday": False, "trade_date": as_of, "session": "CN_CLOSED", "label_cn": "已收盘"})
+    monkeypatch.setattr(
+        eng,
+        "fetch_single_stock_live",
+        lambda sym: (
+            "CN",
+            "603100.SH",
+            stock_df,
+            None,
+            {
+                "symbol": "603100.SH",
+                "name": "弹性测试股",
+                "asset_class": "equity",
+                "cluster": "CN_TECH",
+                "cn_spot_valuation": {"pe_ttm": 28.0, "pe_dyn": 26.0, "pb": 2.9, "total_cap_yi": 68.0},
+            },
+        ),
+    )
+    monkeypatch.setattr(eng, "_get_cached_series", lambda sym, force=False: bench_df)
+    monkeypatch.setattr(eng, "_get_cached_profile", lambda m, s, ac, force=False: {"status": "OK"})
+    monkeypatch.setattr(eng, "_get_cached_macro_snapshot", lambda m, force=False: {})
+    monkeypatch.setattr(eng, "_get_cached_news", lambda m, s, n, force=False: {"items": []})
+    monkeypatch.setattr(eng, "_get_fund_store", lambda: _StubFundStore())
+    monkeypatch.setattr(eng, "_get_calibration", lambda: {})
+    monkeypatch.setattr(eng, "load_cn_cluster_pe_cache", lambda: {"CN_TECH": 32.0})
+    monkeypatch.setattr(eng, "load_cached_cn_weather", lambda: {})
+
+    res = eng.analyze_stock("603100.SH", force_refresh=True)
+    assert res["ok"] is True
+    diag = res["diagnosis"]
+    trig_pbs = [p for p in diag["playbooks"] if p.get("triggered")]
+    assert len(trig_pbs) >= 1
+    assert diag["triggered_playbook_count"] == len(trig_pbs) >= 1
+    assert any(p.get("is_strategy_pod") and "正交战术" in str(p.get("label") or "") for p in trig_pbs)
+    assert diag["signal_track"] == "PULLBACK_DIP"
+    assert diag["signal_track_label"] == "好票回踩潜伏轨"
+    assert diag["conviction_score"] == 66
+    assert diag["conviction_tier"] == "B"
+    assert "右侧试错观察" not in str(diag.get("conviction_label") or "")
+    assert float(diag["trade_plan"]["stop_loss"]) == stop_snap
+    assert float(diag["strategy_pod"]["exit_contract"]["stop_price"]) == stop_snap
+
+
+def test_us_risk_off_guarantees_tactical_pod_seats_through_router_and_hysteresis() -> None:
+    """Step 3.3 regression: US RISK_OFF guarantees 1~2 US_CONNORS_MR / US_PEAD_AVWAP seats through router & hysteresis lock."""
+    import backend.picks_engine as pe
+    from backend.regime_router import route_dual_track_portfolio
+
+    def _mk_us_cand(sym: str, score: int, tier: str, *, cat: str = "leader", pod_id: str = "", is_etf: bool = False, osr: float = 0.12) -> dict[str, Any]:
+        item: dict[str, Any] = {
+            "symbol": sym,
+            "name": sym,
+            "market": "US",
+            "asset_class": "etf" if is_etf else "equity",
+            "is_etf": is_etf,
+            "cluster": "US_BOND" if is_etf else f"US_{sym[:3]}",
+            "category": cat,
+            "category_label": "防御底仓锚" if is_etf else ("高位博弈" if cat == "leader" else "强势回踩"),
+            "tactical_tag": "高位博弈" if cat == "leader" else "强势回踩",
+            "action": "BUY_NOW",
+            "conviction_score": score,
+            "raw_total_score": score,
+            "conviction_tier": tier,
+            "net_reward_risk": 1.65,
+            "critique_passed": True,
+            "osr": 0.0 if is_etf else osr,
+            "overhead_supply_pct": 62.0 if pod_id == "US_CONNORS_MR" else 18.0,
+            "avg_dollar_vol_20d_m": 650.0,
+            "liquidity_pct_rank": 0.92,
+            "full_universe_rs_pct_rank": 0.85,
+            "track_a_liquidity_ok": True,
+            "stage": {"code": "STAGE_2_UPTREND", "short_cn": "二阶段主升"},
+            "indicators": {"dist_high252_pct": -6.0, "ret_60d_pct": 16.0, "resid_ir60": 0.85, "above_bbi": True, "ret_1d_pct": 1.1},
+            "trade_plan": {"price": 120.0, "stop_loss": 114.0, "ideal_buy_low": 118.0, "ideal_buy_high": 121.0, "chase_limit": 128.0, "target_1": 130.0, "target_2": 136.0},
+            "veto": {},
+        }
+        if pod_id:
+            item["strategy_pod"] = {
+                "pod_id": pod_id,
+                "pod_ids": [pod_id],
+                "tactical_tag": "慢牛恐慌反抽" if pod_id == "US_CONNORS_MR" else "跳空AVWAP回踩企稳",
+                "track": "MEAN_REVERSION" if pod_id == "US_CONNORS_MR" else "OFFENSIVE",
+                "pod_score": 89.0,
+                "in_buy_zone": True,
+            }
+        return item
+
+    pool = [
+        _mk_us_cand("BIL", 78, "B", cat="hedge", is_etf=True),
+        _mk_us_cand("CVNA", 78, "A", cat="leader"),
+        _mk_us_cand("COR", 75, "A", cat="leader"),
+        _mk_us_cand("AMT", 75, "A", cat="dip"),
+        _mk_us_cand("GE", 74, "B", cat="leader"),
+        _mk_us_cand("ABBV", 69, "B", cat="leader"),
+        _mk_us_cand("MSFT", 71, "B", cat="dip", pod_id="US_CONNORS_MR", osr=0.18),
+        _mk_us_cand("NVDA", 72, "B", cat="leader", pod_id="US_PEAD_AVWAP", osr=0.15),
+    ]
+    routed, _ = route_dual_track_portfolio(
+        pool,
+        market="US",
+        regime_result={"regime_state": "RISK_OFF"},
+        max_picks=6,
+        max_etf_seats=2,
+    )
+    routed_syms = {x["symbol"] for x in routed}
+    assert {"MSFT", "NVDA"} <= routed_syms
+
+    # Now verify hysteresis lock does NOT wipe out those RISK_OFF tactical pods when 6 non-pod incumbents exist!
+    prev_snap = {"top_picks": [pool[0], pool[1], pool[2], pool[3], pool[4], pool[5]]}
+    enriched_map = {x["symbol"]: x for x in (pool[:6] + routed)}
+    locked, _ = pe._apply_anchor_hysteresis_lock(
+        prev_snap,
+        enriched_map,
+        routed,
+        market="US",
+        max_picks=6,
+        regime_state="RISK_OFF",
+    )
+    locked_pod_syms = {
+        x["symbol"]
+        for x in locked
+        if not x.get("is_etf") and isinstance(x.get("strategy_pod"), dict) and x["strategy_pod"].get("pod_id")
+    }
+    assert len(locked_pod_syms) >= 2
+    assert {"MSFT", "NVDA"} <= locked_pod_syms
+
+
+def test_frontend_incumbent_default_collapsed_badge_dedup_and_pod_playbook_sync() -> None:
+    """Step 1 & Step 2 frontend contract: incumbent tracking defaults to collapsed, dedupes Pod/calibration badges, wires Pod playbooks."""
+    from pathlib import Path
+    import re
+
+    html_path = Path(__file__).resolve().parents[1] / "frontend" / "index.html"
+    spa = html_path.read_text(encoding="utf-8")
+
+    # 1. Default collapsed incumbent tracking state + single-line compact summary without hardcoded `open`
+    assert "incumbentExpanded: false," in spa
+    inc_fold_match = re.search(r'<details[^>]*id="picksIncumbentFold"[^>]*>', spa)
+    assert inc_fold_match is not None
+    inc_tag = inc_fold_match.group(0)
+    assert 'STATE.incumbentExpanded ? " open" : ""' in inc_tag
+    assert not re.search(r'\bopen(?:\s|>)', inc_tag.replace('STATE.incumbentExpanded ? " open" : ""', ""))
+    assert "上一日持仓跟踪" in spa
+    assert "正常持有" in spa
+    assert "关注/预警" in spa
+
+    # 2. Duplicate Pod & calibration badge suppression on setup cards
+    assert 'if (podTagHtml && qb.key === "strategy_pod") return false;' in spa
+    assert "shownTacticSet" in spa
+
+    # 3. Unified stop hierarchy helper & Pod-aware playbook resolver on single-stock diagnosis
+    assert "function formatPodStopHierarchy(" in spa
+    assert "function resolveEffectivePlaybooks(" in spa
+
+
+

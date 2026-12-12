@@ -328,10 +328,12 @@ def sanitize_intraday_tail_copy(text: str, market: str, now_dt: datetime | None 
 # ---------------------------------------------------------------------------
 
 
-def resolve_action_consistent_conviction_label(tier: str, action_state: str) -> str:
-    """Ensure WAIT_PULLBACK / NO_BUY / AVOID_EXIT NEVER co-render '真金白银击球'."""
+def resolve_action_consistent_conviction_label(tier: str, action_state: str, *, signal_track: str = "") -> str:
+    """Ensure WAIT_PULLBACK / NO_BUY / AVOID_EXIT NEVER co-render '真金白银击球' and align PULLBACK_DIP copy."""
     t = str(tier or "C").upper()
     st = str(action_state or "NO_BUY").upper()
+    trk = str(signal_track or "").upper()
+    is_pb_track = trk == "PULLBACK_DIP"
     if t == "D" or st == "AVOID_EXIT":
         return "D级 · 风控否决回避"
     if t == "C":
@@ -339,11 +341,11 @@ def resolve_action_consistent_conviction_label(tier: str, action_state: str) -> 
     if st == "WAIT_PULLBACK":
         return "A级 · 优质标的等回踩" if t == "A" else "B级 · 跟踪等待回踩"
     if st in {"NO_BUY", "BELOW_BUY_ZONE_WATCH"}:
-        return "A级 · 高质标的待确认" if t == "A" else "B级 · 右侧试错观察"
+        return "A级 · 高质标的待确认" if t == "A" else ("B级 · 回踩企稳观察" if is_pb_track else "B级 · 右侧试错观察")
     if st == "BREAKOUT_ACTION":
         return "A级 · 右侧突破击球" if t == "A" else "B级 · 右侧突破试错"
     # IN_BUY_ZONE / BUY_NOW
-    return "A级 · 真金白银击球" if t == "A" else "B级 · 右侧试错观察"
+    return "A级 · 真金白银击球" if t == "A" else ("B级 · 回踩买区试仓" if is_pb_track else "B级 · 右侧试错观察")
 
 
 def resolve_sizing_aware_action_labels(
@@ -357,6 +359,7 @@ def resolve_sizing_aware_action_labels(
     campaign_max_pct: float = 0.0,
     zero_share_reason_code: str | None = None,
     sizing_binding_constraint: str = "",
+    signal_track: str = "",
 ) -> tuple[str, str]:
     """Harmonize `action_state_label` & `conviction_label` with executable lot sizing (SSOT).
 
@@ -373,7 +376,7 @@ def resolve_sizing_aware_action_labels(
     t = str(conviction_tier or "C").upper()
     mkt = str(market or "CN").upper()
     base_act_lbl = ACTION_STATE_LABELS_CN.get(st, st)  # type: ignore[arg-type]
-    base_conv_lbl = resolve_action_consistent_conviction_label(t, st)
+    base_conv_lbl = resolve_action_consistent_conviction_label(t, st, signal_track=signal_track)
 
     if exec_shares is None or st not in {"IN_BUY_ZONE", "BREAKOUT_ACTION"}:
         return base_act_lbl, base_conv_lbl
@@ -607,15 +610,15 @@ def compute_static_buy_zone_and_stop(
             raw_fb = max(0.01, sup1_val - 0.85 * atr_eod)
             if raw_fb < min_stop_floor:
                 stop_val = min_stop_floor
-                stop_anchor_label = f"{sup1_label}·{board_info['label_cn']}止损上限({float(stop_max_pct)*100:.1f}%)"
+                stop_anchor_label = f"{sup1_label}·{board_info['label_cn']}买区止损上限({float(stop_max_pct)*100:.1f}%)"
             elif raw_fb > max_stop_ceil:
                 stop_val = max_stop_ceil
                 if atr_ceil <= pct_ceil + 1e-9 and atr_ceil <= buy_low_ceil + 1e-9 and max_stop_ceil > pct_floor + 1e-9:
                     stop_anchor_label = f"{sup1_label}·1.35ATR防洗盘"
                 elif max_stop_ceil <= pct_floor + 1e-9:
-                    stop_anchor_label = f"{sup1_label}·{board_info['label_cn']}止损上限({float(stop_max_pct)*100:.1f}%)"
+                    stop_anchor_label = f"{sup1_label}·{board_info['label_cn']}买区止损上限({float(stop_max_pct)*100:.1f}%)"
                 else:
-                    stop_anchor_label = f"{sup1_label}·{board_info['label_cn']}最小缓冲({float(stop_min_pct)*100:.1f}%)"
+                    stop_anchor_label = f"{sup1_label}·{board_info['label_cn']}买区最小缓冲({float(stop_min_pct)*100:.1f}%)"
             else:
                 stop_val = raw_fb
                 stop_anchor_label = f"{sup1_label}-0.85ATR"
@@ -958,7 +961,7 @@ def build_decision_plan(
             legacy_act = "BUY_NOW"
 
     # Consistent conviction label (NEVER "真金白银击球" when WAIT_PULLBACK!)
-    conv_label = resolve_action_consistent_conviction_label(conviction_tier, act_state)
+    conv_label = resolve_action_consistent_conviction_label(conviction_tier, act_state, signal_track=signal_track)
 
     # 2. Unified Campaign Max % vs First-Tranche Executable % & Rounded Shares
     eff_campaign_pct = 0.0 if act_state in {"AVOID_EXIT", "NO_BUY"} else max(0.0, float(campaign_max_pct or 0.0))
@@ -1016,6 +1019,7 @@ def build_decision_plan(
         campaign_max_pct=eff_campaign_pct,
         zero_share_reason_code=sizing.get("zero_share_reason_code"),
         sizing_binding_constraint=str(sizing.get("sizing_binding_constraint") or ""),
+        signal_track=signal_track,
     )
     raw_total_sc = int((pillars or {}).get("raw_total_score") if (pillars and pillars.get("raw_total_score") is not None) else conviction_score)
 

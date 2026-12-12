@@ -83,11 +83,16 @@ from advisor.playbooks import (  # noqa: E402
 )
 from backend.cn_l0_snapshot import get_cached_cn_l0_thermometer  # noqa: E402
 from backend.holding_lifecycle import classify_asset_track  # noqa: E402
-from backend.self_critique_gate import apply_self_critique_gate  # noqa: E402
+from backend.self_critique_gate import (  # noqa: E402
+    apply_self_critique_gate,
+    compute_overhead_supply_metrics,
+)
 from backend.strategy_pods import (  # noqa: E402
     compute_sector_rrg_snapshot,
     evaluate_and_attach_pod_contract,
+    reconcile_pod_exit_with_trade_plan,
 )
+from backend.universe_pool import compute_liquidity_visibility_metrics  # noqa: E402
 from backend.conviction_engine import (  # noqa: E402
     CATEGORY_LABELS,
     build_buyer_catalyst_and_plan,
@@ -218,6 +223,27 @@ PLAYBOOK_SHORT_CN: dict[str, str] = {
     "P4_LIQUIDITY_SWEEP": "破底翻回收",
     "P5_RRG_IGNITION": "板块轮动放量",
     "P6_DEFENSIVE_SHELTER": "避险防守",
+    "US_PEAD_AVWAP": "跳空AVWAP回踩",
+    "US_VCP_PIVOT": "VCP口袋支点",
+    "US_CONNORS_MR": "RSI2恐慌反抽",
+    "CN_LEADER_FIRST_YIN": "主线中军首阴",
+    "CN_FREEZE_SURVIVOR": "冰点逆势活口",
+    "CN_LOCK_LEFT_PEAK": "缩量锁仓过左峰",
+    "CN_20CM_HTF": "20cm强势揉搓",
+    "CN_ETF_SQUEEZE_FLOW": "ETF潜伏挤压",
+    "etf_momentum": "ETF动量轮动",
+}
+
+_POD_TO_PLAYBOOK_SLOT: dict[str, str] = {
+    "US_VCP_PIVOT": "P1_VCP_BREAKOUT",
+    "CN_LOCK_LEFT_PEAK": "P1_VCP_BREAKOUT",
+    "CN_20CM_HTF": "P1_VCP_BREAKOUT",
+    "CN_LEADER_FIRST_YIN": "P2_RESIDUAL_PULLBACK",
+    "US_PEAD_AVWAP": "P3_PEAD_QUALITY",
+    "US_CONNORS_MR": "P4_LIQUIDITY_SWEEP",
+    "CN_FREEZE_SURVIVOR": "P4_LIQUIDITY_SWEEP",
+    "CN_ETF_SQUEEZE_FLOW": "P5_RRG_IGNITION",
+    "etf_momentum": "P5_RRG_IGNITION",
 }
 
 FUND_GRADE_CN: dict[str, str] = {
@@ -2250,6 +2276,139 @@ def _read_snapshot_pick_ssot(market: str, symbol: str, as_of_date: str | None = 
     return None
 
 
+def _read_snapshot_regime_state(market: str, as_of_date: str | None = None) -> str | None:
+    """Read official `MarketRegimeDetector` 3-state regime (`RISK_ON` | `NEUTRAL` | `RISK_OFF`) from today's snapshot."""
+    snap_p = APP_ROOT / "data" / "daily_picks" / f"latest_{market.upper()}.json"
+    if not snap_p.is_file():
+        return None
+    try:
+        snap = json.loads(snap_p.read_text(encoding="utf-8"))
+        if not isinstance(snap, dict):
+            return None
+        snap_d = str(snap.get("date") or "")[:10]
+        if as_of_date and snap_d and snap_d != str(as_of_date)[:10]:
+            return None
+        reg = snap.get("regime") if isinstance(snap.get("regime"), dict) else {}
+        rr = reg.get("regime_router") if isinstance(reg.get("regime_router"), dict) else {}
+        st = str(rr.get("regime_state") or reg.get("regime_state") or "").strip().upper()
+        if st in {"RISK_ON", "NEUTRAL", "RISK_OFF"}:
+            return st
+    except Exception:
+        return None
+    return None
+
+
+def _build_pod_playbook_reasons(sp: dict[str, Any], market: str) -> list[str]:
+    cur = "$" if str(market).upper() == "US" else "¥"
+    nd = 2 if (str(market).upper() == "US" or float(sp.get("last_close") or 0.0) >= 10.0) else 3
+    reasons: list[str] = []
+    b_lo = _safe_float(sp.get("buy_zone_low"))
+    b_hi = _safe_float(sp.get("buy_zone_high"))
+    if b_lo is not None and b_hi is not None:
+        bz_state = "现价处于战术击球区" if sp.get("in_buy_zone") else "建议等待回踩战术买区"
+        reasons.append(f"战术买区 {cur}{b_lo:.{nd}f}~{cur}{b_hi:.{nd}f}（{bz_state}）")
+    diag_d = sp.get("diagnostics") if isinstance(sp.get("diagnostics"), dict) else {}
+    metric_bits: list[str] = []
+    if diag_d.get("rsi2") is not None:
+        metric_bits.append(f"RSI(2)={diag_d['rsi2']}")
+    if diag_d.get("atr_stretch") is not None:
+        metric_bits.append(f"偏离EMA20 {diag_d['atr_stretch']}xATR")
+    if diag_d.get("gap_vol_mult") is not None:
+        metric_bits.append(f"催化倍量 {diag_d['gap_vol_mult']}x")
+    if diag_d.get("avwap") is not None:
+        metric_bits.append(f"锚定AVWAP {cur}{float(diag_d['avwap']):.{nd}f}")
+    if diag_d.get("atr5_to_atr20") is not None:
+        metric_bits.append(f"VCP波动收缩 {diag_d['atr5_to_atr20']}")
+    if diag_d.get("yin_vol_vs_launch") is not None:
+        metric_bits.append(f"分歧缩量比 {diag_d['yin_vol_vs_launch']}x")
+    if diag_d.get("avg_amp_20d_pct") is not None:
+        metric_bits.append(f"20日均振幅 {diag_d['avg_amp_20d_pct']}%")
+    if diag_d.get("rel_excess_5d_pct") is not None and float(diag_d.get("rel_excess_5d_pct") or 0.0) != 0.0:
+        metric_bits.append(f"5日相对超额 {float(diag_d['rel_excess_5d_pct']):+.1f}%")
+    if diag_d.get("dim1_dual_momentum") is not None:
+        metric_bits.append(f"双动量共振 {diag_d['dim1_dual_momentum']}分")
+    if metric_bits:
+        reasons.append("量化依据：" + " · ".join(metric_bits[:3]))
+    ec = sp.get("exit_contract") if isinstance(sp.get("exit_contract"), dict) else {}
+    ec_stop = _safe_float(ec.get("stop_price"))
+    ec_rule = str(ec.get("stop_rule") or "").strip()
+    if ec_stop is not None:
+        reasons.append(f"退场契约：止损 {cur}{ec_stop:.{nd}f}" + (f"（{ec_rule}）" if ec_rule else ""))
+    return reasons or ["满足 Phase 3B 正交战术触发条件"]
+
+
+def _integrate_strategy_pod_into_playbooks(diag: dict[str, Any]) -> None:
+    """Wire active Phase 3B `strategy_pod` into `diag['playbooks']`, `triggered_playbooks` & `triggered_labels`.
+
+    Eliminates single-stock diagnosis schizophrenia where top header renders an active 90-pt Strategy Pod
+    while middle badge shows '命中 0/6 打法' and bottom Tech lens says '当前六大打法均未触发'.
+    """
+    sp = diag.get("strategy_pod")
+    pbs_raw = diag.get("playbooks")
+    if not isinstance(pbs_raw, list):
+        return
+    if not isinstance(sp, dict) or not sp.get("pod_id"):
+        diag["triggered_playbook_count"] = sum(1 for p in pbs_raw if isinstance(p, dict) and p.get("triggered"))
+        return
+
+    mkt = str(diag.get("market") or "CN").upper()
+    pod_id_main = str(sp.get("pod_id") or "").strip()
+    pod_ids = [str(p).strip() for p in (sp.get("pod_ids") or [pod_id_main]) if str(p).strip()]
+    if not pod_ids:
+        pod_ids = [pod_id_main]
+    pod_tag = str(sp.get("tactical_tag") or sp.get("pod_label") or PLAYBOOK_SHORT_CN.get(pod_id_main, pod_id_main)).strip()
+    pod_score = int(round(float(sp.get("pod_score") or 80.0)))
+    pod_reasons = _build_pod_playbook_reasons(sp, mkt)
+
+    pbs = [dict(p) if isinstance(p, dict) else p for p in pbs_raw]
+    is_def_hedge = diag.get("category") == "hedge" or diag.get("signal_track") == "DEFENSIVE_HEDGE"
+
+    used_slots: set[int] = set()
+    for pid in pod_ids:
+        target_slot_id = (
+            "P6_DEFENSIVE_SHELTER"
+            if (pid == "etf_momentum" and is_def_hedge)
+            else _POD_TO_PLAYBOOK_SLOT.get(pid, "P4_LIQUIDITY_SWEEP")
+        )
+        slot_idx: int | None = None
+        for idx, p_obj in enumerate(pbs):
+            if isinstance(p_obj, dict) and p_obj.get("id") == target_slot_id and idx not in used_slots:
+                slot_idx = idx
+                break
+        if slot_idx is None:
+            for idx, p_obj in enumerate(pbs):
+                if isinstance(p_obj, dict) and not p_obj.get("triggered") and idx not in used_slots:
+                    slot_idx = idx
+                    break
+        if slot_idx is None:
+            continue
+        used_slots.add(slot_idx)
+        slot = dict(pbs[slot_idx])
+        was_trig = bool(slot.get("triggered"))
+        orig_lbl = str(slot.get("label") or PLAYBOOK_LABELS.get(str(slot.get("id") or ""), "")).replace("P1·", "").replace("P2·", "").replace("P3·", "").replace("P4·", "").replace("P5·", "").replace("P6·", "")
+        slot["triggered"] = True
+        slot["is_strategy_pod"] = True
+        slot["pod_id"] = pid
+        slot["score"] = max(int(round(float(slot.get("score") or 0))), pod_score)
+        slot["label"] = f"{orig_lbl} + 正交战术·{pod_tag}" if (was_trig and orig_lbl and pod_tag not in orig_lbl) else f"正交战术·{pod_tag}"
+        old_reasons = [str(r) for r in (slot.get("reasons") or []) if str(r).strip()]
+        slot["reasons"] = pod_reasons + [r for r in old_reasons if r not in pod_reasons] if was_trig else pod_reasons
+        pbs[slot_idx] = slot
+
+    diag["playbooks"] = pbs
+    trig_pbs: list[str] = list(diag.get("triggered_playbooks") or [])
+    trig_lbls: list[str] = list(diag.get("triggered_labels") or [])
+    for pid in pod_ids:
+        if pid not in trig_pbs:
+            trig_pbs.insert(0, pid)
+    pod_full_lbl = f"正交战术·{pod_tag}"
+    if pod_full_lbl not in trig_lbls and pod_tag not in trig_lbls:
+        trig_lbls.insert(0, pod_full_lbl)
+    diag["triggered_playbooks"] = trig_pbs
+    diag["triggered_labels"] = trig_lbls
+    diag["triggered_playbook_count"] = sum(1 for p in pbs if isinstance(p, dict) and p.get("triggered"))
+
+
 def _analyze_news_catalysts(
     news_pack: dict[str, Any],
     ret_1d_pct: float,
@@ -3248,40 +3407,54 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         diag["is_etf"] = is_etf_flag
         diag["is_intraday_t0"] = bool(track_single["is_intraday_t0"])
         diag["etf_settlement_label"] = str(track_single["etf_settlement_label"])
-        category, _ = classify_setup_category(diag, setup_val, ext_quote=ext_quote, ext_guard=effective_ext_guard)
-        from backend.conviction_engine import compute_net_reward_risk_detail
+        if market == "CN" and isinstance(meta.get("cn_spot_valuation"), dict):
+            diag["cn_spot_valuation"] = meta["cn_spot_valuation"]
 
-        tp_d = diag["trade_plan"]
-        ov_pct_d = 0.0 if is_etf_flag else round(float((diag.get("volume_profile") or {}).get("overhead_supply_pct") or 0.0) * 100.0, 1)
-        buy_mid_d = 0.5 * (float(tp_d.get("ideal_buy_low") or px) + float(tp_d.get("ideal_buy_high") or px))
-        rr_pack = compute_resistance_aware_rr(
-            market,
-            current_price=px,
-            buy_zone_mid=buy_mid_d,
-            stop_loss=float(tp_d.get("stop_loss") or 0.0),
-            target_1=float(tp_d.get("target_1") or 0.0),
-            target_2=float(tp_d.get("target_2") or 0.0),
-            overhang_90d_pct=ov_pct_d,
-            is_etf=is_etf_flag,
-        )
-        net_rr = rr_pack["effective_rr"] if rr_pack["effective_rr"] is not None else rr_pack["net_rr_market"]
-        cost_bps = float(rr_pack["est_cost_bps"])
-        rr_missing_reason = rr_pack["missing_reason"]
-        macro_budget_pct, _, macro_budget_lbl = compute_macro_risk_budget(regime_info)
-        reg_state_single = "RISK_ON" if str(regime_info.get("regime") or "").upper() == "RISK_ON" else ("RISK_OFF" if str(regime_info.get("regime") or "").upper() == "DEFENSIVE" else "NEUTRAL")
-        dual_track_single = evaluate_dual_track_profile(
-            {**diag, "valuation": setup_val, "category": category, "mainline_score": ml_score},
-            market=market,
-            regime_state=reg_state_single,
-        )
-        diag["dual_track"] = dual_track_single
-        diag["signal_track"] = dual_track_single["assigned_track"]
-        diag["signal_track_label"] = dual_track_single["assigned_track_label"]
+        # 1. Populate liquidity/visibility metrics + today's snapshot cross-sectional ranks BEFORE pod & dual-track!
+        vis_single_map = compute_liquidity_visibility_metrics(market, [diag], frames={sym: df_1d})
+        vm_s = vis_single_map.get(sym.upper())
+        if isinstance(vm_s, dict):
+            diag["visibility"] = vm_s
+            diag["visibility_tier"] = vm_s.get("visibility_tier")
+            diag["visibility_boost"] = vm_s.get("visibility_boost")
+            diag["liquidity_pct_rank"] = vm_s.get("liquidity_pct_rank")
+            diag["track_a_liquidity_ok"] = vm_s.get("track_a_liquidity_ok")
+            diag["avg_amount_20d_yi"] = vm_s.get("avg_amount_20d_yi")
+            diag["avg_dollar_vol_20d_m"] = vm_s.get("avg_dollar_vol_20d_m")
+
         snap_ssot_for_pod = _read_snapshot_pick_ssot(market, sym, as_of_date=signal_as_of_date)
         if isinstance(snap_ssot_for_pod, dict):
-            for _rk in ("full_universe_rs_pct_rank", "rs_pct_rank", "liquidity_pct_rank"):
-                if diag.get(_rk) is None and snap_ssot_for_pod.get(_rk) is not None:
+            for _rk in (
+                "full_universe_rs_pct_rank",
+                "rs_pct_rank",
+                "liquidity_pct_rank",
+                "track_a_liquidity_ok",
+                "visibility",
+                "visibility_tier",
+                "visibility_boost",
+                "avg_amount_20d_yi",
+                "avg_dollar_vol_20d_m",
+            ):
+                if snap_ssot_for_pod.get(_rk) is not None:
                     diag[_rk] = snap_ssot_for_pod[_rk]
+
+        # 2. Compute OSR metrics BEFORE pod & dual-track so high-OSR rules match `picks_engine.py` 1-to-1!
+        osr_single = compute_overhead_supply_metrics(df_1d, is_etf=is_etf_flag)
+        diag["osr"] = osr_single["osr"]
+        diag["osr_vol_thrust"] = osr_single["vol_thrust"]
+        diag["overhead_supply_veto"] = bool(osr_single["overhead_veto"])
+
+        macro_budget_pct, _, macro_budget_lbl = compute_macro_risk_budget(regime_info)
+        snap_reg_state = _read_snapshot_regime_state(market, as_of_date=signal_as_of_date)
+        reg_state_single = (
+            snap_reg_state
+            if snap_reg_state in {"RISK_ON", "NEUTRAL", "RISK_OFF"}
+            else (
+                "RISK_ON"
+                if str(regime_info.get("regime") or "").upper() == "RISK_ON"
+                else ("RISK_OFF" if str(regime_info.get("regime") or "").upper() == "DEFENSIVE" else "NEUTRAL")
+            )
+        )
         reg_det_single = regime_info.get("details") if isinstance(regime_info.get("details"), dict) else {}
         sent_single_obj = reg_det_single.get("cn_sentiment") if isinstance(reg_det_single.get("cn_sentiment"), dict) else {}
         single_sentiment_crowded = bool(
@@ -3302,11 +3475,15 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
                 or str(sent_single_obj.get("sentiment_level") or "").upper() == "FREEZE"
             )
         )
+        if single_sentiment_freeze:
+            reg_state_single = "RISK_OFF"
         single_sentiment_lvl = str(
             sent_single_obj.get("sentiment_level")
             or ("FREEZE" if single_sentiment_freeze else ("OVERHEAT" if single_sentiment_crowded else "NEUTRAL"))
         ).upper()
-        evaluate_and_attach_pod_contract(
+
+        diag["valuation"] = setup_val
+        pod_hit_single = evaluate_and_attach_pod_contract(
             diag,
             df_1d,
             market=market,
@@ -3316,8 +3493,93 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
             sentiment_level=single_sentiment_lvl,
             sentiment_freeze=single_sentiment_freeze,
         )
-        if diag.get("strategy_pod") is None and isinstance(snap_ssot_for_pod, dict) and isinstance(snap_ssot_for_pod.get("strategy_pod"), dict):
-            diag["strategy_pod"] = snap_ssot_for_pod["strategy_pod"]
+        if pod_hit_single is not None and diag.get("overhead_supply_veto") and pod_hit_single.track == "OFFENSIVE":
+            diag.pop("strategy_pod", None)
+            qs_rm = diag.get("quant_signals")
+            if isinstance(qs_rm, dict):
+                for _pk_rm in ("pod_id", "pod_ids", "tactical_tag", "pod_in_buy_zone"):
+                    qs_rm.pop(_pk_rm, None)
+            pod_hit_single = None
+        if (
+            diag.get("strategy_pod") is None
+            and not diag.get("overhead_supply_veto")
+            and isinstance(snap_ssot_for_pod, dict)
+            and isinstance(snap_ssot_for_pod.get("strategy_pod"), dict)
+        ):
+            diag["strategy_pod"] = json.loads(json.dumps(snap_ssot_for_pod["strategy_pod"]))
+        if isinstance(diag.get("strategy_pod"), dict):
+            pids_s = set(diag["strategy_pod"].get("pod_ids") or ([diag["strategy_pod"].get("pod_id")] if diag["strategy_pod"].get("pod_id") else []))
+            if pids_s & {"CN_FREEZE_SURVIVOR", "US_CONNORS_MR"}:
+                diag["freeze_survivor_active"] = True
+
+        # 3. Align EOD static structural anchors (`stop_loss`, `ideal_buy_low~high`) with today's official snapshot
+        #    so List card & Detail modal never drift by 1 cent (`26.86` vs `26.87`) due to frame-tail length differences!
+        if isinstance(snap_ssot_for_pod, dict) and isinstance(snap_ssot_for_pod.get("trade_plan"), dict):
+            snap_tp = snap_ssot_for_pod["trade_plan"]
+            for _tp_k in (
+                "ideal_buy_low",
+                "ideal_buy_high",
+                "buy_zone_anchor_label",
+                "stop_loss",
+                "stop_loss_anchor_label",
+                "structural_stop_loss",
+                "structural_stop_anchor_label",
+                "stop_width_pct",
+                "target_1",
+                "target_1_label",
+                "target_2",
+                "target_2_label",
+                "breakout_trigger",
+                "chase_redline",
+                "chase_limit",
+            ):
+                if snap_tp.get(_tp_k) is not None:
+                    diag["trade_plan"][_tp_k] = snap_tp[_tp_k]
+            sl_sync = _safe_float(diag["trade_plan"].get("stop_loss"))
+            if sl_sync is not None and px > 0:
+                diag["trade_plan"]["stop_pct_from_now"] = round(max(0.0, (px - sl_sync) / px * 100.0), 2)
+
+        reconcile_pod_exit_with_trade_plan(diag, market)
+
+        category, _ = classify_setup_category(diag, setup_val, ext_quote=ext_quote, ext_guard=effective_ext_guard)
+        from backend.conviction_engine import compute_net_reward_risk_detail
+
+        tp_d = diag["trade_plan"]
+        ov_pct_d = 0.0 if is_etf_flag else round(float((diag.get("volume_profile") or {}).get("overhead_supply_pct") or 0.0) * 100.0, 1)
+        buy_mid_d = 0.5 * (float(tp_d.get("ideal_buy_low") or px) + float(tp_d.get("ideal_buy_high") or px))
+        rr_pack = compute_resistance_aware_rr(
+            market,
+            current_price=px,
+            buy_zone_mid=buy_mid_d,
+            stop_loss=float(tp_d.get("stop_loss") or 0.0),
+            target_1=float(tp_d.get("target_1") or 0.0),
+            target_2=float(tp_d.get("target_2") or 0.0),
+            overhang_90d_pct=ov_pct_d,
+            is_etf=is_etf_flag,
+        )
+        net_rr = rr_pack["effective_rr"] if rr_pack["effective_rr"] is not None else rr_pack["net_rr_market"]
+        cost_bps = float(rr_pack["est_cost_bps"])
+        rr_missing_reason = rr_pack["missing_reason"]
+
+        dual_track_single = evaluate_dual_track_profile(
+            {**diag, "valuation": setup_val, "category": category, "mainline_score": ml_score},
+            market=market,
+            regime_state=reg_state_single,  # type: ignore[arg-type]
+            rs_pct_rank=diag.get("full_universe_rs_pct_rank") or diag.get("rs_pct_rank"),
+        )
+        if isinstance(snap_ssot_for_pod, dict):
+            snap_trk = str(snap_ssot_for_pod.get("signal_track") or "").strip().upper()
+            snap_trk_lbl = str(snap_ssot_for_pod.get("signal_track_label") or "").strip()
+            if snap_trk in {"RIGHT_SIDE_LEADER", "PULLBACK_DIP", "DEFENSIVE_HEDGE", "TURNAROUND_WATCH"}:
+                if not (snap_trk == "RIGHT_SIDE_LEADER" and not dual_track_single.get("track_a_eligible")):
+                    dual_track_single = {
+                        **dual_track_single,
+                        "assigned_track": snap_trk,
+                        "assigned_track_label": snap_trk_lbl or dual_track_single["assigned_track_label"],
+                    }
+        diag["dual_track"] = dual_track_single
+        diag["signal_track"] = dual_track_single["assigned_track"]
+        diag["signal_track_label"] = dual_track_single["assigned_track_label"]
         conv_score, conv_tier, conv_label, pillars = compute_five_pillar_conviction(
             market,
             diag,
@@ -3401,7 +3663,11 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         diag["action_label"] = ACTION_LABELS.get(diag["action"], diag["action"])
         # Harmonize conviction_label against final action (never co-render WAIT_PULLBACK + 真金白银击球!)
         act_for_lbl = "BREAKOUT_ACTION" if diag["action"] == "BUY_BREAKOUT" else ("IN_BUY_ZONE" if diag["action"] == "BUY_NOW" else diag["action"])
-        conv_label = resolve_action_consistent_conviction_label(conv_tier, act_for_lbl)
+        conv_label = resolve_action_consistent_conviction_label(
+            conv_tier,
+            act_for_lbl,
+            signal_track=str(dual_track_single["assigned_track"]),
+        )
         # Reconcile extended_guard against finalized action/category/tier so AVOID_EXIT/NO_BUY/D-tier never display EXT_IN_BUY_ZONE
         if market == "US" and ext_quote and ext_quote.get("available"):
             ext_guard = evaluate_extended_guard(
@@ -3574,6 +3840,38 @@ def analyze_stock(raw_ticker: str, force_refresh: bool = False, *, now_dt: datet
         diag["invalidation_rule"] = dp_dict["invalidation_rule"]
         diag["core_resistance_notes"] = dp_dict["core_resistance_notes"]
         diag = apply_self_critique_gate(diag, ohlcv_df=df_1d, market=market)
+        if isinstance(snap_ssot_for_pod, dict):
+            snap_px = _safe_float((snap_ssot_for_pod.get("trade_plan") or {}).get("price"))
+            same_px_band = bool(snap_px and px > 0 and abs(px / snap_px - 1.0) < 0.02)
+            stale_osr_uncapped = bool(diag.get("high_osr_tier_capped") and not snap_ssot_for_pod.get("high_osr_tier_capped"))
+            if (
+                same_px_band
+                and not stale_osr_uncapped
+                and snap_ssot_for_pod.get("conviction_score") is not None
+                and diag.get("critique_passed") is not False
+            ):
+                diag["conviction_score"] = int(snap_ssot_for_pod["conviction_score"])
+                if snap_ssot_for_pod.get("conviction_tier"):
+                    snap_t = str(snap_ssot_for_pod["conviction_tier"]).upper()
+                    if diag.get("high_osr_tier_capped") and snap_t == "A":
+                        snap_t = "B"
+                    diag["conviction_tier"] = snap_t
+                if isinstance(diag.get("decision_plan"), dict):
+                    dp_sync = dict(diag["decision_plan"])
+                    dp_sync["conviction_score"] = diag["conviction_score"]
+                    dp_sync["conviction_tier"] = diag["conviction_tier"]
+                    dp_sync["signal_track"] = diag.get("signal_track")
+                    dp_sync["signal_track_label"] = diag.get("signal_track_label")
+                    act_st_s = str(dp_sync.get("action_state") or "NO_BUY")
+                    dp_sync["conviction_label"] = resolve_action_consistent_conviction_label(
+                        str(diag["conviction_tier"]),
+                        act_st_s,
+                        signal_track=str(diag.get("signal_track") or ""),
+                    )
+                    diag["conviction_label"] = dp_sync["conviction_label"]
+                    diag["conviction_cn"] = dp_sync["conviction_label"]
+                    diag["decision_plan"] = dp_sync
+        _integrate_strategy_pod_into_playbooks(diag)
         tp_ssot = diag["trade_plan"]
         tp_ssot["net_rr_market"] = dp_dict["net_rr_market"]
         tp_ssot["net_rr_pullback"] = dp_dict["net_rr_pullback"]

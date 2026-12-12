@@ -27,6 +27,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
+from backend.decision_plan import resolve_action_consistent_conviction_label
 from backend.holding_lifecycle import classify_asset_track
 
 OSR_MIN_BARS = 30
@@ -42,6 +43,7 @@ HIGH_MA20_EXT_THRESHOLD = 0.12
 NEAR_52W_HIGH_THRESHOLD = -0.15
 LEADER_NEAR_52W_HIGH_THRESHOLD = -0.10
 PULLBACK_HIGH_OSR_THRESHOLD = 0.60
+HIGH_OSR_BREAKOUT_VOL_MULT = 1.80
 EXTREME_CROWDING_PCT_THRESHOLD = 95.0
 
 LEADER_BREAKOUT_POD_IDS: frozenset[str] = frozenset({
@@ -549,6 +551,60 @@ def _is_high_ivol_flagged(card: Mapping[str, Any]) -> bool:
     return False
 
 
+def _resolve_bar_vol_ratio20(
+    card: Mapping[str, Any],
+    ind: Mapping[str, Any],
+    ohlcv_df: pd.DataFrame | Mapping[str, Any] | None = None,
+) -> float:
+    for src in (ind, card):
+        vr = _sf(src.get("vol_ratio20"))
+        if vr is not None and vr > 0.0:
+            return round(vr, 4)
+    sp = card.get("strategy_pod")
+    if isinstance(sp, Mapping) and isinstance(sp.get("diagnostics"), Mapping):
+        vr_sp = _sf(sp["diagnostics"].get("vol_ratio20"))
+        if vr_sp is not None and vr_sp > 0.0:
+            return round(vr_sp, 4)
+    if ohlcv_df is not None:
+        _, _, _, v_arr = _extract_hlcv_arrays(ohlcv_df)
+        if len(v_arr) >= 21:
+            v_pos = np.maximum(v_arr, 0.0)
+            v_ma20 = float(np.mean(v_pos[-21:-1]))
+            if v_ma20 > 1e-9:
+                return round(float(v_pos[-1]) / v_ma20, 4)
+    return 1.0
+
+
+def _sync_card_conviction_labels(card: dict[str, Any]) -> None:
+    tier = str(card.get("conviction_tier") or "").strip().upper()
+    if not tier:
+        return
+    act_raw = str(card.get("action_state") or card.get("action") or "NO_BUY").strip().upper()
+    if act_raw == "BUY_BREAKOUT":
+        act_st = "BREAKOUT_ACTION"
+    elif act_raw == "BUY_NOW":
+        act_st = "IN_BUY_ZONE"
+    else:
+        act_st = act_raw
+    trk = str(card.get("signal_track") or "").strip().upper()
+    lbl = resolve_action_consistent_conviction_label(tier, act_st, signal_track=trk)
+    card["conviction_label"] = lbl
+    card["conviction_cn"] = lbl
+    card["conviction"] = "HIGH" if tier == "A" else ("VETOED" if tier == "D" else ("MEDIUM" if tier == "B" else "LOW"))
+    dp = card.get("decision_plan")
+    if isinstance(dp, dict):
+        dp_cp = dict(dp)
+        dp_cp["conviction_tier"] = tier
+        if card.get("conviction_score") is not None:
+            dp_cp["conviction_score"] = int(card["conviction_score"])
+        dp_cp["conviction_label"] = lbl
+        if trk:
+            dp_cp["signal_track"] = trk
+        if card.get("signal_track_label"):
+            dp_cp["signal_track_label"] = card["signal_track_label"]
+        card["decision_plan"] = dp_cp
+
+
 def _apply_conviction_deduction_and_tier_cap(
     card: dict[str, Any],
     *,
@@ -581,14 +637,7 @@ def _apply_conviction_deduction_and_tier_cap(
     if rk_sc is not None:
         card["rank_score"] = round(max(10.0, rk_sc - float(deduct_pts)), 2)
 
-    dp = card.get("decision_plan")
-    if isinstance(dp, dict):
-        dp_cp = dict(dp)
-        if new_sc is not None:
-            dp_cp["conviction_score"] = new_sc
-        if card.get("conviction_tier"):
-            dp_cp["conviction_tier"] = card["conviction_tier"]
-        card["decision_plan"] = dp_cp
+    _sync_card_conviction_labels(card)
 
 
 def enforce_card_consistency(
@@ -677,6 +726,79 @@ def enforce_card_consistency(
                 dt_cp["assigned_track_label"] = out.get("signal_track_label") or "上方筹码密集压制·否决突破"
                 out["dual_track"] = dt_cp
             adjustments.append(f"overhead_supply_veto(osr={osr_val:.2f},thrust={vol_thrust_val:.2f})")
+
+    # ------------------------------------------------------------------
+    # Gate 0B: Right-Side High OSR (>=0.60) Without >=1.8x Volume Breakout
+    #          Blocks Pod escape (e.g. 000100.SZ osr=0.74 + CN_FREEZE_SURVIVOR in RIGHT_SIDE_LEADER)
+    # ------------------------------------------------------------------
+    bar_vol_r20 = _resolve_bar_vol_ratio20(out, ind, ohlcv_df=ohlcv_df)
+    if (
+        not is_etf
+        and critique_passed
+        and osr_val >= PULLBACK_HIGH_OSR_THRESHOLD
+        and bar_vol_r20 < HIGH_OSR_BREAKOUT_VOL_MULT
+    ):
+        trk_g0b = str(out.get("signal_track") or "").strip().upper()
+        cat_g0b = str(out.get("category") or "").strip().lower()
+        act_g0b = str(out.get("action") or "").strip().upper()
+        if trk_g0b == "RIGHT_SIDE_LEADER" or cat_g0b == "leader" or act_g0b == "BUY_BREAKOUT":
+            _strip_leader_breakout_pod(out)
+            sp_g0b = out.get("strategy_pod") if isinstance(out.get("strategy_pod"), Mapping) else {}
+            dt_g0b = out.get("dual_track") if isinstance(out.get("dual_track"), Mapping) else {}
+            has_pb_or_rev_basis = bool(
+                str(sp_g0b.get("pod_id") or "") in REVERSAL_POD_IDS
+                or dt_g0b.get("track_b_eligible")
+                or ind.get("above_bbi")
+                or ind.get("liquidity_sweep_bull")
+                or out.get("bottom_vol_ignition")
+                or cat_g0b == "dip"
+            )
+            if act_g0b == "BUY_BREAKOUT":
+                out["action"] = "WAIT_PULLBACK"
+                if "action_short" in out:
+                    out["action_short"] = "好票等回踩"
+            if has_pb_or_rev_basis:
+                out["signal_track"] = "PULLBACK_DIP"
+                out["signal_track_label"] = "好票回踩潜伏轨"
+                if "cn_track_label" in out:
+                    out["cn_track_label"] = "好票回踩潜伏轨"
+                out["category"] = "dip"
+                out["category_label"] = "反转/回踩修复" if str(sp_g0b.get("pod_id") or "") in REVERSAL_POD_IDS else "强势回踩"
+                if isinstance(out.get("dual_track"), dict):
+                    dt_d = dict(out["dual_track"])
+                    dt_d["track_a_eligible"] = False
+                    dt_d["assigned_track"] = "PULLBACK_DIP"
+                    dt_d["assigned_track_label"] = "好票回踩潜伏轨"
+                    out["dual_track"] = dt_d
+                _rewrite_card_texts(
+                    out,
+                    _LEADER_LABEL_RE,
+                    "回踩修复观察",
+                    fields=("category_label", "tactical_tag", "catalyst_note", "action_plan", "why_now", "signal_track_label", "cn_track_label"),
+                )
+                _rewrite_card_texts(
+                    out,
+                    _OVERHEAD_BREAKOUT_RE,
+                    "上方套牢密集·回踩观察",
+                    fields=("category_label", "tactical_tag", "catalyst_note", "action_plan", "why_now", "signal_track_label", "cn_track_label"),
+                )
+                _sync_card_conviction_labels(out)
+                adjustments.append(f"high_osr_leader_downgraded(osr={osr_val:.2f},vol={bar_vol_r20:.2f})")
+            else:
+                critique_passed = False
+                if not veto_reason:
+                    veto_reason = "high_osr_right_side_veto"
+                out["category"] = "watch"
+                out["category_label"] = "观察等待"
+                out["signal_track"] = "TURNAROUND_WATCH"
+                out["signal_track_label"] = "高套牢无量·否决突破"
+                if isinstance(out.get("dual_track"), dict):
+                    dt_v = dict(out["dual_track"])
+                    dt_v["track_a_eligible"] = False
+                    dt_v["assigned_track"] = "TURNAROUND_WATCH"
+                    dt_v["assigned_track_label"] = "高套牢无量·否决突破"
+                    out["dual_track"] = dt_v
+                adjustments.append(f"high_osr_right_side_veto(osr={osr_val:.2f},vol={bar_vol_r20:.2f})")
 
     # ------------------------------------------------------------------
     # Rule 1: Negative Residual Momentum Forbids `leader` / "领涨龙头/主升"
@@ -931,37 +1053,39 @@ def enforce_card_consistency(
         adjustments.append(f"crowded_high_ivol_leader_penalty(crowd={crowd_pct:.0f}%,deduct=10)")
 
     # ------------------------------------------------------------------
-    # Dead-Angle C: High OSR (>=0.60) in PULLBACK_DIP Penalty & Bounce-Only Warning
+    # Dead-Angle C (All-Track Hard Rule): Unconditional High OSR (>=0.60)
+    #   - Deducts 8~12 pts and hard-locks tier <= B across ALL tracks & ALL Pods
     # ------------------------------------------------------------------
-    sig_trk_pb = str(out.get("signal_track") or "").strip().upper()
-    in_pullback_dip = bool(
-        sig_trk_pb == "PULLBACK_DIP"
-        or str(out.get("category") or "").strip().lower() == "dip"
-    )
     if (
         not is_etf
         and osr_val >= PULLBACK_HIGH_OSR_THRESHOLD
-        and in_pullback_dip
         and critique_passed
-        and not any(str(a).startswith("pullback_high_osr_penalty") for a in adjustments)
+        and not any(
+            str(a).startswith("pullback_high_osr_penalty") or str(a).startswith("high_osr_penalty")
+            for a in adjustments
+        )
     ):
-        osr_deduct = 8 if osr_val >= 0.70 else 6
+        osr_deduct = 12 if osr_val >= 0.85 else (10 if osr_val >= 0.78 else 8)
         _apply_conviction_deduction_and_tier_cap(out, deduct_pts=osr_deduct, max_tier="B")
+        out["high_osr_tier_capped"] = True
         if isinstance(out.get("dual_track"), dict):
             dt_osr = dict(out["dual_track"])
-            if _sf(dt_osr.get("track_b_score")) is not None:
+            if _sf(dt_osr.get("track_a_score")) is not None:
+                dt_osr["track_a_score"] = round(max(0.0, float(dt_osr["track_a_score"]) - float(osr_deduct)), 2)
+            if _sf(dt_osr.get("track_b_score")) is not None and not dt_osr.get("osr_tb_penalized"):
                 dt_osr["track_b_score"] = round(max(0.0, float(dt_osr["track_b_score"]) - float(osr_deduct)), 2)
+                dt_osr["osr_tb_penalized"] = True
             out["dual_track"] = dt_osr
         _append_resistance_note(
             out,
-            f"上方密集套牢区（OSR {osr_val:.2f}），仅限快进快出博反抽",
+            f"上方密集套牢区（OSR {osr_val:.2f}），仅限快进快出博反抽（评级硬锁B级上限）",
         )
         _append_quant_badge(
             out,
             key="overhead_osr_pb",
             label=f"密集套牢 OSR {osr_val:.2f}",
             tone="ochre",
-            tip=f"上方密集套牢区（OSR {osr_val:.2f} >= 0.60），已扣减 {osr_deduct} 分并锁 B 级上限，仅限快进快出博反抽",
+            tip=f"上方密集套牢区（OSR {osr_val:.2f} >= 0.60），无条件扣减 {osr_deduct} 分并硬锁 <=B 级上限",
         )
         adjustments.append(f"pullback_high_osr_penalty(osr={osr_val:.2f},deduct={osr_deduct})")
 
@@ -976,12 +1100,22 @@ def enforce_card_consistency(
     if (
         not is_etf
         and sp_final
-        and str(sp_final.get("pod_id") or "") == "US_CONNORS_MR"
+        and str(sp_final.get("pod_id") or "") in REVERSAL_POD_IDS
         and final_trk == "RIGHT_SIDE_LEADER"
     ):
-        # Deep-oversold RSI(2) mean-reversion pod cannot masquerade as a right-side breakout pod on RIGHT_SIDE_LEADER
-        out["strategy_pod"] = None
-        sp_final = None
+        # Mean-reversion / freeze-survivor pods belong on PULLBACK_DIP, never masquerading as RIGHT_SIDE_LEADER
+        out["signal_track"] = "PULLBACK_DIP"
+        out["signal_track_label"] = "好票回踩潜伏轨"
+        if "cn_track_label" in out:
+            out["cn_track_label"] = "好票回踩潜伏轨"
+        final_trk = "PULLBACK_DIP"
+        if isinstance(out.get("dual_track"), dict):
+            dt_mr = dict(out["dual_track"])
+            dt_mr["track_a_eligible"] = False
+            dt_mr["assigned_track"] = "PULLBACK_DIP"
+            dt_mr["assigned_track_label"] = "好票回踩潜伏轨"
+            out["dual_track"] = dt_mr
+        _sync_card_conviction_labels(out)
 
     if sp_final and sp_final.get("pod_id"):
         pod_id_s = str(sp_final.get("pod_id") or "").strip()

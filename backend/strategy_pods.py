@@ -71,6 +71,7 @@ class SymbolMeta:
     sentiment_level: str = "NEUTRAL"
     sentiment_crowded: bool = False
     sentiment_freeze: bool = False
+    has_high_valuation_or_loss_risk: bool = False
 
 
 @dataclass(frozen=True)
@@ -1277,6 +1278,32 @@ def eval_cn_freeze_survivor(
         return None
 
     last_c = float(close[-1])
+    win60 = min(n, 60)
+    hi60 = float(np.max(high[-win60:]))
+    lo60 = float(np.min(low[-win60:]))
+    price_pos_60d = (last_c - lo60) / max(hi60 - lo60, EPS)
+    range_60d_pct = (hi60 - lo60) / max(lo60, EPS) * 100.0
+    ret_60d_pct = (last_c / max(float(close[-min(n, 61)]), EPS) - 1.0) * 100.0
+    is_true_freeze_or_risk_off = bool(
+        meta.sentiment_freeze
+        or sent_lvl in {"FREEZE", "COLD"}
+        or meta.regime_state == "RISK_OFF"
+    )
+    # High-altitude & momentum-exhaustion guard: block >+42% 60d run-ups, non-freeze pos60 > 0.85,
+    # or high-pos (>0.85) wide-swing / high-valuation speculative flyers from masquerading as freeze survivors.
+    if ret_60d_pct > 42.0:
+        return None
+    if (not is_true_freeze_or_risk_off) and price_pos_60d > 0.85:
+        return None
+    if price_pos_60d > 0.85 and (
+        ret_60d_pct > 35.0
+        or range_60d_pct > 50.0
+        or meta.has_high_valuation_or_loss_risk
+    ):
+        return None
+    if meta.has_high_valuation_or_loss_risk and (price_pos_60d > 0.72 or ret_60d_pct > 25.0):
+        return None
+
     atr14 = compute_atr(high, low, close, period=14)
     if np.isnan(atr14[-1]) or float(atr14[-1]) <= EPS:
         return None
@@ -1331,6 +1358,7 @@ def eval_cn_freeze_survivor(
     trend_intact = bool((np.isfinite(ma60[-1]) and last_c >= float(ma60[-1]) * 0.95) or meta.rs_pct_rank >= 72.0)
     dislocation_hit = bool(
         trend_intact
+        and price_pos_60d <= 0.85
         and ((5.5 <= dd_5d_pct <= 18.5) or rsi2_min2 <= 15.0)
         and reclaim_bar
     )
@@ -1338,6 +1366,7 @@ def eval_cn_freeze_survivor(
     # Path C: Relative 5d resilience above 60d structural support + shrunk-vol base + volume-backed rebound (>=1.8%, >=1.15x vol)
     rebound_hit = bool(
         trend_intact
+        and price_pos_60d <= 0.85
         and ((rel_5d is not None and rel_5d > 0.0) or (rel_5d is None and meta.rs_pct_rank >= 70.0))
         and prev_vol_shrunk
         and last_c > float(open_[-1])
@@ -1388,6 +1417,8 @@ def eval_cn_freeze_survivor(
             "ret_5d_pct": round(ret_5d, 2),
             "rel_excess_5d_pct": round(rel_5d, 2) if rel_5d is not None else 0.0,
             "rsi2_min2": round(rsi2_min2, 2),
+            "price_pos_60d": round(price_pos_60d, 3),
+            "ret_60d_pct": round(ret_60d_pct, 2),
             "swept_and_reclaimed": bool(sweep_cn["swept_and_reclaimed"]),
             "sentiment_level": sent_lvl,
             "regime_state": meta.regime_state,
@@ -2281,6 +2312,49 @@ def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> Symb
     sent_crowd = bool(ev.get("sentiment_crowded", False))
     sent_frz = bool(ev.get("sentiment_freeze", False) or sent_lvl == "FREEZE")
 
+    val_d = ev.get("valuation") if isinstance(ev.get("valuation"), Mapping) else (
+        ev.get("setup_valuation") if isinstance(ev.get("setup_valuation"), Mapping) else {}
+    )
+    spot_v = ev.get("cn_spot_valuation") if isinstance(ev.get("cn_spot_valuation"), Mapping) else {}
+    fund_m = fund.get("metrics") if isinstance(fund.get("metrics"), Mapping) else {}
+
+    def _opt_f(v: Any) -> float | None:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            fv = float(v)
+            return fv if np.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    pe_v = (
+        _opt_f(val_d.get("forward_pe"))
+        or _opt_f(val_d.get("trailing_pe"))
+        or _opt_f(spot_v.get("pe_dyn"))
+        or _opt_f(spot_v.get("pe_ttm"))
+    )
+    disc_v = _opt_f(val_d.get("pe_discount_pct"))
+    prem_v = _opt_f(val_d.get("peer_premium_pct"))
+    roe_v = _opt_f(val_d.get("roe_pct")) if val_d.get("roe_pct") is not None else _opt_f(fund_m.get("roe_pct"))
+    ded_v = (
+        _opt_f(val_d.get("deducted_net_profit"))
+        if val_d.get("deducted_net_profit") is not None
+        else _opt_f(fund_m.get("deducted_net_profit"))
+    )
+    q_grade = str(val_d.get("quality_grade") or fund.get("grade") or "").strip().upper()
+    has_val_or_loss_risk = bool(
+        (not is_etf)
+        and (
+            bool(ev.get("valuation_risk") or ev.get("high_valuation_warning") or ev.get("is_loss_making"))
+            or (pe_v is not None and (pe_v >= 85.0 or pe_v < 0.0))
+            or (prem_v is not None and prem_v >= 85.0)
+            or (disc_v is not None and disc_v <= -85.0)
+            or (roe_v is not None and roe_v <= 0.0)
+            or (ded_v is not None and ded_v < 0.0)
+            or q_grade == "D"
+        )
+    )
+
     return SymbolMeta(
         symbol=sym,
         market=mkt,
@@ -2301,6 +2375,7 @@ def build_symbol_meta_from_eval_item(ev: Mapping[str, Any], market: str) -> Symb
         sentiment_level=sent_lvl,
         sentiment_crowded=sent_crowd,
         sentiment_freeze=sent_frz,
+        has_high_valuation_or_loss_risk=has_val_or_loss_risk,
     )
 
 
@@ -2408,3 +2483,89 @@ def evaluate_and_attach_pod_contract(
         qs["is_intraday_t0"] = track_info["is_intraday_t0"]
     ev["quant_signals"] = qs
     return merged
+
+
+def reconcile_pod_exit_with_trade_plan(ev: dict[str, Any], market: str) -> None:
+    """Unify rounding precision and protective stop hierarchy between `strategy_pod.exit_contract` & `trade_plan`.
+
+    Eliminates two-stop card confusion (e.g. ¥26.86 vs ¥27.65) and 1-cent List/Detail rounding splits:
+      - Normalizes `exit_contract.stop_price` & `trade_plan.stop_loss` to identical market display precision.
+      - Adopts the stricter (higher) protective stop as the primary execution stop whenever compatible with
+        the buy zone, or explicitly annotates `stop_hierarchy` when a tighter tactical stop coexists with a
+        deeper pullback structural floor.
+    """
+    sp = ev.get("strategy_pod")
+    tp = ev.get("trade_plan")
+    if not isinstance(sp, dict) or not isinstance(tp, dict):
+        return
+    ec = sp.get("exit_contract")
+    if not isinstance(ec, dict):
+        return
+
+    mkt_u = str(market or ev.get("market") or "CN").strip().upper()
+    px = float(tp.get("price") or sp.get("last_close") or 0.0)
+    if px <= 0.0:
+        return
+    nd = 2 if (mkt_u == "US" or px >= 10.0) else 3
+
+    sp_cp = dict(sp)
+    ec_cp = dict(ec)
+    if sp_cp.get("buy_zone_low") is not None:
+        sp_cp["buy_zone_low"] = round(float(sp_cp["buy_zone_low"]), nd)
+    if sp_cp.get("buy_zone_high") is not None:
+        sp_cp["buy_zone_high"] = round(float(sp_cp["buy_zone_high"]), nd)
+
+    raw_pod_stop = float(ec_cp.get("raw_pod_stop_price") or ec_cp.get("stop_price") or 0.0)
+    struct_stop = round(float(tp.get("structural_stop_loss") or tp.get("stop_loss") or 0.0), nd)
+    struct_anchor = str(tp.get("structural_stop_anchor_label") or tp.get("stop_loss_anchor_label") or tp.get("support_1_label") or "日线结构止损")
+    tp.setdefault("structural_stop_loss", struct_stop)
+    tp.setdefault("structural_stop_anchor_label", struct_anchor)
+
+    if raw_pod_stop <= 0.0:
+        sp_cp["exit_contract"] = ec_cp
+        ev["strategy_pod"] = sp_cp
+        return
+
+    pod_stop_r = round(raw_pod_stop, nd)
+    ec_cp["raw_pod_stop_price"] = pod_stop_r
+    ec_cp["stop_price"] = pod_stop_r
+    in_bz = bool(sp_cp.get("in_buy_zone"))
+    pod_tag = str(sp_cp.get("tactical_tag") or sp_cp.get("pod_label") or "战术").strip()
+    b_lo = float(tp.get("ideal_buy_low") or px)
+    b_hi = float(tp.get("ideal_buy_high") or px)
+
+    if 0.0 < pod_stop_r < px:
+        pod_risk_frac = (px - pod_stop_r) / px
+        if pod_stop_r > struct_stop + 1e-6 and 0.006 <= pod_risk_frac <= 0.125:
+            if in_bz or pod_stop_r < b_lo * 0.996:
+                tp["stop_loss"] = pod_stop_r
+                tp["stop_pct_from_now"] = round(pod_risk_frac * 100.0, 2)
+                tp["stop_loss_anchor_label"] = f"{pod_tag}契约紧止损"
+                if b_lo <= pod_stop_r:
+                    step_up = 0.002 if nd == 3 else 0.02
+                    safe_lo = round(max(pod_stop_r + step_up, px * (1.0 - min(0.025, pod_risk_frac * 0.55))), nd)
+                    tp["ideal_buy_low"] = min(safe_lo, round(px, nd))
+                    tp["ideal_buy_high"] = max(round(b_hi, nd), tp["ideal_buy_low"])
+                b_mid_new = 0.5 * (float(tp.get("ideal_buy_low") or px) + float(tp.get("ideal_buy_high") or px))
+                if b_mid_new > 0:
+                    tp["stop_width_pct"] = round(max(0.0, (b_mid_new - pod_stop_r) / b_mid_new * 100.0), 2)
+                ec_cp["stop_price"] = pod_stop_r
+                ec_cp["stop_hierarchy"] = "UNIFIED_POD_PRIMARY"
+            else:
+                tp["stop_loss"] = struct_stop
+                tp["stop_pct_from_now"] = round(max(0.0, (px - struct_stop) / px * 100.0), 2)
+                ec_cp["stop_hierarchy"] = "TACTICAL_TIGHTER_PULLBACK_FLOOR"
+        elif 0.0 < pod_stop_r < struct_stop - 1e-6 < px:
+            # Structural / board-capped stop is ALREADY tighter than raw tactical stop -> unify to stricter stop!
+            tp["stop_loss"] = struct_stop
+            tp["stop_pct_from_now"] = round(max(0.0, (px - struct_stop) / px * 100.0), 2)
+            ec_cp["stop_price"] = struct_stop
+            ec_cp["stop_hierarchy"] = "UNIFIED_STRUCTURAL_STRICTER"
+        else:
+            tp["stop_loss"] = struct_stop
+            tp["stop_pct_from_now"] = round(max(0.0, (px - struct_stop) / px * 100.0), 2)
+            ec_cp["stop_price"] = struct_stop if abs(pod_stop_r - struct_stop) <= 0.01 else pod_stop_r
+            ec_cp["stop_hierarchy"] = "UNIFIED_EQUAL"
+
+    sp_cp["exit_contract"] = ec_cp
+    ev["strategy_pod"] = sp_cp

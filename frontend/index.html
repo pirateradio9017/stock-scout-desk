@@ -565,6 +565,10 @@
       background: #F4F8F6; border: 1px solid rgba(46, 111, 94, 0.28); border-left: 3px solid var(--sage);
       display: grid; gap: 4px;
     }
+    .hit-pb-card.is-pod-card {
+      background: linear-gradient(90deg, #EAF3F0 0%, #F5F9F7 100%);
+      border-color: rgba(46, 111, 94, 0.38);
+    }
     .hit-pb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .hit-pb-name { font-size: 13.5px; font-weight: 700; color: var(--ink); }
     .hit-pb-score { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--sage); }
@@ -1218,6 +1222,31 @@
       background: rgba(30, 35, 32, 0.07); color: var(--muted); font-family: var(--sans); font-size: 12px;
     }
     .archive-sub { font-size: 11.5px; font-weight: 500; color: var(--muted); margin-left: auto; }
+    .inc-track-card { padding: 10px 14px; }
+    .inc-fold > summary.inc-compact-summary {
+      display: flex; flex-direction: row; align-items: center; justify-content: space-between;
+      gap: 8px; flex-wrap: nowrap; width: 100%; min-width: 0;
+    }
+    .inc-sum-left {
+      display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; overflow: hidden;
+    }
+    .inc-sum-left .fold-head-title { font-size: 14px; flex-shrink: 0; }
+    .inc-summary-inline {
+      display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+      font-size: 11.5px; color: var(--muted); font-family: var(--mono);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .inc-sum-stat b { font-weight: 700; color: var(--ink); }
+    .inc-sum-stat.is-ok b { color: var(--sage); }
+    .inc-sum-stat.is-warn b { color: var(--terra); }
+    .inc-sum-sep { color: var(--faint); }
+    @media (max-width: 600px) {
+      .inc-track-card { padding: 9px 11px; }
+      .inc-sum-left { gap: 6px; }
+      .inc-sum-left .fold-head-title { font-size: 13px; }
+      .inc-summary-inline { font-size: 10.8px; gap: 4px; }
+      .inc-src-prefix { display: none; }
+    }
 
     .err-banner {
       padding: 10px 14px; border-radius: 13px; background: var(--terra-bg);
@@ -3139,6 +3168,7 @@
         rebalBusy: false,
         coreCollapsed: false,
         radarCollapsed: false,
+        incumbentExpanded: false,
         radarScan: {
           active: false,
           market: "",
@@ -3555,6 +3585,7 @@
           seen.add(badge);
           out.push({ badge, detail, tone });
         };
+        const hasFinalTrackAlign = adjs.some((r) => String(r || "").trim().startsWith("track_tactic_aligned"));
         for (const raw of adjs) {
           const s = String(raw || "").trim();
           if (!s) continue;
@@ -3562,15 +3593,24 @@
             const m = s.match(/osr=([0-9.]+),thrust=([0-9.]+)/);
             const metricTxt = m ? `（OSR ${m[1]} · 量能解放比 ${m[2]}x）` : "";
             pushUniq("上方筹码压制", `上方筹码密集压制${metricTxt}，已禁入右侧主升突破轨`, "terra");
+          } else if (s.startsWith("high_osr_leader_downgraded")) {
+            const m = s.match(/osr=([0-9.]+),vol=([0-9.]+)/);
+            const metricTxt = m ? `（OSR ${m[1]} · 量比 ${m[2]}x < 1.8x）` : "";
+            pushUniq("高套牢退回踩轨", `上方套牢密集且未见倍量突破${metricTxt}，已强制退回回踩潜伏轨`, "ochre");
+          } else if (s.startsWith("high_osr_right_side_veto")) {
+            const m = s.match(/osr=([0-9.]+),vol=([0-9.]+)/);
+            const metricTxt = m ? `（OSR ${m[1]} · 量比 ${m[2]}x < 1.8x）` : "";
+            pushUniq("高套牢否决突破", `上方套牢密集且无倍量消化${metricTxt}，已一票否决右侧突破`, "terra");
           } else if (s.startsWith("pullback_high_osr_penalty")) {
             const m = s.match(/osr=([0-9.]+)/);
             const osrTxt = m ? `OSR ${m[1]}` : "高OSR";
-            pushUniq("高套牢折减·仅博反抽", `上方密集套牢区（${osrTxt}），已折减评分并锁B级上限，仅限快进快出博反抽`, "ochre");
+            pushUniq("高套牢折减·锁B级", `上方密集套牢区（${osrTxt}），已无条件折减评分并硬锁<=B级上限，仅限快进快出博反抽`, "ochre");
           } else if (s.startsWith("crowded_high_ivol_leader_penalty")) {
             const m = s.match(/crowd=([0-9.]+%?)/);
             const cTxt = m ? `拥挤度${m[1]}` : "极度拥挤";
             pushUniq("高拥挤高波降权", `板块${cTxt}叠加高IVOL警戒，右侧追高已扣分降权并压降顺位`, "terra");
           } else if (s.startsWith("rule2_high_pos_aligned")) {
+            if (hasFinalTrackAlign) continue;
             const m = s.match(/\(([^)]+)\)/);
             const tag = (m && m[1]) ? m[1] : "趋势中继";
             pushUniq(`校准 · ${tag}`, `高位区间自检：已剔除底部启动/潜伏措辞，战术定位校准为「${tag}」`, "ochre");
@@ -4386,6 +4426,94 @@
         }
       }
 
+      function resolveEffectivePlaybooks(d, cur = "¥") {
+        const base = Array.isArray(d && d.playbooks) ? d.playbooks.map((p) => ({ ...p })) : [];
+        const sp = (d && d.strategy_pod && d.strategy_pod.pod_id) ? d.strategy_pod : null;
+        if (!sp) return base;
+        const alreadyWired = base.some((p) => p && (p.is_strategy_pod || p.pod_id === sp.pod_id));
+        if (alreadyWired) return base;
+        const slotMap = {
+          US_VCP_PIVOT: "P1_VCP_BREAKOUT",
+          CN_LOCK_LEFT_PEAK: "P1_VCP_BREAKOUT",
+          CN_20CM_HTF: "P1_VCP_BREAKOUT",
+          CN_LEADER_FIRST_YIN: "P2_RESIDUAL_PULLBACK",
+          US_PEAD_AVWAP: "P3_PEAD_QUALITY",
+          US_CONNORS_MR: "P4_LIQUIDITY_SWEEP",
+          CN_FREEZE_SURVIVOR: "P4_LIQUIDITY_SWEEP",
+          CN_ETF_SQUEEZE_FLOW: "P5_RRG_IGNITION",
+          etf_momentum: (d.category === "hedge" || d.signal_track === "DEFENSIVE_HEDGE") ? "P6_DEFENSIVE_SHELTER" : "P5_RRG_IGNITION",
+        };
+        const ec = sp.exit_contract || {};
+        const podTag = sp.tactical_tag || sp.pod_label || sp.pod_id;
+        const podReasons = [];
+        if (Number.isFinite(Number(sp.buy_zone_low)) && Number.isFinite(Number(sp.buy_zone_high))) {
+          podReasons.push(`战术买区 ${fmtPx(sp.buy_zone_low, cur)}~${fmtPx(sp.buy_zone_high, cur)}（${sp.in_buy_zone ? "击球区内" : "等回踩买区"}）`);
+        }
+        if (Number.isFinite(Number(ec.stop_price))) {
+          podReasons.push(`退场契约：止损 ${fmtPx(ec.stop_price, cur)}${ec.stop_rule ? `（${ec.stop_rule}）` : ""}`);
+        }
+        const targetId = slotMap[sp.pod_id] || "P4_LIQUIDITY_SWEEP";
+        let idx = base.findIndex((p) => p && p.id === targetId);
+        if (idx < 0) idx = base.findIndex((p) => p && !p.triggered);
+        const podCard = {
+          id: sp.pod_id,
+          pod_id: sp.pod_id,
+          is_strategy_pod: true,
+          triggered: true,
+          label: `正交战术·${podTag}`,
+          score: Math.round(Number(sp.pod_score || 80)),
+          reasons: podReasons.length ? podReasons : ["满足 Phase 3B 正交战术触发条件"],
+        };
+        if (idx >= 0) {
+          const prev = base[idx];
+          base[idx] = {
+            ...prev,
+            ...podCard,
+            score: Math.max(Number(prev.score || 0), podCard.score),
+          };
+        } else {
+          base.unshift(podCard);
+        }
+        return base;
+      }
+
+      function formatPodStopHierarchy(ec, tp, cur) {
+        const ecStop = Number(ec && ec.stop_price);
+        const rawPodStop = Number((ec && ec.raw_pod_stop_price) ?? ecStop);
+        const mainStop = Number(tp && tp.stop_loss);
+        const ruleTxt = humanizeText((ec && ec.stop_rule) || "");
+        const hasEc = Number.isFinite(ecStop) && ecStop > 0;
+        const hasMain = Number.isFinite(mainStop) && mainStop > 0;
+        if (hasEc && hasMain) {
+          if (ec.stop_hierarchy === "UNIFIED_STRUCTURAL_STRICTER" || (Math.abs(ecStop - mainStop) < 0.005 && Number.isFinite(rawPodStop) && rawPodStop < mainStop - 0.005)) {
+            return {
+              badge: `主执行止损 ${fmtPx(mainStop, cur)}`,
+              detail: `取更严结构底线统一执行（原战术宽止损 ${fmtPx(rawPodStop, cur)}${ruleTxt ? ` · ${ruleTxt}` : ""}）`,
+            };
+          }
+          if (Math.abs(ecStop - mainStop) < 0.005) {
+            return {
+              badge: `主执行止损 ${fmtPx(mainStop, cur)}`,
+              detail: `已与风控底线统一${ruleTxt ? ` · ${ruleTxt}` : ""}`,
+            };
+          }
+          if (ecStop > mainStop) {
+            return {
+              badge: `战术紧止损 ${fmtPx(ecStop, cur)}`,
+              detail: `战术买区优先保护${ruleTxt ? `（${ruleTxt}）` : ""} · 回踩结构总底线 ${fmtPx(mainStop, cur)}`,
+            };
+          }
+          return {
+            badge: `主执行止损 ${fmtPx(mainStop, cur)}`,
+            detail: `取更严风控底线执行（战术参考位 ${fmtPx(ecStop, cur)}${ruleTxt ? ` · ${ruleTxt}` : ""}）`,
+          };
+        }
+        return {
+          badge: `契约止损 ${fmtPx(hasEc ? ecStop : mainStop, cur)}`,
+          detail: ruleTxt,
+        };
+      }
+
       function renderOpStripAndDeep(payload) {
         const d = payload.diagnosis;
         const v = d.veto || {};
@@ -4403,7 +4531,8 @@
         const g3 = v.overheat_brake ? `<span class="q-chip mid">短线过热</span>` : `<span class="q-chip ok">温度正常</span>`;
         const intraChip = d.is_intraday_bar ? `<span class="q-chip mid" title="当日 K 线尚未收盘定型，量价与风控状态随盘中波动实时更新">盘中未收盘</span>` : "";
 
-        const hitCount = (d.playbooks || []).filter((p) => p.triggered).length;
+        const effPbsOp = resolveEffectivePlaybooks(d, d.market === "CN" ? "¥" : "$");
+        const hitCount = Math.min(6, effPbsOp.filter((p) => p && p.triggered).length);
         const hitChip = `<span class="q-chip ${hitCount > 0 ? "ok" : ""}">命中 ${hitCount}/6 打法</span>`;
         const convChip = d.conviction_cn
           ? `<span class="q-chip ${d.conviction === "HIGH" ? "ok" : d.conviction === "VETOED" ? "warn" : "mid"}">${esc(d.conviction_cn)}</span>`
@@ -4509,9 +4638,14 @@
         const netRrMkt = Number.isFinite(Number(d.net_rr_market ?? tp.net_rr_market)) ? Number(d.net_rr_market ?? tp.net_rr_market).toFixed(2) : tp.rr_now;
         const netRrPb = Number.isFinite(Number(d.net_rr_pullback ?? tp.net_rr_pullback)) ? Number(d.net_rr_pullback ?? tp.net_rr_pullback).toFixed(2) : tp.rr_ideal;
         const stopAnchorLbl = tp.stop_loss_anchor_label || tp.support_1_label || "日线结构止损";
+        const stopPctAbs = Number.isFinite(Number(tp.stop_pct_from_now)) ? Math.abs(Number(tp.stop_pct_from_now)).toFixed(2) : "0.00";
+        const stopWidthBit = Number.isFinite(Number(tp.stop_width_pct)) && Number(tp.stop_width_pct) > 0
+          ? ` / 买区中枢-${Math.abs(Number(tp.stop_width_pct)).toFixed(1)}%`
+          : "";
         const spSingle = (d.strategy_pod && d.strategy_pod.pod_id && d.strategy_pod.exit_contract) ? d.strategy_pod : null;
         const singlePodHtml = spSingle ? (() => {
           const ecS = spSingle.exit_contract || {};
+          const stopRelS = formatPodStopHierarchy(ecS, tp, cur);
           return `
           <div class="single-pod-bar">
             <div class="single-pod-left">
@@ -4519,7 +4653,7 @@
               <span>战术买区 <b class="mono" style="color:var(--sage);">${fmtPx(spSingle.buy_zone_low, cur)} ~ ${fmtPx(spSingle.buy_zone_high, cur)}</b>${spSingle.in_buy_zone ? ' <span class="pill tone-sage" style="padding:0.5px 6px;font-size:10px;">击球区内</span>' : ""}</span>
             </div>
             <div class="single-pod-right">
-              <span class="pod-c-stop">契约止损 ${fmtPx(ecS.stop_price, cur)}（${esc(humanizeText(ecS.stop_rule || ""))}）</span>
+              <span class="pod-c-stop">${esc(stopRelS.badge)}${stopRelS.detail ? `（${esc(stopRelS.detail)}）` : ""}</span>
               <span>止盈：${esc(humanizeText(ecS.target_rule || ""))}</span>
               <span class="pod-c-time">限时 ${Number(ecS.max_hold_days || 15)}交易日</span>
             </div>
@@ -4534,7 +4668,7 @@
           </div>
           <div class="kpi-box">
             <span class="kpi-lbl">静态硬止损 / 止盈目标</span>
-            <span class="kpi-val"><span style="color:var(--terra);">${fmtPx(tp.stop_loss, cur)}</span> <span class="muted" style="font-size:12px;">(${esc(stopAnchorLbl)} · -${tp.stop_pct_from_now}%)</span> · T1 ${fmtPx(tp.target_1, cur)} / T2 ${fmtPx(tp.target_2, cur)}</span>
+            <span class="kpi-val"><span style="color:var(--terra);">${fmtPx(tp.stop_loss, cur)}</span> <span class="muted" style="font-size:12px;">(${esc(stopAnchorLbl)} · 现价-${stopPctAbs}%${esc(stopWidthBit)})</span> · T1 ${fmtPx(tp.target_1, cur)} / T2 ${fmtPx(tp.target_2, cur)}</span>
             <span class="kpi-note">扣费净赔率（收益/风险） 现价 ${netRrMkt}x / 买区中枢 ${netRrPb}x · ATR ${tp.atr_pct}%</span>
           </div>
         `;
@@ -4549,7 +4683,7 @@
         const zW = Math.max(2, pct(tp.ideal_buy_high) - zL);
 
         $("ladderLabels").innerHTML = `
-          <span style="color:var(--terra);white-space:nowrap;" title="止损依据：${esc(stopAnchorLbl)}">止损 (-${tp.stop_pct_from_now}%) ${fmtPx(tp.stop_loss, cur)}</span>
+          <span style="color:var(--terra);white-space:nowrap;" title="止损依据：${esc(stopAnchorLbl)} · 较现价 -${stopPctAbs}%${esc(stopWidthBit)}">止损 (现价-${stopPctAbs}%) ${fmtPx(tp.stop_loss, cur)}</span>
           <span style="color:var(--sage);white-space:nowrap;">理想买区 ${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</span>
           <span style="white-space:nowrap;">T1 ${fmtPx(tp.target_1, cur)} · T2 ${fmtPx(tp.target_2, cur)}</span>
         `;
@@ -4578,16 +4712,17 @@
         const smc = d.smc;
         const mtf = d.mtf_1h;
 
-        const allPb = d.playbooks || [];
-        const hitPb = allPb.filter((p) => p.triggered);
-        const unhitPb = allPb.filter((p) => !p.triggered);
+        const allPb = resolveEffectivePlaybooks(d, cur);
+        const hitPb = allPb.filter((p) => p && p.triggered);
+        const unhitPb = allPb.filter((p) => p && !p.triggered);
 
         const hitHtml = hitPb.length
           ? `<div class="hit-pb-grid">${hitPb.map((p) => {
-              const name = (p.label || p.id).replace(/^P\d+·/, "");
+              const rawName = (p.label || p.id).replace(/^P\d+·/, "");
+              const name = p.is_strategy_pod && !rawName.startsWith("◆") ? `◆ ${rawName}` : rawName;
               const reasons = (p.reasons || []).slice(0, 3).map(humanizeText).join(" · ");
               return `
-                <div class="hit-pb-card">
+                <div class="hit-pb-card${p.is_strategy_pod ? " is-pod-card" : ""}">
                   <div class="hit-pb-head">
                     <span class="hit-pb-name">${esc(name)}</span>
                     <span class="hit-pb-score">${p.score}分</span>
@@ -4595,7 +4730,7 @@
                   <div class="hit-pb-desc">${esc(reasons || "满足核心条件")}</div>
                 </div>`;
             }).join("")}</div>`
-          : `<div class="empty-box" style="margin-bottom:12px;">当前六大打法均未触发，建议耐心等待右侧量价信号。</div>`;
+          : `<div class="empty-box" style="margin-bottom:12px;">当前六大打法与正交战术均未触发，建议耐心等待右侧量价信号。</div>`;
 
         const unhitHtml = unhitPb.length
           ? `<div class="unhit-bar"><span>未触发：</span>${unhitPb.map((p) => `<span class="q-chip">${esc((p.label || p.id).replace(/^P\d+·/, ""))}</span>`).join("")}</div>`
@@ -8166,9 +8301,28 @@
           const anchorTag = x.anchor_badge
             ? `<span class="m-session-pill ${x.anchor_retained ? "tone-slate" : "tone-ochre"}" title="${x.anchor_retained ? "延续上期官方基准核心标的（强滞回防抖锁保护）" : "本批新晋核心标的"}">${esc(x.anchor_badge)}</span>`
             : "";
-          const cleanCatLbl = isEtfCard
+          const spCard = (!isRiskContrast && tier !== "D" && x.strategy_pod && x.strategy_pod.pod_id) ? x.strategy_pod : null;
+          const isEtfMomCard = Boolean(spCard && spCard.pod_id === "etf_momentum");
+          const podDispTag = spCard ? (spCard.tactical_tag || spCard.pod_label || (isEtfMomCard ? "ETF动量轮动" : "")) : "";
+          const podTagHtml = (spCard && podDispTag)
+            ? `<span class="m-session-pill pod-tactical-pill ${isEtfMomCard ? "tone-sage" : (spCard.in_buy_zone ? "tone-sage" : "tone-ochre")}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : (isEtfMomCard ? "" : "战术·")}${esc(podDispTag)}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
+            : "";
+          const critiqueItemsRaw = formatCritiqueAdjustmentsCn(x.critique_adjustments);
+          const critiqueItems = critiqueItemsRaw.filter((ci) => {
+            if (!podTagHtml || !ci || !String(ci.badge || "").startsWith("校准 · ")) return true;
+            const calSub = String(ci.badge).replace(/^校准\s*·\s*/, "").trim();
+            return calSub !== podDispTag;
+          });
+          const shownTacticSet = new Set();
+          if (podDispTag) shownTacticSet.add(podDispTag);
+          critiqueItems.forEach((ci) => {
+            const bStr = String(ci.badge || "");
+            if (bStr.startsWith("校准 · ")) shownTacticSet.add(bStr.replace(/^校准\s*·\s*/, "").trim());
+          });
+          const rawCatLbl = isEtfCard
             ? (x.category === "hedge" ? "防御底仓锚" : "ETF轮动席")
-            : (x.category_label || "");
+            : String(x.category_label || "").trim();
+          const cleanCatLbl = (rawCatLbl && !shownTacticSet.has(rawCatLbl)) ? rawCatLbl : "";
           const mlTag = x.mainline_title
             ? `<span class="setup-ml-tag" title="${esc(x.mainline_title)}">${esc(x.mainline_title)}${cleanCatLbl ? ` · ${esc(cleanCatLbl)}` : ""}</span>`
             : "";
@@ -8210,13 +8364,6 @@
           const cnNtTag = cnNtH
             ? `<span class="m-session-pill ${cnNtH.change_summary === "减持" ? "tone-ochre" : "tone-slate"}" title="官方十大流通股东 (${esc(cnNtH.report_date || "--")})：${esc((cnNtH.holders || []).map((h) => `${h.name}(${h.float_pct ?? "-"}%·${h.change_label || "持仓"})`).join("；"))}">${esc(cnNtH.badge_text || "国家队持股")}</span>`
             : "";
-          const spCard = (!isRiskContrast && tier !== "D" && x.strategy_pod && x.strategy_pod.pod_id) ? x.strategy_pod : null;
-          const isEtfMomCard = Boolean(spCard && spCard.pod_id === "etf_momentum");
-          const podDispTag = spCard ? (spCard.tactical_tag || spCard.pod_label || (isEtfMomCard ? "ETF动量轮动" : "")) : "";
-          const podTagHtml = (spCard && podDispTag)
-            ? `<span class="m-session-pill pod-tactical-pill ${isEtfMomCard ? "tone-sage" : (spCard.in_buy_zone ? "tone-sage" : "tone-ochre")}" title="正交战术子引擎 [${esc((spCard.pod_ids || [spCard.pod_id]).join("+"))}] · 置信分 ${Number(spCard.pod_score || 0).toFixed(0)} · 战术买区 ${fmtPx(spCard.buy_zone_low, cur)}~${fmtPx(spCard.buy_zone_high, cur)}">◆ ${Number(spCard.resonance_count || 1) > 1 ? "共振·" : (isEtfMomCard ? "" : "战术·")}${esc(podDispTag)}${spCard.in_buy_zone ? " · 击球区" : ""}</span>`
-            : "";
-          const critiqueItems = formatCritiqueAdjustmentsCn(x.critique_adjustments);
           const critiqueTagHtml = critiqueItems.length
             ? critiqueItems.map((ci) => `<span class="m-session-pill critique-cal-pill tone-${esc(ci.tone)}" title="${esc(ci.detail)}">${esc(ci.badge)}</span>`).join("")
             : "";
@@ -8225,17 +8372,26 @@
             : "";
           const podContractHtml = (spCard && spCard.exit_contract) ? (() => {
             const ec = spCard.exit_contract;
+            const stopRel = formatPodStopHierarchy(ec, tp, cur);
             return `<div class="pod-contract-box">
               <div class="pod-c-head">
                 <span>专属退场契约 · ${esc(spCard.tactical_tag || "")}</span>
                 <span class="pod-c-time">限时 ${Number(ec.max_hold_days || 15)}交易日</span>
               </div>
-              <div class="pod-c-row"><span class="pod-c-stop">契约止损 ${fmtPx(ec.stop_price, cur)}</span><span>${esc(humanizeText(ec.stop_rule || ""))}</span></div>
+              <div class="pod-c-row"><span class="pod-c-stop">${esc(stopRel.badge)}</span><span>${esc(stopRel.detail)}</span></div>
               <div class="pod-c-row muted"><span>止盈纪律：${esc(humanizeText(ec.target_rule || ""))}</span></div>
             </div>`;
           })() : "";
-          const qBadgesHtml = Array.isArray(x.quant_badges) && x.quant_badges.length
-            ? x.quant_badges.map((qb) => `<span class="m-session-pill tone-${esc(qb.tone || "slate")}" title="${esc(qb.tip || "")}">${esc(qb.label || "")}</span>`).join("")
+          const dedupedQBadges = Array.isArray(x.quant_badges)
+            ? x.quant_badges.filter((qb) => {
+                if (!qb) return false;
+                if (podTagHtml && qb.key === "strategy_pod") return false;
+                if (osrBadgeHtml && (qb.key === "overhead_osr" || qb.key === "overhead_osr_pb")) return false;
+                return true;
+              })
+            : [];
+          const qBadgesHtml = dedupedQBadges.length
+            ? dedupedQBadges.map((qb) => `<span class="m-session-pill tone-${esc(qb.tone || "slate")}" title="${esc(qb.tip || "")}">${esc(qb.label || "")}</span>`).join("")
             : "";
           const qsData = x.quant_signals || {};
           const quantExecParts = [];
@@ -8348,6 +8504,9 @@
               : null
           );
           const stopPctTxt = isNumVal(rawStopPct) ? `-${Math.abs(Number(rawStopPct)).toFixed(1)}%` : "";
+          const stopWidthCardTip = (isNumVal(tp.stop_width_pct) && Number(tp.stop_width_pct) > 0)
+            ? ` · 较理想买区中枢 -${Math.abs(Number(tp.stop_width_pct)).toFixed(1)}%`
+            : "";
           const etfSubShort = etfSettleLbl === "行业/宽基ETF" ? "行业/宽基" : etfSettleLbl;
           const cardStopAnchor = tp.stop_loss_anchor_label || tp.stop_anchor_type || tp.support_1_label || "日线结构";
           const cardInvRule = x.invalidation_rule || r.invalidation_rule || r.risk_guard || x.action_plan || "";
@@ -8422,7 +8581,7 @@
               ${!isRiskContrast && tier !== "D" ? `
                 <div>
                   <div class="ladder-labels setup-ladder-labels" style="margin-bottom:5px;">
-                    <span class="ll-item ll-stop" title="止损依据：${esc(cardStopAnchor)}（详见下方风控底线）"><span class="ll-top"><small>止损</small>${stopPctTxt ? `<em>(${stopPctTxt})</em>` : ""}</span><b>${fmtPx(tp.stop_loss, cur)}</b></span>
+                    <span class="ll-item ll-stop" title="止损依据：${esc(cardStopAnchor)}（较现价 ${stopPctTxt || "--"}${esc(stopWidthCardTip)} · 详见下方风控底线）"><span class="ll-top"><small>止损</small>${stopPctTxt ? `<em>(现价${stopPctTxt})</em>` : ""}</span><b>${fmtPx(tp.stop_loss, cur)}</b></span>
                     <span class="ll-item ll-buy"><span class="ll-top"><small>理想买区</small></span><b>${fmtPx(tp.ideal_buy_low, cur)}~${fmtPx(tp.ideal_buy_high, cur)}</b></span>
                     <span class="ll-item ll-tgt"><span class="ll-top"><small>目标</small>${tgtUpsidePct ? `<em>(${tgtUpsidePct})</em>` : ""}</span><b>${fmtPx(mainTargetPx, cur)}</b></span>
                   </div>
@@ -8858,24 +9017,30 @@
         const incSrcDate = String(snap.incumbent_source_date || (incTrackList[0] && incTrackList[0].prev_date) || "").slice(5, 10);
         const incTrackSection = incTrackList.length
           ? (() => {
-              const okC = incTrackList.filter((it) => ["HOLD_HEALTHY", "HOLD_TRIM", "HOLD_WATCH", "STOP_BREACH_PENDING"].includes(it.status)).length;
-              const exC = incTrackList.length - okC;
+              const totalInc = incTrackList.length;
+              const normalHoldC = incTrackList.filter((it) => it.status === "HOLD_HEALTHY").length;
+              const warnAlertC = totalInc - normalHoldC;
               const incToneOf = (st) => st === "HOLD_HEALTHY" ? "tone-sage" : ((st === "HOLD_TRIM" || st === "STOP_BREACH_PENDING") ? "tone-ochre" : (st === "HOLD_WATCH" ? "tone-slate" : "tone-terra"));
               return `
-            <section class="card archive-card" id="picksIncumbentSec">
-              <details class="archive-fold" open>
-                <summary>
-                  <div class="fold-head-top">
-                    <div class="fold-head-title-wrap">
-                      ${isCnCommandView ? `<span class="cn-zone-num">${zoneNumInc}</span>` : ""}
-                      <span class="fold-head-title">上一交易日持仓跟踪</span>
-                    </div>
-                    <span class="fold-pill-btn">
-                      <span class="fold-lbl-closed">展开 (${incTrackList.length}) ▾</span>
-                      <span class="fold-lbl-open">收起 ▴</span>
+            <section class="card archive-card inc-track-card" id="picksIncumbentSec">
+              <details class="archive-fold inc-fold" id="picksIncumbentFold"${STATE.incumbentExpanded ? " open" : ""}>
+                <summary class="inc-compact-summary">
+                  <div class="inc-sum-left">
+                    ${isCnCommandView ? `<span class="cn-zone-num">${zoneNumInc}</span>` : ""}
+                    <span class="fold-head-title">上一日持仓跟踪</span>
+                    <span class="inc-summary-inline">
+                      ${incSrcDate ? `<span class="inc-src-prefix">${esc(incSrcDate)} · </span>` : ""}
+                      <span class="inc-sum-stat">共 <b>${totalInc}</b> 只</span>
+                      <span class="inc-sum-sep">·</span>
+                      <span class="inc-sum-stat is-ok">正常持有 <b>${normalHoldC}</b></span>
+                      <span class="inc-sum-sep">·</span>
+                      <span class="inc-sum-stat${warnAlertC > 0 ? " is-warn" : ""}">关注/预警 <b>${warnAlertC}</b></span>
                     </span>
                   </div>
-                  <div class="fold-head-meta">源自 ${esc(incSrcDate || "上日")} ${isUsMkt ? "官方基准" : "尾盘定稿"} · ${incTrackList.length}只 · ${okC} 持有/观察${exC > 0 ? ` · ${exC} 风控退出` : ""}</div>
+                  <span class="fold-pill-btn">
+                    <span class="fold-lbl-closed">展开 ▾</span>
+                    <span class="fold-lbl-open">收起 ▴</span>
+                  </span>
                 </summary>
                 <div class="table-scroll desk-only-tbl" style="margin-top:10px;">
                   <table class="clean-tbl">
@@ -9304,6 +9469,12 @@
         const inlineRebalBtn = $("inlineRebalanceBtn");
         if (inlineRebalBtn) {
           inlineRebalBtn.addEventListener("click", () => confirmAndTriggerRebalance(snap.market));
+        }
+        const incFoldEl = $("picksIncumbentFold");
+        if (incFoldEl) {
+          incFoldEl.addEventListener("toggle", () => {
+            STATE.incumbentExpanded = Boolean(incFoldEl.open);
+          });
         }
         const toggleCoreBtn = $("toggleCoreFoldBtn");
         if (toggleCoreBtn) {

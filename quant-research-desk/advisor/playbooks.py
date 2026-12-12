@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +33,7 @@ from advisor.advanced_signals import (
 )
 from advisor.data_loader import CN_DEFENSIVE_SYMBOLS, US_DEFENSIVE_SYMBOLS
 from desk.indicators import compute_bbi, compute_macd
-from scripts.risk_gate import check_blacklist, is_cn_etf
+from scripts.risk_gate import check_blacklist
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 CALIBRATION_PATH = ROOT_DIR / "advisor" / "playbook_stats.json"
@@ -1600,15 +1599,15 @@ def compute_trade_plan(
             raw_fb = max(0.01, sup1 - 0.85 * atr)
             if raw_fb < min_stop_floor:
                 stop_loss = min_stop_floor
-                stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}止损上限({float(stop_max_pct)*100:.1f}%)"
+                stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}买区止损上限({float(stop_max_pct)*100:.1f}%)"
             elif raw_fb > max_stop_ceil:
                 stop_loss = max_stop_ceil
                 if atr_ceil <= pct_ceil + 1e-9 and atr_ceil <= ideal_low_ceil + 1e-9 and max_stop_ceil > pct_floor + 1e-9:
                     stop_loss_anchor_label = f"{sup1_name}·1.35ATR防洗盘"
                 elif max_stop_ceil <= pct_floor + 1e-9:
-                    stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}止损上限({float(stop_max_pct)*100:.1f}%)"
+                    stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}买区止损上限({float(stop_max_pct)*100:.1f}%)"
                 else:
-                    stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}最小缓冲({float(stop_min_pct)*100:.1f}%)"
+                    stop_loss_anchor_label = f"{sup1_name}·{board_info['label_cn']}买区最小缓冲({float(stop_min_pct)*100:.1f}%)"
             else:
                 stop_loss = raw_fb
                 stop_loss_anchor_label = f"{sup1_name}-0.85ATR"

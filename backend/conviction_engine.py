@@ -1826,7 +1826,19 @@ def enforce_hard_risk_gates(
         if cn_ev_pending and final_score >= 73:
             final_score = 72
             gate_reasons.append("A股事件排雷待核(公告/解禁接口超时，最高封顶B级)")
-        if final_score >= 75 and net_rr >= 1.35 and not cn_ev_pending:
+        is_eq_gate = str(item.get("asset_class") or "equity").lower() != "etf" and not bool(item.get("is_etf", False))
+        osr_gate = _sf(item.get("osr"))
+        high_osr_capped = bool(
+            is_eq_gate
+            and (
+                (osr_gate is not None and osr_gate >= 0.60)
+                or item.get("high_osr_tier_capped")
+            )
+        )
+        crowded_ivol_capped = bool(is_eq_gate and item.get("crowded_high_ivol_penalized"))
+        if high_osr_capped:
+            gate_reasons.append(f"上方密集套牢区(OSR={osr_gate:.2f}>=0.60，评级硬锁B级上限)" if osr_gate is not None else "上方密集套牢区(评级硬锁B级上限)")
+        if final_score >= 75 and net_rr >= 1.35 and not cn_ev_pending and not high_osr_capped and not crowded_ivol_capped:
             tier = "A"
         elif final_score >= 62:
             tier = "B"
@@ -1908,7 +1920,14 @@ def compute_five_pillar_conviction(
                 crowd_adj = -2
             elif 30.0 <= crowd_v <= 75.0 and rrg_q in {"LEADING", "IMPROVING"}:
                 crowd_adj = 2
-    p1_macro = max(0, min(15, macro_pts + ml_pts + rrg_pts + theme_adj + crowd_adj))
+    p1_pod_adj = 0
+    if not is_etf_track and eff_regime_state == "RISK_OFF":
+        sp_m = item.get("strategy_pod") if isinstance(item.get("strategy_pod"), dict) else {}
+        pids_m = set(sp_m.get("pod_ids") or ([sp_m.get("pod_id")] if sp_m.get("pod_id") else []))
+        osr_m = _sf(item.get("osr"))
+        if (osr_m is None or osr_m < 0.60) and (pids_m & {"US_CONNORS_MR", "US_PEAD_AVWAP", "CN_FREEZE_SURVIVOR"}):
+            p1_pod_adj = 3
+    p1_macro = max(0, min(15, macro_pts + ml_pts + rrg_pts + theme_adj + crowd_adj + p1_pod_adj))
 
     # Pillar 2: Trend & Empirical Alpha Structure (0..25)
     t_pts = 0
