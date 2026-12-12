@@ -26,7 +26,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
@@ -985,9 +985,132 @@ CN_L1_MAX_STALE_TRADING_DAYS = 5
 CN_L1_PULLBACK_TTL_MIN_DAYS = 5
 CN_L1_PULLBACK_TTL_DEFAULT_DAYS = 6
 CN_L1_PULLBACK_TTL_MAX_DAYS = 8
+CN_L1_EARLY_EVICT_ENTRY_RATIO = 0.92
+CN_L1_EARLY_EVICT_PEAK_DRAWDOWN = 0.14
+CN_L1_BENIGN_PULLBACK_MIN = 0.02
+CN_L1_BENIGN_PULLBACK_MAX = 0.08
 CN_L0_SECTOR_PROMOTION_CAP_DEFAULT = 24
 CN_L0_SECTOR_PROMOTION_CAP_RATIO = 0.18
-CN_L0_OTHER_SECTOR_CAP_MULT = 2
+CN_L0_UNKNOWN_SECTOR_CAP_RATIO = 0.12
+L1_RESIDENCY_TTL_FILENAME = "l1_residency_ttl.json"
+_UNKNOWN_SECTOR_TOKENS: frozenset[str] = frozenset({
+    "",
+    "UNKNOWN",
+    "UNCLASSIFIED",
+    "CN_OTHER",
+    "US_OTHER",
+    "NONE",
+})
+
+
+def _l1_residency_ttl_path(cache_dir: Path | None = None, path: Path | None = None) -> Path:
+    if path is not None:
+        return Path(path)
+    base = cache_dir if cache_dir is not None else DATA_DIR
+    return base / L1_RESIDENCY_TTL_FILENAME
+
+
+def load_l1_residency_ttl(
+    cache_dir: Path | None = None,
+    *,
+    path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load compact L1 dynamic pullback residency TTL state; gracefully degrades to `{}` if missing/corrupt."""
+    target = _l1_residency_ttl_path(cache_dir=cache_dir, path=path)
+    if not target.is_file():
+        return {}
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("entries") if isinstance(raw.get("entries"), dict) else raw
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in entries.items():
+        if not isinstance(v, Mapping):
+            continue
+        su = str(k or v.get("symbol") or "").strip().upper()
+        if not su:
+            continue
+        out[su] = dict(v)
+    return out
+
+
+def save_l1_residency_ttl(
+    registry: Mapping[str, Mapping[str, Any]],
+    cache_dir: Path | None = None,
+    *,
+    path: Path | None = None,
+) -> bool:
+    """Atomically persist compact L1 residency TTL state (`tmp -> os.replace`, LF-only)."""
+    if cache_dir is None and path is None and os.environ.get("SCOUT_NO_CACHE_WRITE") == "1":
+        return False
+    target = _l1_residency_ttl_path(cache_dir=cache_dir, path=path)
+    payload: dict[str, dict[str, Any]] = {}
+    for k, v in registry.items():
+        if not isinstance(v, Mapping):
+            continue
+        su = str(k or v.get("symbol") or "").strip().upper()
+        if not su:
+            continue
+        payload[su] = dict(v)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            os.replace(tmp, target)
+            return True
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    except Exception:
+        return False
+
+
+def _is_structural_breakdown(
+    cur_price: float | None,
+    entry_price: float | None,
+    peak_price: float | None,
+) -> bool:
+    if cur_price is None or cur_price <= 0.0:
+        return False
+    if entry_price is not None and entry_price > 0.0 and cur_price < entry_price * CN_L1_EARLY_EVICT_ENTRY_RATIO:
+        return True
+    if peak_price is not None and peak_price > 0.0:
+        dd = (peak_price - cur_price) / peak_price
+        if dd > CN_L1_EARLY_EVICT_PEAK_DRAWDOWN:
+            return True
+    return False
+
+
+def _is_benign_pullback_zone(cur_price: float | None, peak_price: float | None) -> bool:
+    if cur_price is None or peak_price is None or cur_price <= 0.0 or peak_price <= 0.0:
+        return False
+    dd = (peak_price - cur_price) / peak_price
+    return CN_L1_BENIGN_PULLBACK_MIN <= dd <= CN_L1_BENIGN_PULLBACK_MAX
+
+
+def _resolve_candidate_sector(row: Mapping[str, Any], sym: str, name: str) -> tuple[str, bool]:
+    raw_sec = str(row.get("sector") or row.get("cluster") or "").strip()
+    raw_up = raw_sec.upper()
+    if raw_up in _UNKNOWN_SECTOR_TOKENS:
+        inferred = normalize_symbol_cluster("CN", sym, "CN_OTHER", name=name)
+        if str(inferred or "").strip().upper() in _UNKNOWN_SECTOR_TOKENS:
+            return ("UNKNOWN" if raw_up in {"", "UNKNOWN", "UNCLASSIFIED", "NONE"} else inferred), True
+        return inferred, False
+    norm_cl = normalize_symbol_cluster("CN", sym, raw_sec, name=name)
+    if str(norm_cl or "").strip().upper() in _UNKNOWN_SECTOR_TOKENS:
+        return raw_sec, False
+    return norm_cl, False
 
 _CN_HOLIDAYS_CACHE: frozenset[str] | None = None
 
@@ -1052,9 +1175,17 @@ def _resolve_pullback_ttl_days(row: Mapping[str, Any], default_ttl: int = CN_L1_
             return max(CN_L1_PULLBACK_TTL_MIN_DAYS, min(CN_L1_PULLBACK_TTL_MAX_DAYS, int(raw_ttl)))
         except (TypeError, ValueError):
             pass
-    reason = str(row.get("promotion_reason") or "").upper()
+    reason = str(row.get("promotion_reason") or row.get("promo_reason") or "").upper()
     turn_yi = float(_sf(row.get("turnover_yi")) or _sf(row.get("l0_turnover_yi")) or 0.0)
-    if reason == "TURNOVER_AND_VOL3X_20D_HIGH" or turn_yi >= 8.0:
+    chg_pct = float(_sf(row.get("chg_pct")) or 0.0)
+    vol_r = float(_sf(row.get("vol_ratio")) or _sf(row.get("l0_vol_ratio")) or 0.0)
+    strong_catalyst = bool(
+        row.get("strong_catalyst")
+        or reason == "TURNOVER_AND_VOL3X_20D_HIGH"
+        or turn_yi >= 8.0
+        or (chg_pct >= 6.0 and vol_r >= 2.0)
+    )
+    if strong_catalyst:
         return CN_L1_PULLBACK_TTL_MAX_DAYS
     if reason == "VOL3X_20D_HIGH" or turn_yi >= 4.0:
         return min(CN_L1_PULLBACK_TTL_MAX_DAYS, max(CN_L1_PULLBACK_TTL_MIN_DAYS, 7))
@@ -1068,23 +1199,29 @@ def apply_l0_sector_promotion_cap(
     max_per_sector: int | None = None,
     existing_sector_counts: Mapping[str, int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Enforce single-industry promotion quota cap so one-day speculative themes cannot crowd out L1 slots."""
+    """Enforce single-industry promotion quota cap (18% known / 12% unknown) so one-day themes cannot crowd out L1."""
     if max_per_sector is not None:
         eff_cap = max(1, int(max_per_sector))
+        unknown_cap = max(1, int(math.floor(eff_cap * (CN_L0_UNKNOWN_SECTOR_CAP_RATIO / CN_L0_SECTOR_PROMOTION_CAP_RATIO))))
     elif max_total is not None and max_total > 0:
-        eff_cap = max(
-            4,
-            min(
-                CN_L0_SECTOR_PROMOTION_CAP_DEFAULT,
-                int(math.ceil(float(max_total) * CN_L0_SECTOR_PROMOTION_CAP_RATIO)),
-            ),
-        )
+        eff_cap = max(3, int(float(max_total) * CN_L0_SECTOR_PROMOTION_CAP_RATIO))
+        unknown_floor = 2 if max_total >= 17 else 1
+        unknown_cap = min(eff_cap, max(unknown_floor, int(float(max_total) * CN_L0_UNKNOWN_SECTOR_CAP_RATIO)))
     else:
         eff_cap = CN_L0_SECTOR_PROMOTION_CAP_DEFAULT
+        unknown_cap = max(2, int(math.floor(eff_cap * (CN_L0_UNKNOWN_SECTOR_CAP_RATIO / CN_L0_SECTOR_PROMOTION_CAP_RATIO))))
 
-    sec_counts: dict[str, int] = {
-        str(k): max(0, int(v)) for k, v in (existing_sector_counts or {}).items() if k
-    }
+    sec_counts: dict[str, int] = {}
+    unknown_count = 0
+    for k, v in (existing_sector_counts or {}).items():
+        cnt_v = max(0, int(v))
+        ku = str(k or "").strip().upper()
+        if ku in _UNKNOWN_SECTOR_TOKENS:
+            unknown_count += cnt_v
+            sec_counts["UNKNOWN"] = unknown_count
+        elif k:
+            sec_counts[str(k)] = sec_counts.get(str(k), 0) + cnt_v
+
     accepted: list[dict[str, Any]] = []
     capped_syms: list[str] = []
     capped_by_sector: dict[str, int] = {}
@@ -1099,23 +1236,32 @@ def apply_l0_sector_promotion_cap(
         if not sym or sym in seen_syms:
             continue
         nm = str(row.get("name") or sym).strip()
-        cl = normalize_symbol_cluster("CN", sym, str(row.get("cluster") or "CN_OTHER"), name=nm)
-        sec_limit = eff_cap * CN_L0_OTHER_SECTOR_CAP_MULT if cl == "CN_OTHER" else eff_cap
-        if sec_counts.get(cl, 0) >= sec_limit:
+        sec_val, is_unknown = _resolve_candidate_sector(row, sym, nm)
+        bucket_key = "UNKNOWN" if is_unknown else sec_val
+        sec_limit = unknown_cap if is_unknown else eff_cap
+        cur_cnt = unknown_count if is_unknown else sec_counts.get(bucket_key, 0)
+        if cur_cnt >= sec_limit:
             capped_syms.append(sym)
-            capped_by_sector[cl] = capped_by_sector.get(cl, 0) + 1
+            capped_by_sector[bucket_key] = capped_by_sector.get(bucket_key, 0) + 1
             continue
         cp = dict(row)
         cp["symbol"] = sym
-        cp["cluster"] = cl
+        cp["cluster"] = "CN_OTHER" if is_unknown else sec_val
+        cp["sector"] = sec_val
         accepted.append(cp)
         seen_syms.add(sym)
-        sec_counts[cl] = sec_counts.get(cl, 0) + 1
+        if is_unknown:
+            unknown_count += 1
+            sec_counts["UNKNOWN"] = unknown_count
+        else:
+            sec_counts[bucket_key] = sec_counts.get(bucket_key, 0) + 1
 
     return accepted, {
         "max_per_sector": eff_cap,
+        "max_unknown_sector": unknown_cap,
         "accepted_count": len(accepted),
         "capped_count": len(capped_syms),
+        "sector_capped_count": len(capped_syms),
         "capped_symbols": capped_syms,
         "capped_by_sector": capped_by_sector,
         "sector_counts": sec_counts,
@@ -1133,11 +1279,15 @@ def update_dynamic_pullback_ttl_registry(
     existing_sector_counts: Mapping[str, int] | None = None,
     default_ttl_days: int = CN_L1_PULLBACK_TTL_DEFAULT_DAYS,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Maintain a compact 5~8 trading-day pullback-retention TTL registry merged with fresh L0 anomalies.
+    """Maintain a compact 5~8 trading-day idempotent pullback-retention TTL registry merged with fresh L0 anomalies.
 
-    Prevents Day-1 volume leaders from being evicted during Days 2~4 low-volume washout/pullback
-    windows (`CN_LEADER_FIRST_YIN` / `CN_20CM_HTF` prime buy zones) while capping single-sector
-    crowding and keeping RAM/disk footprint tiny (<80 KB JSON).
+    Features:
+      - Trading-day idempotent decay: decrements TTL ONLY when `trade_date > last_decay_date` (same-day multi-refresh
+        never double-decays) while updating `peak_price = max(peak_price, current_price)`.
+      - Structural breakdown early eviction: immediately evicts retained names when `current_price < entry_price * 0.92`
+        or drawdown from `peak_price` exceeds `14%`, freeing slots for fresh movers.
+      - Priority order: fresh promotions > benign pullback zone (2%~8% below peak) > remaining retained names,
+        followed by single-industry Sector Cap (18% known / 12% unknown).
     """
     cur_day = str(trade_date or _market_day_stamp("CN"))[:10]
     l0_map = l0_lookup or {}
@@ -1149,7 +1299,7 @@ def update_dynamic_pullback_ttl_registry(
                 if su:
                     prior_reg[su] = dict(v)
 
-    merged_candidates: list[tuple[float, dict[str, Any]]] = []
+    merged_candidates: list[tuple[int, float, dict[str, Any]]] = []
     seen_fresh: set[str] = set()
     refreshed_cnt = 0
 
@@ -1165,20 +1315,30 @@ def update_dynamic_pullback_ttl_registry(
         seen_fresh.add(sym)
         prev = prior_reg.get(sym)
         ttl_days = _resolve_pullback_ttl_days(row, default_ttl=default_ttl_days)
+        l0_cur_f = l0_map.get(sym) if isinstance(l0_map.get(sym), Mapping) else {}
+        cur_px_f = _sf(row.get("price")) or _sf(row.get("close")) or _sf(l0_cur_f.get("price")) or _sf(l0_cur_f.get("close")) or 0.0
+        cur_hi_f = _sf(row.get("high")) or _sf(l0_cur_f.get("high")) or cur_px_f
         if prev is not None:
             prev_ttl = _resolve_pullback_ttl_days(prev, default_ttl=default_ttl_days)
-            ttl_days = max(ttl_days, prev_ttl)
+            ttl_days = min(CN_L1_PULLBACK_TTL_MAX_DAYS, max(ttl_days, prev_ttl))
             promoted_d = str(prev.get("promoted_date") or cur_day)[:10]
             peak_turn = max(
                 float(_sf(prev.get("peak_turnover_yi")) or 0.0),
                 float(_sf(row.get("turnover_yi")) or 0.0),
             )
+            prev_entry_px = float(_sf(prev.get("entry_price")) or 0.0)
+            entry_px_f = prev_entry_px if prev_entry_px > 0.0 else cur_px_f
+            peak_px_f = max(float(_sf(prev.get("peak_price")) or 0.0), entry_px_f, cur_px_f, cur_hi_f)
             refreshed_cnt += 1
         else:
             promoted_d = cur_day
             peak_turn = float(_sf(row.get("turnover_yi")) or 0.0)
+            entry_px_f = cur_px_f
+            peak_px_f = max(cur_px_f, cur_hi_f)
 
-        cl = normalize_symbol_cluster("CN", sym, str(row.get("cluster") or "CN_OTHER"), name=nm)
+        sec_val, is_unk = _resolve_candidate_sector(row, sym, nm)
+        cl = "CN_OTHER" if is_unk else sec_val
+        promo_reason = str(row.get("promotion_reason") or row.get("promo_reason") or "L0_ANOMALY")
         prio = float(_sf(row.get("promotion_priority")) or (float(_sf(row.get("turnover_yi")) or 0.0) * 10.0))
         rec = dict(row)
         rec.update(
@@ -1186,18 +1346,28 @@ def update_dynamic_pullback_ttl_registry(
                 "symbol": sym,
                 "name": nm,
                 "cluster": cl,
+                "sector": sec_val,
                 "promoted_date": promoted_d,
                 "last_trigger_date": cur_day,
+                "last_decay_date": cur_day,
+                "ttl": ttl_days,
                 "ttl_trading_days": ttl_days,
                 "ttl_remaining_days": ttl_days,
+                "entry_price": round(entry_px_f, 4) if entry_px_f > 0 else 0.0,
+                "peak_price": round(peak_px_f, 4) if peak_px_f > 0 else 0.0,
+                "promo_reason": promo_reason,
+                "promotion_reason": promo_reason,
                 "pullback_retained": False,
+                "benign_pullback": False,
                 "peak_turnover_yi": round(peak_turn, 3),
             }
         )
-        merged_candidates.append((prio, rec))
+        # Tier 3: Fresh promotions rank ahead of retained TTL names
+        merged_candidates.append((3, prio, rec))
 
     retained_cnt = 0
     expired_syms: list[str] = []
+    early_evicted_syms: list[str] = []
     for sym, prev in prior_reg.items():
         if sym in seen_fresh:
             continue
@@ -1208,15 +1378,55 @@ def update_dynamic_pullback_ttl_registry(
         if is_st_or_delisting_name(nm):
             expired_syms.append(sym)
             continue
+
+        cur_px = (
+            _sf(l0_cur.get("price")) or _sf(l0_cur.get("close"))
+            if isinstance(l0_cur, Mapping)
+            else None
+        )
+        cur_hi = _sf(l0_cur.get("high")) if isinstance(l0_cur, Mapping) else None
+        entry_px = _sf(prev.get("entry_price")) or _sf(prev.get("price")) or 0.0
+        prev_peak = _sf(prev.get("peak_price")) or entry_px
+        peak_px = max(
+            float(prev_peak or 0.0),
+            float(entry_px or 0.0),
+            float(cur_px or 0.0),
+            float(cur_hi or 0.0),
+        )
+
+        # Structural breakdown early eviction BEFORE decay/merge
+        if _is_structural_breakdown(cur_px, entry_px if entry_px > 0 else None, peak_px if peak_px > 0 else None):
+            early_evicted_syms.append(sym)
+            continue
+
         last_trig = str(prev.get("last_trigger_date") or prev.get("promoted_date") or "")[:10]
-        ttl_days = _resolve_pullback_ttl_days(prev, default_ttl=default_ttl_days)
-        elapsed = count_cn_trading_days_between(last_trig, cur_day) if last_trig else ttl_days
-        remaining = ttl_days - elapsed
+        last_decay = str(prev.get("last_decay_date") or last_trig or "")[:10]
+        ttl_cap = _resolve_pullback_ttl_days(prev, default_ttl=default_ttl_days)
+
+        # Idempotent trading-day TTL decay: NEVER double-decay when cur_day <= last_decay_date
+        if prev.get("last_decay_date") and prev.get("ttl") is not None:
+            base_rem = int(prev["ttl"])
+        elif prev.get("last_decay_date") and prev.get("ttl_remaining_days") is not None:
+            base_rem = int(prev["ttl_remaining_days"])
+        elif prev.get("ttl") is not None and not last_trig:
+            base_rem = int(prev["ttl"])
+        else:
+            base_rem = ttl_cap
+
+        if last_decay and cur_day > last_decay:
+            elapsed = count_cn_trading_days_between(last_decay, cur_day)
+            remaining = base_rem - elapsed
+            eff_decay_date = cur_day if elapsed > 0 else last_decay
+        else:
+            remaining = base_rem
+            eff_decay_date = last_decay or cur_day
+
         if remaining <= 0:
             expired_syms.append(sym)
             continue
 
-        cl = normalize_symbol_cluster("CN", sym, str(prev.get("cluster") or "CN_OTHER"), name=nm)
+        sec_val, is_unk = _resolve_candidate_sector(prev, sym, nm)
+        cl = "CN_OTHER" if is_unk else sec_val
         cur_turn = (
             float(_sf(l0_cur.get("turnover_yi")) or 0.0)
             if isinstance(l0_cur, Mapping)
@@ -1228,32 +1438,43 @@ def update_dynamic_pullback_ttl_registry(
             else float(_sf(prev.get("l0_vol_ratio")) or _sf(prev.get("vol_ratio")) or 0.0)
         )
         peak_turn = max(float(_sf(prev.get("peak_turnover_yi")) or 0.0), cur_turn)
-        reason = str(prev.get("promotion_reason") or "L0_ANOMALY")
-        # Keep genuine mainline pullback washouts competitive during Days 2~TTL
-        ret_prio = peak_turn * 9.0 + float(remaining) * 3.5 + (14.0 if "VOL3X" in reason else 0.0)
+        reason = str(prev.get("promo_reason") or prev.get("promotion_reason") or "L0_ANOMALY")
+        benign_pb = _is_benign_pullback_zone(cur_px, peak_px if peak_px > 0 else None)
+        # Tier 2: Benign shrunk-volume pullback zone (2%~8% off peak) > Tier 1: other retained names
+        tier_rank = 2 if benign_pb else 1
+        ret_prio = peak_turn * 9.0 + float(remaining) * 3.5 + (14.0 if "VOL3X" in reason else 0.0) + (12.0 if benign_pb else 0.0)
         rec_ret = dict(prev)
         rec_ret.update(
             {
                 "symbol": sym,
                 "name": nm,
                 "cluster": cl,
+                "sector": sec_val,
                 "promoted_date": str(prev.get("promoted_date") or last_trig or cur_day)[:10],
                 "last_trigger_date": last_trig or cur_day,
-                "ttl_trading_days": ttl_days,
+                "last_decay_date": eff_decay_date,
+                "ttl": remaining,
+                "ttl_trading_days": ttl_cap,
                 "ttl_remaining_days": remaining,
+                "entry_price": round(float(entry_px), 4) if entry_px > 0 else 0.0,
+                "peak_price": round(float(peak_px), 4) if peak_px > 0 else 0.0,
                 "pullback_retained": True,
+                "benign_pullback": benign_pb,
                 "peak_turnover_yi": round(peak_turn, 3),
                 "turnover_yi": round(cur_turn, 4),
                 "vol_ratio": round(cur_vr, 2),
+                "promo_reason": reason,
                 "promotion_reason": reason,
                 "promotion_priority": round(ret_prio, 3),
             }
         )
-        merged_candidates.append((ret_prio, rec_ret))
+        if cur_px is not None and cur_px > 0:
+            rec_ret["price"] = round(cur_px, 4)
+        merged_candidates.append((tier_rank, ret_prio, rec_ret))
         retained_cnt += 1
 
-    merged_candidates.sort(key=lambda x: (-x[0], x[1]["symbol"]))
-    ordered_raw = [it for _, it in merged_candidates]
+    merged_candidates.sort(key=lambda x: (-x[0], -x[1], x[2]["symbol"]))
+    ordered_raw = [it for _, _, it in merged_candidates]
     capped_items, cap_audit = apply_l0_sector_promotion_cap(
         ordered_raw,
         max_total=max_total,
@@ -1264,16 +1485,26 @@ def update_dynamic_pullback_ttl_registry(
     next_registry: dict[str, dict[str, Any]] = {}
     for item in capped_items:
         su = item["symbol"]
+        rem_v = int(item.get("ttl") if item.get("ttl") is not None else (item.get("ttl_remaining_days") or default_ttl_days))
+        sec_v = str(item.get("sector") or item.get("cluster") or "CN_OTHER")
+        reason_v = str(item.get("promo_reason") or item.get("promotion_reason") or "L0_ANOMALY")
         next_registry[su] = {
+            "ttl": rem_v,
+            "sector": sec_v,
+            "entry_price": float(_sf(item.get("entry_price")) or 0.0),
+            "peak_price": float(_sf(item.get("peak_price")) or 0.0),
+            "last_decay_date": str(item.get("last_decay_date") or cur_day)[:10],
+            "promo_reason": reason_v,
             "symbol": su,
             "name": item.get("name") or su,
             "cluster": item.get("cluster") or "CN_OTHER",
             "promoted_date": item.get("promoted_date") or cur_day,
             "last_trigger_date": item.get("last_trigger_date") or cur_day,
             "ttl_trading_days": int(item.get("ttl_trading_days") or default_ttl_days),
-            "ttl_remaining_days": int(item.get("ttl_remaining_days") or default_ttl_days),
+            "ttl_remaining_days": rem_v,
             "pullback_retained": bool(item.get("pullback_retained", False)),
-            "promotion_reason": item.get("promotion_reason") or "L0_ANOMALY",
+            "benign_pullback": bool(item.get("benign_pullback", False)),
+            "promotion_reason": reason_v,
             "peak_turnover_yi": float(_sf(item.get("peak_turnover_yi")) or 0.0),
             "l0_turnover_yi": float(_sf(item.get("turnover_yi")) or _sf(item.get("l0_turnover_yi")) or 0.0),
             "l0_vol_ratio": float(_sf(item.get("vol_ratio")) or _sf(item.get("l0_vol_ratio")) or 0.0),
@@ -1284,12 +1515,16 @@ def update_dynamic_pullback_ttl_registry(
             "turnover_rate_pct": _sf(item.get("turnover_rate_pct")),
         }
 
+    retained_final_cnt = sum(1 for v in next_registry.values() if v.get("pullback_retained"))
     audit = {
         "trade_date": cur_day,
         "fresh_count": len(seen_fresh),
         "refreshed_count": refreshed_cnt,
-        "pullback_retained_count": sum(1 for v in next_registry.values() if v.get("pullback_retained")),
+        "pullback_retained_count": retained_final_cnt,
+        "ttl_retained_count": retained_final_cnt,
         "pullback_candidates_seen": retained_cnt,
+        "early_evicted_count": len(early_evicted_syms),
+        "early_evicted_symbols": sorted(early_evicted_syms),
         "expired_count": len(expired_syms),
         "expired_symbols": sorted(expired_syms),
         **cap_audit,
@@ -1368,29 +1603,28 @@ def enforce_cn_l1_pool_cap_and_eviction(
     today_date: str | None = None,
     max_l1_size: int = CN_L1_HARD_CAP,
     min_keep_turnover_yi: float = CN_L1_EVICT_LOW_TURNOVER_YI,
+    protected_symbols: Iterable[str] | None = None,
+    sector_capped_count: int = 0,
 ) -> dict[str, Any]:
-    """Enforce strict L1 observation pool cap (`<= 1,400` symbols) with Pullback TTL (5~8d) protection & eviction.
+    """Enforce strict L1 observation pool cap (`<= 1,400` symbols) with Pullback TTL (5~8d) & Early Eviction.
 
     1. Pullback-Retention TTL protection (Phase 3B):
-       - Dynamic symbols carrying an active 5~8 trading-day TTL (`last_trigger_date` + `ttl_trading_days`)
-         are protected from immediate low-turnover eviction during Days 2~4 washout/pullback windows
-         (as long as they are non-ST and K-line frames are fresh).
-       - Once TTL expires (`remaining <= 0`) without renewed anomaly trigger, low-activity entries are
-         evicted cleanly to reclaim L1 capacity.
-    2. Immediate eviction of dynamic (`discovered_dynamic`) symbols that:
-       - became ST/delisting, OR
-       - have stale K-line frames (> `CN_L1_MAX_STALE_TRADING_DAYS` gap behind `today_date`), OR
-       - have no active pullback TTL and faded below `min_keep_turnover_yi` (0.85亿) with `vol_ratio < 1.2`.
-    3. Hard ceiling (`<= max_l1_size`, default 1,400):
-       - Never evicts `CN_CORE_ETFS`, `CN_CORE_LEADERS`, benchmark `510300.SH`, or `is_watchlist` symbols.
-       - Evicts non-TTL/expired dynamic entries first, then TTL-protected dynamic entries (lowest liquidity first),
-         then non-core static entries if ever needed so `len(cache.meta_map)` & `len(cache.frames)` NEVER exceed cap.
+       - Dynamic symbols carrying an active 5~8 trading-day TTL are protected from low-turnover washout
+         eviction during Days 2~4 (idempotent per trading day via `last_decay_date`).
+       - Structural Breakdown Early Eviction: immediately evicts dynamic names breaking `< entry_price * 0.92`
+         or drawing down `> 14%` from `peak_price`.
+       - Expired TTL entries (`ttl <= 0`) without renewed anomaly trigger are evicted cleanly.
+    2. Hard ceiling (`<= max_l1_size`, default 1,400):
+       - Priority preserved: active holdings/locked `protected_symbols` & watchlist > Core ETFs/leaders >
+         today's fresh promotions > benign pullback zone (2%~8% off peak) TTL names > other retained TTL > non-core static.
     """
     l0_lookup = l0_map or {}
     cur_day = str(today_date or datetime.now(TZ_CN).strftime("%Y-%m-%d"))[:10]
-    protected = CN_CORE_ETFS | CN_CORE_LEADERS | {"510300.SH"}
+    extra_prot = {str(s).strip().upper() for s in (protected_symbols or ()) if s}
+    protected = CN_CORE_ETFS | CN_CORE_LEADERS | {"510300.SH"} | extra_prot
     evicted_stale_or_faded: list[str] = []
     evicted_ttl_expired: list[str] = []
+    early_evicted_syms: list[str] = []
     evicted_cap: list[str] = []
     ttl_retained_syms: list[str] = []
 
@@ -1431,30 +1665,78 @@ def enforce_cn_l1_pool_cap_and_eviction(
             sp_row = cache.last_spot_map.get(sym) if hasattr(cache, "last_spot_map") else None
             live_turn_yi: float | None = None
             live_vr = 1.0
+            live_px: float | None = None
+            live_hi: float | None = None
             if l0_row is not None:
                 live_turn_yi = _sf(l0_row.get("turnover_yi"))
                 live_vr = float(_sf(l0_row.get("vol_ratio")) or 0.0)
-            elif isinstance(sp_row, dict) and _sf(sp_row.get("amount")):
-                live_turn_yi = float(sp_row["amount"]) / 1e8
+                live_px = _sf(l0_row.get("price")) or _sf(l0_row.get("close"))
+                live_hi = _sf(l0_row.get("high"))
+            elif isinstance(sp_row, dict):
+                if _sf(sp_row.get("amount")):
+                    live_turn_yi = float(sp_row["amount"]) / 1e8
+                live_px = _sf(sp_row.get("close")) or _sf(sp_row.get("price"))
+                live_hi = _sf(sp_row.get("high"))
 
-            # Evaluate Phase 3B Pullback TTL protection window (5~8 trading days)
+            # Update peak_price and check Structural Breakdown Early Eviction
+            entry_px = _sf(info.get("entry_price")) or 0.0
+            peak_px = max(
+                float(_sf(info.get("peak_price")) or 0.0),
+                float(entry_px),
+                float(live_px or 0.0),
+                float(live_hi or 0.0),
+            )
+            if peak_px > 0:
+                info["peak_price"] = round(peak_px, 4)
+            is_early_broken = _is_structural_breakdown(
+                live_px,
+                entry_px if entry_px > 0 else None,
+                peak_px if peak_px > 0 else None,
+            )
+            if is_early_broken:
+                cache.meta_map.pop(sym, None)
+                cache.frames.pop(sym, None)
+                if hasattr(cache, "base_stats"):
+                    cache.base_stats.pop(sym, None)
+                early_evicted_syms.append(sym)
+                evicted_stale_or_faded.append(sym)
+                continue
+
+            # Evaluate Phase 3B Pullback TTL protection window (5~8 trading days, idempotent per trade_date)
             last_trig = str(info.get("last_trigger_date") or info.get("promoted_date") or "")[:10]
-            has_ttl_meta = bool(last_trig)
+            last_decay = str(info.get("last_decay_date") or last_trig or "")[:10]
+            has_ttl_meta = bool(last_trig or last_decay)
             ttl_active = False
             ttl_expired = False
             if has_ttl_meta:
                 ttl_days = _resolve_pullback_ttl_days(info)
-                elapsed_td = count_cn_trading_days_between(last_trig, cur_day)
-                rem_td = ttl_days - elapsed_td
+                if info.get("last_decay_date") and info.get("ttl") is not None:
+                    base_rem = int(info["ttl"])
+                elif info.get("last_decay_date") and info.get("ttl_remaining_days") is not None:
+                    base_rem = int(info["ttl_remaining_days"])
+                else:
+                    base_rem = ttl_days
+                if last_decay and cur_day > last_decay:
+                    elapsed_td = count_cn_trading_days_between(last_decay, cur_day)
+                    rem_td = base_rem - elapsed_td
+                    eff_dec = cur_day if elapsed_td > 0 else last_decay
+                else:
+                    elapsed_td = 0
+                    rem_td = base_rem
+                    eff_dec = last_decay or cur_day
                 info["ttl_trading_days"] = ttl_days
                 info["ttl_remaining_days"] = max(0, rem_td)
+                info["ttl"] = max(0, rem_td)
+                info["last_decay_date"] = eff_dec
                 if rem_td > 0:
                     ttl_active = True
-                    if elapsed_td > 0:
+                    if last_trig and cur_day > last_trig:
                         info["pullback_retained"] = True
+                    info["benign_pullback"] = _is_benign_pullback_zone(live_px, peak_px if peak_px > 0 else None)
                 else:
                     ttl_expired = True
                     info["pullback_retained"] = False
+                    info["benign_pullback"] = False
 
             is_low_turnover = (
                 live_turn_yi is not None
@@ -1490,9 +1772,22 @@ def enforce_cn_l1_pool_cap_and_eviction(
                 if sym in protected or info.get("is_watchlist") or str(info.get("asset_class") or "equity") == "etf":
                     continue
                 is_dyn_i = bool(info.get("discovered_dynamic"))
-                has_active_ttl = is_dyn_i and int(info.get("ttl_remaining_days") or 0) > 0
-                # Tier 0: expired/non-TTL dynamic -> Tier 1: active pullback-TTL dynamic -> Tier 2: static base
-                evict_tier = 1 if has_active_ttl else (0 if is_dyn_i else 2)
+                has_active_ttl = is_dyn_i and int(info.get("ttl_remaining_days") or info.get("ttl") or 0) > 0
+                is_fresh_today = is_dyn_i and str(info.get("last_trigger_date") or "")[:10] == cur_day and not info.get("pullback_retained")
+                is_benign_pb = has_active_ttl and bool(info.get("benign_pullback"))
+                # Evict lowest tier first:
+                # 0: non-TTL/expired dynamic -> 1: non-benign retained TTL -> 2: benign pullback TTL
+                # -> 3: today's fresh promotions -> 4: non-core static base
+                if not is_dyn_i:
+                    evict_tier = 4
+                elif is_fresh_today:
+                    evict_tier = 3
+                elif is_benign_pb:
+                    evict_tier = 2
+                elif has_active_ttl:
+                    evict_tier = 1
+                else:
+                    evict_tier = 0
                 l0_r = l0_lookup.get(sym) or {}
                 turn_est = (
                     _sf(l0_r.get("turnover_yi"))
@@ -1524,9 +1819,9 @@ def enforce_cn_l1_pool_cap_and_eviction(
         for v in cache.meta_map.values():
             if v.get("discovered_dynamic"):
                 final_dyn += 1
-                if v.get("pullback_retained") and int(v.get("ttl_remaining_days") or 0) > 0:
+                if v.get("pullback_retained") and int(v.get("ttl_remaining_days") or v.get("ttl") or 0) > 0:
                     final_ttl_ret += 1
-                cl_v = str(v.get("cluster") or "CN_OTHER")
+                cl_v = str(v.get("sector") or v.get("cluster") or "CN_OTHER")
                 dyn_sector_breakdown[cl_v] = dyn_sector_breakdown.get(cl_v, 0) + 1
 
     return {
@@ -1534,6 +1829,10 @@ def enforce_cn_l1_pool_cap_and_eviction(
         "l1_cap": int(max_l1_size),
         "dynamic_active": final_dyn,
         "pullback_ttl_retained_count": final_ttl_ret,
+        "ttl_retained_count": final_ttl_ret,
+        "early_evicted_count": len(early_evicted_syms),
+        "early_evicted_symbols": sorted(early_evicted_syms),
+        "sector_capped_count": int(sector_capped_count),
         "evicted_faded_or_stale": evicted_stale_or_faded,
         "evicted_ttl_expired": evicted_ttl_expired,
         "evicted_by_cap": evicted_cap,
@@ -1573,11 +1872,13 @@ def discover_additive_dynamic_universe(
     short_syms: set[str] = set()
 
     # Load cross-day pullback TTL registry even across trade dates (5~8 trading-day washout retention)
+    if mkt_u == "CN":
+        prior_ttl_registry = load_l1_residency_ttl(cache_dir=cache_dir)
     if cache_p.is_file():
         try:
             disk_prev = json.loads(cache_p.read_text(encoding="utf-8"))
             if isinstance(disk_prev, dict):
-                if isinstance(disk_prev.get("ttl_registry"), dict):
+                if isinstance(disk_prev.get("ttl_registry"), dict) and not prior_ttl_registry:
                     prior_ttl_registry = {
                         str(k).upper(): dict(v)
                         for k, v in disk_prev["ttl_registry"].items()
@@ -1586,7 +1887,8 @@ def discover_additive_dynamic_universe(
                 if disk_prev.get("trade_date") == day_key:
                     short_syms = {str(s).upper() for s in (disk_prev.get("short_history_syms") or []) if s}
         except Exception:
-            prior_ttl_registry = {}
+            if not prior_ttl_registry:
+                prior_ttl_registry = {}
 
     if not force and l0_rows is None:
         if cache_dir is None:
@@ -1632,6 +1934,7 @@ def discover_additive_dynamic_universe(
             existing_sector_counts=existing_sector_counts,
         )
         if cache_dir is not None or os.environ.get("SCOUT_NO_CACHE_WRITE") != "1":
+            save_l1_residency_ttl(next_reg, cache_dir=cache_dir)
             save_l0_obj = {
                 "market": "CN",
                 "trade_date": day_key,
@@ -1647,7 +1950,7 @@ def discover_additive_dynamic_universe(
             try:
                 cache_p.parent.mkdir(parents=True, exist_ok=True)
                 tmp_l = cache_p.with_suffix(".tmp")
-                tmp_l.write_text(json.dumps(save_l0_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp_l.write_text(json.dumps(save_l0_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
                 os.replace(tmp_l, cache_p)
             except Exception:
                 pass
@@ -1740,16 +2043,18 @@ def discover_additive_dynamic_universe(
                 with _DYN_UNIV_LOCK:
                     _DYN_UNIV_MEM[mkt_u] = (day_key, time.monotonic(), save_obj)
             if cache_dir is not None or os.environ.get("SCOUT_NO_CACHE_WRITE") != "1":
+                if next_reg_net is not None:
+                    save_l1_residency_ttl(next_reg_net, cache_dir=cache_dir)
                 try:
                     cache_p.parent.mkdir(parents=True, exist_ok=True)
                     tmp_c = cache_p.with_suffix(".tmp")
-                    tmp_c.write_text(json.dumps(save_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp_c.write_text(json.dumps(save_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
                     os.replace(tmp_c, cache_p)
                 except Exception:
                     pass
     elif mkt_u == "CN" and prior_ttl_registry:
         # Offline / fallback reuse of active 5~8d pullback-retained leaders
-        _, raw_items, _ = update_dynamic_pullback_ttl_registry(
+        next_reg_off, raw_items, _ = update_dynamic_pullback_ttl_registry(
             prior_ttl_registry,
             [],
             trade_date=day_key,
@@ -1757,6 +2062,8 @@ def discover_additive_dynamic_universe(
             max_per_sector=max_per_sector,
             existing_sector_counts=existing_sector_counts,
         )
+        if cache_dir is not None or os.environ.get("SCOUT_NO_CACHE_WRITE") != "1":
+            save_l1_residency_ttl(next_reg_off, cache_dir=cache_dir)
 
     # Apply final sector cap against newly admitted CN dynamic symbols so base-only filtering never breaks Sector Cap
     if mkt_u == "CN" and raw_items:
@@ -1782,24 +2089,39 @@ def discover_additive_dynamic_universe(
             continue
         nm = str(row.get("name") or su).strip()
         if mkt_u == "CN":
-            cl_norm = normalize_symbol_cluster("CN", su, str(row.get("cluster") or "CN_OTHER"), name=nm)
+            sec_norm, is_unk_n = _resolve_candidate_sector(row, su, nm)
+            cl_norm = "CN_OTHER" if is_unk_n else sec_norm
             ttl_days_v = _resolve_pullback_ttl_days(row)
-            rem_days_v = int(row.get("ttl_remaining_days") if row.get("ttl_remaining_days") is not None else ttl_days_v)
+            rem_days_v = int(
+                row.get("ttl")
+                if row.get("ttl") is not None
+                else (row.get("ttl_remaining_days") if row.get("ttl_remaining_days") is not None else ttl_days_v)
+            )
+            promo_r_v = str(row.get("promo_reason") or row.get("promotion_reason") or "L0_ANOMALY")
+            entry_p_v = float(_sf(row.get("entry_price")) or _sf(row.get("price")) or 0.0)
+            peak_p_v = max(float(_sf(row.get("peak_price")) or 0.0), entry_p_v)
             added[su] = {
                 "symbol": su,
                 "name": nm,
                 "market": "CN",
                 "asset_class": "equity",
                 "cluster": cl_norm,
+                "sector": sec_norm,
                 "is_delisted": False,
                 "discovered_dynamic": True,
                 "pool_tier": "DYNAMIC",
-                "promotion_reason": row.get("promotion_reason") or "L0_ANOMALY",
+                "promotion_reason": promo_r_v,
+                "promo_reason": promo_r_v,
                 "promoted_date": str(row.get("promoted_date") or day_key)[:10],
                 "last_trigger_date": str(row.get("last_trigger_date") or day_key)[:10],
+                "last_decay_date": str(row.get("last_decay_date") or day_key)[:10],
+                "ttl": max(1, rem_days_v),
                 "ttl_trading_days": ttl_days_v,
                 "ttl_remaining_days": max(1, rem_days_v),
+                "entry_price": round(entry_p_v, 4) if entry_p_v > 0 else 0.0,
+                "peak_price": round(peak_p_v, 4) if peak_p_v > 0 else 0.0,
                 "pullback_retained": bool(row.get("pullback_retained", False)),
+                "benign_pullback": bool(row.get("benign_pullback", False)),
                 "peak_turnover_yi": float(_sf(row.get("peak_turnover_yi")) or _sf(row.get("turnover_yi")) or 0.0),
                 "l0_turnover_yi": row.get("turnover_yi"),
                 "l0_vol_ratio": row.get("vol_ratio"),
@@ -1929,10 +2251,17 @@ def expand_warm_universe_cache(
                         if isinstance(cur_m, dict) and cur_m.get("discovered_dynamic"):
                             new_ttl = max(_resolve_pullback_ttl_days(cur_m), _resolve_pullback_ttl_days(rt_row))
                             cur_m["last_trigger_date"] = cn_today_str
+                            cur_m["last_decay_date"] = cn_today_str
                             cur_m["promoted_date"] = cur_m.get("promoted_date") or cn_today_str
+                            cur_m["ttl"] = new_ttl
                             cur_m["ttl_trading_days"] = new_ttl
                             cur_m["ttl_remaining_days"] = new_ttl
                             cur_m["pullback_retained"] = False
+                            rt_px = _sf(rt_row.get("price")) or _sf(rt_row.get("close")) or 0.0
+                            if rt_px > 0:
+                                if not _sf(cur_m.get("entry_price")):
+                                    cur_m["entry_price"] = round(rt_px, 4)
+                                cur_m["peak_price"] = round(max(float(_sf(cur_m.get("peak_price")) or 0.0), rt_px), 4)
                             cur_m["peak_turnover_yi"] = max(
                                 float(_sf(cur_m.get("peak_turnover_yi")) or 0.0),
                                 float(_sf(rt_row.get("turnover_yi")) or 0.0),
@@ -1973,6 +2302,14 @@ def expand_warm_universe_cache(
                         cache.frames.pop(sk, None)
                         if hasattr(cache, "base_stats"):
                             cache.base_stats.pop(sk, None)
+        # Read latest sector-cap & early-eviction audit counters from CN dynamic discovery if available
+        disc_audit: dict[str, Any] = {}
+        if mkt_u == "CN":
+            with _DYN_UNIV_LOCK:
+                mem_cn = _DYN_UNIV_MEM.get("CN")
+                if mem_cn and isinstance(mem_cn[2], dict) and isinstance(mem_cn[2].get("ttl_sector_audit"), dict):
+                    disc_audit = dict(mem_cn[2]["ttl_sector_audit"])
+
         if not added_meta:
             if mkt_u == "CN":
                 ev_res = enforce_cn_l1_pool_cap_and_eviction(
@@ -1980,7 +2317,14 @@ def expand_warm_universe_cache(
                     l0_map=l0_lookup_map or None,
                     today_date=getattr(cache, "loaded_trade_day", None) or _market_day_stamp("CN"),
                     max_l1_size=max_cn_l1_size,
+                    sector_capped_count=int(disc_audit.get("sector_capped_count") or disc_audit.get("capped_count") or 0),
                 )
+                ev_res["early_evicted_count"] = max(
+                    int(ev_res.get("early_evicted_count") or 0),
+                    int(disc_audit.get("early_evicted_count") or 0),
+                )
+                if hasattr(cache, "last_l1_promotion_audit"):
+                    cache.last_l1_promotion_audit = ev_res
                 return int(ev_res["l1_total"])
             with cache._lock:
                 return len(cache.meta_map)
@@ -2082,6 +2426,11 @@ def expand_warm_universe_cache(
                 l0_map=l0_lookup_map or None,
                 today_date=getattr(cache, "loaded_trade_day", None) or _market_day_stamp("CN"),
                 max_l1_size=max_cn_l1_size,
+                sector_capped_count=int(disc_audit.get("sector_capped_count") or disc_audit.get("capped_count") or 0),
+            )
+            ev_final["early_evicted_count"] = max(
+                int(ev_final.get("early_evicted_count") or 0),
+                int(disc_audit.get("early_evicted_count") or 0),
             )
             if hasattr(cache, "last_l1_promotion_audit"):
                 cache.last_l1_promotion_audit = ev_final
@@ -2089,3 +2438,55 @@ def expand_warm_universe_cache(
 
         with cache._lock:
             return len(cache.meta_map)
+
+
+def get_cn_l1_pool_audit_snapshot(cache_dir: Path | None = None) -> dict[str, Any]:
+    """Return compact CN L1 dynamic pool & TTL diagnostics for API/snapshot observability (zero network)."""
+    from backend.cn_realtime_engine import get_cn_universe_cache
+
+    cache = get_cn_universe_cache()
+    with cache._lock:
+        live_audit = dict(getattr(cache, "last_l1_promotion_audit", {}) or {})
+        l1_total = len(cache.meta_map)
+        dyn_active = sum(1 for v in cache.meta_map.values() if isinstance(v, dict) and v.get("discovered_dynamic"))
+        ttl_ret_live = sum(
+            1
+            for v in cache.meta_map.values()
+            if isinstance(v, dict)
+            and v.get("discovered_dynamic")
+            and v.get("pullback_retained")
+            and int(v.get("ttl") or v.get("ttl_remaining_days") or 0) > 0
+        )
+
+    reg = load_l1_residency_ttl(cache_dir=cache_dir)
+    disk_audit: dict[str, Any] = {}
+    exp_p = _expansion_cache_file("CN", cache_dir=cache_dir)
+    if exp_p.is_file():
+        try:
+            obj = json.loads(exp_p.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and isinstance(obj.get("ttl_sector_audit"), dict):
+                disk_audit = dict(obj["ttl_sector_audit"])
+        except Exception:
+            disk_audit = {}
+
+    ttl_ret = (
+        int(live_audit["ttl_retained_count"])
+        if "ttl_retained_count" in live_audit
+        else (
+            ttl_ret_live
+            if ttl_ret_live > 0
+            else sum(1 for v in reg.values() if isinstance(v, dict) and v.get("pullback_retained") and int(v.get("ttl") or v.get("ttl_remaining_days") or 0) > 0)
+        )
+    )
+    early_ev = int(live_audit.get("early_evicted_count") or disk_audit.get("early_evicted_count") or 0)
+    sec_cap = int(live_audit.get("sector_capped_count") or disk_audit.get("sector_capped_count") or disk_audit.get("capped_count") or 0)
+    return {
+        "l1_total": int(live_audit.get("l1_total") or l1_total),
+        "l1_cap": int(live_audit.get("l1_cap") or CN_L1_HARD_CAP),
+        "dynamic_active": int(live_audit.get("dynamic_active") or dyn_active or len(reg)),
+        "residency_registry_size": len(reg),
+        "ttl_retained_count": ttl_ret,
+        "early_evicted_count": early_ev,
+        "sector_capped_count": sec_cap,
+        "trade_date": str(disk_audit.get("trade_date") or getattr(cache, "loaded_trade_day", "") or ""),
+    }

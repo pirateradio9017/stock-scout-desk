@@ -17,6 +17,7 @@ dist/
 
 # Runtime caches, daily picks & ledger (persisted on VPS / local outside Git)
 /data/
+/artifacts/
 
 # Embedded quant-research-desk heavy/raw/runtime data (strictly excluded from Git)
 quant-research-desk/.venv/

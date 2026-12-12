@@ -739,12 +739,15 @@ def test_core_pipeline_modules_wired_in_production() -> None:
         "backend/universe_pool.py": (
             "compute_liquidity_visibility_metrics",
             "count_cn_trading_days_between",
+            "load_l1_residency_ttl",
+            "save_l1_residency_ttl",
             "apply_l0_sector_promotion_cap",
             "update_dynamic_pullback_ttl_registry",
             "filter_cn_l0_promotion_anomalies",
             "enforce_cn_l1_pool_cap_and_eviction",
             "discover_additive_dynamic_universe",
             "expand_warm_universe_cache",
+            "get_cn_l1_pool_audit_snapshot",
         ),
         "backend/regime_router.py": (
             "MarketRegimeDetector",

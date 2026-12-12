@@ -1,0 +1,683 @@
+"""Phase 3B Sharpness, Residency TTL & Institutional Forced-Behavior Offline Unit Tests.
+
+Strict guarantees:
+  - 100% offline deterministic synthetic OHLCV (zero network requests).
+  - Zero PYTEST_CURRENT_TEST branches.
+  - Pure LF line endings.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from backend import strategy_pods as sp_mod
+from backend import universe_pool as up_mod
+from backend.cn_realtime_engine import CNUniverseWarmCache
+
+
+def _stochastic_ohlcv(
+    seed: int,
+    *,
+    n_bars: int = 120,
+    start_px: float = 50.0,
+    drift: float = 0.0012,
+    sigma: float = 0.011,
+    base_vol: float = 2_000_000.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    rets = rng.normal(drift, sigma, size=n_bars)
+    c = start_px * np.exp(np.cumsum(rets))
+    o = c * np.exp(rng.normal(0.0, sigma * 0.22, size=n_bars))
+    h = np.maximum(o, c) * (1.0 + np.abs(rng.normal(sigma * 0.45, sigma * 0.14, size=n_bars)))
+    low_arr = np.minimum(o, c) * (1.0 - np.abs(rng.normal(sigma * 0.45, sigma * 0.14, size=n_bars)))
+    v = base_vol * np.exp(rng.normal(0.0, 0.12, size=n_bars))
+    return o, h, low_arr, c, v
+
+
+def _make_df(
+    o: np.ndarray,
+    h: np.ndarray,
+    low_arr: np.ndarray,
+    c: np.ndarray,
+    v: np.ndarray,
+    *,
+    last_date: str = "2026-12-11",
+) -> pd.DataFrame:
+    dates = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end=last_date, periods=len(c))]
+    return pd.DataFrame(
+        {
+            "date_str": dates,
+            "open": np.round(o, 4),
+            "high": np.round(h, 4),
+            "low": np.round(low_arr, 4),
+            "close": np.round(c, 4),
+            "raw_close": np.round(c, 4),
+            "volume": np.round(v, 1),
+            "amount": np.round(np.maximum(c * v, 1.0), 2),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. L1 TTL Retention + Idempotent Same-Day Refresh + Corrupt JSON Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_l1_ttl_retention_and_idempotent_same_day_refresh(tmp_path: Path) -> None:
+    """Verify TTL retention across low-vol washout, strict same-day idempotency, peak_price updates, and corrupt JSON resilience."""
+    # Corrupt JSON must degrade gracefully to empty dict without raising
+    corrupt_p = tmp_path / up_mod.L1_RESIDENCY_TTL_FILENAME
+    corrupt_p.write_text("{corrupt_json:::", encoding="utf-8")
+    assert up_mod.load_l1_residency_ttl(cache_dir=tmp_path) == {}
+
+    # Day 1 (2026-12-01): Two promoted leaders (strong catalyst -> TTL=8, normal turnover -> TTL=6)
+    day1 = "2026-12-01"
+    l0_day1 = [
+        {
+            "symbol": "300476.SZ",
+            "name": "胜宏科技",
+            "sector": "CN_SEMI",
+            "cluster": "CN_SEMI",
+            "price": 50.0,
+            "prev_close": 46.0,
+            "high": 51.0,
+            "low": 46.2,
+            "chg_pct": 8.7,
+            "turnover_yi": 6.2,
+            "float_cap_yi": 180.0,
+            "vol_ratio": 3.2,
+            "high_20d_ref": 49.5,
+        },
+        {
+            "symbol": "603019.SH",
+            "name": "中科曙光",
+            "sector": "CN_AI",
+            "cluster": "CN_AI",
+            "price": 60.0,
+            "prev_close": 58.2,
+            "high": 60.5,
+            "low": 58.0,
+            "chg_pct": 3.1,
+            "turnover_yi": 3.0,
+            "float_cap_yi": 850.0,
+            "vol_ratio": 1.4,
+            "high_20d_ref": 65.0,
+        },
+    ]
+    added_d1, _ = up_mod.discover_additive_dynamic_universe(
+        "CN",
+        {},
+        allow_network=False,
+        cache_dir=tmp_path,
+        l0_rows=l0_day1,
+        trade_date=day1,
+    )
+    assert added_d1["300476.SZ"]["ttl"] == 8
+    assert added_d1["603019.SH"]["ttl"] == 6
+    reg_d1 = up_mod.load_l1_residency_ttl(cache_dir=tmp_path)
+    assert reg_d1["300476.SZ"]["entry_price"] == 50.0
+    assert reg_d1["300476.SZ"]["peak_price"] == 51.0
+    assert reg_d1["300476.SZ"]["last_decay_date"] == day1
+
+    # Day 2 (2026-12-02): Low-volume washout pullback inside benign 2%~8% zone -> TTL decays ONCE (8->7, 6->5)
+    day2 = "2026-12-02"
+    l0_day2_refresh1 = [
+        {
+            "symbol": "300476.SZ",
+            "name": "胜宏科技",
+            "sector": "CN_SEMI",
+            "cluster": "CN_SEMI",
+            "price": 52.0,
+            "prev_close": 50.0,
+            "high": 53.0,
+            "low": 49.5,
+            "turnover_yi": 0.65,
+            "float_cap_yi": 180.0,
+            "vol_ratio": 0.60,
+        },
+        {
+            "symbol": "603019.SH",
+            "name": "中科曙光",
+            "sector": "CN_AI",
+            "cluster": "CN_AI",
+            "price": 58.0,
+            "prev_close": 60.0,
+            "high": 59.5,
+            "low": 57.8,
+            "turnover_yi": 0.55,
+            "float_cap_yi": 850.0,
+            "vol_ratio": 0.55,
+        },
+    ]
+    added_d2_first, _ = up_mod.discover_additive_dynamic_universe(
+        "CN",
+        {},
+        allow_network=False,
+        cache_dir=tmp_path,
+        l0_rows=l0_day2_refresh1,
+        trade_date=day2,
+    )
+    assert added_d2_first["300476.SZ"]["ttl"] == 7
+    assert added_d2_first["603019.SH"]["ttl"] == 5
+    assert added_d2_first["300476.SZ"]["peak_price"] == 53.0
+    assert added_d2_first["603019.SH"]["benign_pullback"] is True  # (60.5 - 58.0)/60.5 = 4.13% in [2%, 8%]
+
+    # Same-day 2nd & 3rd refreshes on 2026-12-02 MUST be idempotent (TTL stays 7 & 5, peak updates to 54.0)
+    l0_day2_refresh2 = [
+        {**l0_day2_refresh1[0], "price": 53.5, "high": 54.0},
+        {**l0_day2_refresh1[1], "price": 58.2},
+    ]
+    added_d2_second, _ = up_mod.discover_additive_dynamic_universe(
+        "CN",
+        {},
+        allow_network=False,
+        cache_dir=tmp_path,
+        l0_rows=l0_day2_refresh2,
+        trade_date=day2,
+    )
+    added_d2_third, _ = up_mod.discover_additive_dynamic_universe(
+        "CN",
+        {},
+        allow_network=False,
+        cache_dir=tmp_path,
+        l0_rows=l0_day2_refresh2,
+        trade_date=day2,
+    )
+    assert added_d2_second["300476.SZ"]["ttl"] == 7
+    assert added_d2_third["300476.SZ"]["ttl"] == 7
+    assert added_d2_third["603019.SH"]["ttl"] == 5
+    assert added_d2_third["300476.SZ"]["peak_price"] == 54.0
+
+    # Re-triggering strong anomaly on Day 3 refreshes TTL back to ceiling 8
+    day3 = "2026-12-03"
+    l0_day3_retrigger = [
+        {
+            "symbol": "603019.SH",
+            "name": "中科曙光",
+            "sector": "CN_AI",
+            "cluster": "CN_AI",
+            "price": 64.5,
+            "prev_close": 58.2,
+            "high": 65.0,
+            "low": 58.5,
+            "chg_pct": 10.0,
+            "turnover_yi": 9.2,
+            "float_cap_yi": 850.0,
+            "vol_ratio": 3.5,
+            "high_20d_ref": 64.0,
+        },
+    ]
+    added_d3, _ = up_mod.discover_additive_dynamic_universe(
+        "CN",
+        {},
+        allow_network=False,
+        cache_dir=tmp_path,
+        l0_rows=l0_day3_retrigger,
+        trade_date=day3,
+    )
+    assert added_d3["603019.SH"]["ttl"] == 8
+    assert added_d3["300476.SZ"]["ttl"] == 6
+
+
+# ---------------------------------------------------------------------------
+# 2. Early Eviction on Structural Breakdown (< 0.92 * entry OR > 14% off peak)
+# ---------------------------------------------------------------------------
+
+
+def test_l1_ttl_early_eviction_on_structural_breakdown(tmp_path: Path) -> None:
+    """Retained TTL symbols breaking < entry_price * 0.92 OR > 14% below peak_price MUST be evicted immediately."""
+    prior_reg = {
+        "302101.SZ": {
+            "symbol": "302101.SZ",
+            "name": "跌破成本股",
+            "sector": "CN_SEMI",
+            "cluster": "CN_SEMI",
+            "ttl": 6,
+            "ttl_trading_days": 6,
+            "ttl_remaining_days": 6,
+            "entry_price": 100.0,
+            "peak_price": 102.0,
+            "last_decay_date": "2026-12-01",
+            "promoted_date": "2026-12-01",
+            "last_trigger_date": "2026-12-01",
+            "promo_reason": "TURNOVER_2.5YI",
+        },
+        "302102.SZ": {
+            "symbol": "302102.SZ",
+            "name": "高位深跌股",
+            "sector": "CN_AI",
+            "cluster": "CN_AI",
+            "ttl": 7,
+            "ttl_trading_days": 8,
+            "ttl_remaining_days": 7,
+            "entry_price": 100.0,
+            "peak_price": 130.0,
+            "last_decay_date": "2026-12-01",
+            "promoted_date": "2026-12-01",
+            "last_trigger_date": "2026-12-01",
+            "promo_reason": "TURNOVER_AND_VOL3X_20D_HIGH",
+        },
+        "302103.SZ": {
+            "symbol": "302103.SZ",
+            "name": "良性回踩股",
+            "sector": "CN_DEFENSE",
+            "cluster": "CN_DEFENSE",
+            "ttl": 6,
+            "ttl_trading_days": 6,
+            "ttl_remaining_days": 6,
+            "entry_price": 100.0,
+            "peak_price": 106.0,
+            "last_decay_date": "2026-12-01",
+            "promoted_date": "2026-12-01",
+            "last_trigger_date": "2026-12-01",
+            "promo_reason": "TURNOVER_2.5YI",
+        },
+    }
+    l0_next = {
+        # < 100 * 0.92 = 92.0 -> early evict!
+        "302101.SZ": {"symbol": "302101.SZ", "price": 90.5, "turnover_yi": 1.1, "vol_ratio": 0.9},
+        # Still above entry (109 > 92), but (130 - 109) / 130 = 16.15% > 14% -> early evict!
+        "302102.SZ": {"symbol": "302102.SZ", "price": 109.0, "turnover_yi": 1.2, "vol_ratio": 0.9},
+        # Benign pullback: (106 - 101) / 106 = 4.72% in [2%, 8%] -> retained!
+        "302103.SZ": {"symbol": "302103.SZ", "price": 101.0, "turnover_yi": 0.7, "vol_ratio": 0.65},
+    }
+    next_reg, items, audit = up_mod.update_dynamic_pullback_ttl_registry(
+        prior_reg,
+        [],
+        trade_date="2026-12-02",
+        l0_lookup=l0_next,
+    )
+    assert "302101.SZ" not in next_reg
+    assert "302102.SZ" not in next_reg
+    assert "302103.SZ" in next_reg
+    assert next_reg["302103.SZ"]["ttl"] == 5
+    assert next_reg["302103.SZ"]["benign_pullback"] is True
+    assert audit["early_evicted_count"] == 2
+    assert set(audit["early_evicted_symbols"]) == {"302101.SZ", "302102.SZ"}
+    assert audit["ttl_retained_count"] == 1
+    assert len(items) == 1
+
+    # Also verify enforce_cn_l1_pool_cap_and_eviction evicts broken dynamic entries from warm cache directly
+    cache = CNUniverseWarmCache()
+    o, h, low_a, c, v = _stochastic_ohlcv(77, n_bars=70)
+    df_fresh = _make_df(o, h, low_a, c, v, last_date="2026-12-02")
+    for sym_k, rec_v in prior_reg.items():
+        cache.meta_map[sym_k] = {**rec_v, "asset_class": "equity", "discovered_dynamic": True}
+        cache.frames[sym_k] = df_fresh
+
+    ev_audit = up_mod.enforce_cn_l1_pool_cap_and_eviction(
+        cache,
+        l0_map=l0_next,
+        today_date="2026-12-02",
+        max_l1_size=1400,
+    )
+    assert ev_audit["early_evicted_count"] == 2
+    assert "302101.SZ" not in cache.meta_map and "302102.SZ" not in cache.meta_map
+    assert "302103.SZ" in cache.meta_map
+    assert ev_audit["ttl_retained_count"] == 1
+    assert "sector_capped_count" in ev_audit
+
+    # Atomic save + reload verification
+    assert up_mod.save_l1_residency_ttl(next_reg, cache_dir=tmp_path) is True
+    reloaded = json.loads((tmp_path / up_mod.L1_RESIDENCY_TTL_FILENAME).read_text(encoding="utf-8"))
+    assert list(reloaded.keys()) == ["302103.SZ"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Sector Cap (18% Known / 12% Unknown) + Benign Priority + <= 1400 Hard Cap
+# ---------------------------------------------------------------------------
+
+
+def test_l1_sector_cap_prevents_theme_monopoly_and_respects_1400_limit() -> None:
+    """Verify 18% known sector cap, 12% unknown sector cap, benign pullback preference, and strict <= 1400 ceiling."""
+    cands: list[dict[str, Any]] = []
+    # 40 candidates in one known sector (CN_AI) -> capped at int(100 * 0.18) = 18
+    for i in range(40):
+        cands.append({"symbol": f"302{100 + i:03d}.SZ", "name": f"题材股{i}", "sector": "CN_AI", "cluster": "CN_AI"})
+    # 30 candidates with unknown/empty sector -> capped at int(100 * 0.12) = 12
+    for j in range(30):
+        raw_s = "" if j % 2 == 0 else "UNKNOWN"
+        cands.append({"symbol": f"605{100 + j:03d}.SH", "name": f"无行业股{j}", "sector": raw_s, "cluster": raw_s})
+    # 60 candidates spread across 6 diverse sectors (10 each) -> all admitted
+    diverse = ("CN_SEMI", "CN_DEFENSE", "CN_PHARMA", "CN_AUTO", "CN_BATT", "CN_ROBOT")
+    for k in range(60):
+        sec = diverse[k % len(diverse)]
+        cands.append({"symbol": f"603{200 + k:03d}.SH", "name": f"主线股{k}", "sector": sec, "cluster": sec})
+
+    accepted, cap_audit = up_mod.apply_l0_sector_promotion_cap(cands, max_total=100)
+    assert len(accepted) == 90  # 18 CN_AI + 12 UNKNOWN + 60 diverse
+    ai_cnt = sum(1 for x in accepted if x["sector"] == "CN_AI")
+    unk_cnt = sum(1 for x in accepted if x["cluster"] == "CN_OTHER" or x["sector"] == "UNKNOWN")
+    assert ai_cnt == 18, f"Known sector must be capped at 18% (18), got {ai_cnt}"
+    assert unk_cnt == 12, f"Unknown sector must be capped at 12% (12), got {unk_cnt}"
+    assert cap_audit["sector_capped_count"] == (40 - 18) + (30 - 12)
+
+    # Verify small-sample floor max(3, int(quota * 0.18)) works when quota=10
+    small_acc, small_audit = up_mod.apply_l0_sector_promotion_cap(cands[:10], max_total=10)
+    assert len(small_acc) == 3
+    assert small_audit["max_per_sector"] == 3
+
+    # Verify L1 hard cap <= 1400 preserves protected holdings, core pool, fresh & benign pullback TTL over non-benign
+    cache = CNUniverseWarmCache()
+    o, h, low_a, c, v = _stochastic_ohlcv(88, n_bars=70)
+    df_ok = _make_df(o, h, low_a, c, v, last_date="2026-12-11")
+
+    # 1,250 static base symbols + 1 locked holding + 120 benign pullback TTL + 120 non-benign TTL = 1,491 > 1,400
+    for idx in range(1250):
+        sym_s = f"60{1000 + idx:04d}.SH"
+        cache.meta_map[sym_s] = {"symbol": sym_s, "name": f"底仓{idx}", "asset_class": "equity", "discovered_dynamic": False}
+        cache.frames[sym_s] = df_ok
+
+    cache.meta_map["300999.SZ"] = {
+        "symbol": "300999.SZ",
+        "name": "在途持仓保护",
+        "asset_class": "equity",
+        "discovered_dynamic": True,
+        "l0_turnover_yi": 0.30,
+    }
+    cache.frames["300999.SZ"] = df_ok
+
+    for idx in range(120):
+        sb = f"30{2000 + idx:04d}.SZ"
+        cache.meta_map[sb] = {
+            "symbol": sb,
+            "name": f"良性回踩{idx}",
+            "asset_class": "equity",
+            "discovered_dynamic": True,
+            "promoted_date": "2026-12-09",
+            "last_trigger_date": "2026-12-09",
+            "last_decay_date": "2026-12-11",
+            "ttl": 4,
+            "ttl_remaining_days": 4,
+            "entry_price": 50.0,
+            "peak_price": 55.0,
+            "pullback_retained": True,
+            "benign_pullback": True,
+            "l0_turnover_yi": 1.2,
+        }
+        cache.frames[sb] = df_ok
+
+    for idx in range(120):
+        sn = f"00{4000 + idx:04d}.SZ"
+        cache.meta_map[sn] = {
+            "symbol": sn,
+            "name": f"普通存续{idx}",
+            "asset_class": "equity",
+            "discovered_dynamic": True,
+            "promoted_date": "2026-12-09",
+            "last_trigger_date": "2026-12-09",
+            "last_decay_date": "2026-12-11",
+            "ttl": 4,
+            "ttl_remaining_days": 4,
+            "entry_price": 50.0,
+            "peak_price": 55.0,
+            "pullback_retained": True,
+            "benign_pullback": False,
+            "l0_turnover_yi": 1.2,
+        }
+        cache.frames[sn] = df_ok
+
+    l0_cap_map = {
+        f"30{2000 + idx:04d}.SZ": {"symbol": f"30{2000 + idx:04d}.SZ", "price": 52.5, "turnover_yi": 1.2, "vol_ratio": 0.8}
+        for idx in range(120)
+    }
+    l0_cap_map.update(
+        {
+            f"00{4000 + idx:04d}.SZ": {"symbol": f"00{4000 + idx:04d}.SZ", "price": 54.8, "turnover_yi": 1.2, "vol_ratio": 0.8}
+            for idx in range(120)
+        }
+    )
+
+    res_cap = up_mod.enforce_cn_l1_pool_cap_and_eviction(
+        cache,
+        l0_map=l0_cap_map,
+        today_date="2026-12-11",
+        max_l1_size=1400,
+        protected_symbols={"300999.SZ"},
+        sector_capped_count=cap_audit["sector_capped_count"],
+    )
+    assert res_cap["l1_total"] <= 1400
+    assert len(cache.meta_map) == 1400
+    assert len(cache.frames) == 1400
+    assert "300999.SZ" in cache.meta_map, "Protected active holding MUST never be evicted"
+    benign_kept = sum(1 for k in cache.meta_map if k.startswith("302"))
+    non_benign_kept = sum(1 for k in cache.meta_map if k.startswith("004"))
+    assert benign_kept == 120, f"All 120 benign pullback TTL names should outrank non-benign, got {benign_kept}"
+    assert non_benign_kept < 120
+    assert res_cap["sector_capped_count"] == cap_audit["sector_capped_count"]
+
+
+# ---------------------------------------------------------------------------
+# 4. US 3 Pods: Anchored-VWAP Pullback, RS-Lead VCP (ATR5/ATR20), Liquidity Sweep
+# ---------------------------------------------------------------------------
+
+
+def test_us_pods_avwap_vcp_and_liquidity_sweep() -> None:
+    """Verify US Pod 1/2/3 positive trigger, stop-loss anchor contracts, and negative rejection."""
+    # --- US Pod 1: Catalyst [2..12]d (>=4.5% ret & >=1.8x MA20 vol) + AVWAP [0.985, 1.035] + 2d vol <= 0.65x ---
+    o1, h1, l1, c1, v1 = _stochastic_ohlcv(1011, n_bars=80, start_px=80.0, drift=0.0005, sigma=0.006, base_vol=1_000_000.0)
+    t0 = 75  # k=4 trading days ago
+    prev_c = float(c1[t0 - 1])
+    o1[t0] = prev_c * 1.022
+    c1[t0] = prev_c * 1.055
+    l1[t0] = prev_c * 1.015
+    h1[t0] = prev_c * 1.062
+    v1[t0] = 2_400_000.0  # 2.4x MA20 vol >= 1.8x
+    av0 = (h1[t0] + l1[t0] + c1[t0]) / 3.0
+    for j, mult in enumerate([1.015, 1.006, 0.998, 1.008], start=t0 + 1):
+        c1[j] = av0 * mult
+        o1[j] = c1[j] * (0.994 if j == 79 else 1.002)
+        h1[j] = c1[j] * 1.006
+        l1[j] = c1[j] * 0.992
+        v1[j] = 1_100_000.0  # 0.46x of catalyst vol <= 0.65x
+
+    meta_u1 = sp_mod.SymbolMeta(symbol="PLTR", market="US", sector="US_TECH", rs_pct_rank=90.0)
+    sig_u1 = sp_mod.eval_us_pead_avwap(o1, h1, l1, c1, v1, meta_u1)
+    assert sig_u1 is not None
+    assert sig_u1.pod_id == "US_PEAD_AVWAP"
+    av_now = float(sig_u1.diagnostics["avwap"])
+    expected_stop_u1 = round(min(float(l1[t0]), av_now * 0.97), 4)
+    assert sig_u1.exit_contract.stop_price == expected_stop_u1
+
+    # Negative: volume fails to shrink (recent 2d vol > 0.65x catalyst vol) -> rejected
+    v1_bad = v1.copy()
+    v1_bad[-2:] = 2_000_000.0
+    assert sp_mod.eval_us_pead_avwap(o1, h1, l1, c1, v1_bad, meta_u1) is None
+
+    # --- US Pod 2: RS_60 >= 97% + price within [-8%, +2%] of 60d high + ATR(5)/ATR(20) <= 0.78 + vol >= 1.2x ---
+    o2, h2, l2, c2, v2 = _stochastic_ohlcv(2022, n_bars=140, start_px=60.0, drift=0.0025, sigma=0.009, base_vol=1_200_000.0)
+    # Build wider volatility bars [-25:-8] then tight contraction bars [-8:-1] so ATR(5)/ATR(20) <= 0.78
+    base_hi = float(np.max(c2[-35:-20]))
+    for idx in range(115, 132):
+        c2[idx] = base_hi * (0.985 + 0.012 * ((-1) ** idx))
+        o2[idx] = c2[idx] * 0.995
+        h2[idx] = c2[idx] * 1.028
+        l2[idx] = c2[idx] * 0.972
+        v2[idx] = 1_100_000.0
+    for idx in range(132, 139):
+        c2[idx] = base_hi * (0.992 + 0.0015 * (idx - 132))
+        o2[idx] = c2[idx] * 0.999
+        h2[idx] = c2[idx] * 1.004
+        l2[idx] = c2[idx] * 0.996
+        v2[idx] = 850_000.0
+    # Final breakout strengthening bar
+    o2[-1] = base_hi * 0.998
+    l2[-1] = base_hi * 0.995
+    c2[-1] = base_hi * 1.012
+    h2[-1] = base_hi * 1.015
+    v2[-1] = 1_900_000.0
+    # Benchmark dips over last 60 bars so stock's RS_60 hits 100% percentile (>= 97%)
+    bench_u2 = np.concatenate([np.full(80, 500.0), np.linspace(500.0, 455.0, 60)])
+    meta_u2 = sp_mod.SymbolMeta(symbol="ANET", market="US", sector="US_TECH", rs_pct_rank=92.0)
+    sig_u2 = sp_mod.eval_us_vcp_pivot(o2, h2, l2, c2, v2, meta_u2, benchmark_close=bench_u2)
+    assert sig_u2 is not None
+    assert sig_u2.pod_id == "US_VCP_PIVOT"
+    assert float(sig_u2.diagnostics["atr5_to_atr20"]) <= 0.78
+    assert float(sig_u2.diagnostics["rs_60_pct_rank"]) >= 97.0
+
+    # Negative: heavy-volume bearish dump 4 days ago invalidates VCP
+    o2_bad, c2_bad, v2_bad = o2.copy(), c2.copy(), v2.copy()
+    o2_bad[-5] = c2_bad[-6] * 1.005
+    c2_bad[-5] = c2_bad[-6] * 0.945
+    v2_bad[-5] = 2_600_000.0
+    assert sp_mod.eval_us_vcp_pivot(o2_bad, h2, l2, c2_bad, v2_bad, meta_u2, benchmark_close=bench_u2) is None
+
+    # --- US Pod 3: MA20>MA60 (<150 bars fallback) + Liquidity Sweep + close_pos >= 0.65 + RSI2 <= 20 + 0.8% tight stop ---
+    o3, h3, l3, c3, v3 = _stochastic_ohlcv(3033, n_bars=95, start_px=100.0, drift=0.0028, sigma=0.006, base_vol=3_000_000.0)
+    ref_px = float(c3[-12])
+    for idx in range(-11, -3):
+        c3[idx] = ref_px * (1.0 + 0.002 * (idx + 11))
+        o3[idx] = c3[idx] * 0.999
+        h3[idx] = c3[idx] * 1.005
+        l3[idx] = ref_px * 0.993
+    c3[-3], o3[-3], h3[-3], l3[-3] = ref_px * 0.978, ref_px * 0.994, ref_px * 0.996, ref_px * 0.975
+    c3[-2], o3[-2], h3[-2], l3[-2] = ref_px * 0.960, ref_px * 0.976, ref_px * 0.978, ref_px * 0.958
+    prev_10d_lo = float(np.min(l3[-11:-1]))
+    # Sweep below prev_10d_lo, reclaim strongly in upper 35% of bar (close_pos >= 0.65)
+    l3[-1] = prev_10d_lo * 0.985
+    o3[-1] = prev_10d_lo * 0.995
+    c3[-1] = prev_10d_lo * 1.018
+    h3[-1] = prev_10d_lo * 1.022
+    v3[-1] = 4_200_000.0
+
+    meta_u3 = sp_mod.SymbolMeta(symbol="MSFT", market="US", sector="US_CLOUD", liquidity_pct_rank=88.0)
+    sig_u3 = sp_mod.eval_us_connors_mr(o3, h3, l3, c3, v3, meta_u3)
+    assert sig_u3 is not None
+    assert sig_u3.pod_id == "US_CONNORS_MR"
+    assert sig_u3.diagnostics["liquidity_sweep_reclaim"] is True
+    assert float(sig_u3.diagnostics["close_pos"]) >= 0.65
+    assert sig_u3.exit_contract.stop_price == round(float(l3[-1]) * 0.992, 4)
+
+    # Negative: weak close failing to reclaim prev_10d_lo -> rejected
+    c3_bad = c3.copy()
+    c3_bad[-1] = prev_10d_lo * 0.992
+    assert sp_mod.eval_us_connors_mr(o3, h3, l3, c3_bad, v3, meta_u3) is None
+
+
+# ---------------------------------------------------------------------------
+# 5. CN 3 Pods: RRG Consensus + Overheat Freeze, Ice-Point >=2.8% Amp, 20cm HTF
+# ---------------------------------------------------------------------------
+
+
+def test_cn_pods_rrg_consensus_icepoint_resilient_and_20cm_htf() -> None:
+    """Verify CN Pod 1 overheat freeze, CN Pod 2 <2.8% slow-bank filter, and CN Pod 3 300/688-only guard."""
+    # --- CN Pod 1: RRG Leading/Improving divergence-to-consensus + sentiment_crowded=True freeze ---
+    o1, h1, l1, c1, v1 = _stochastic_ohlcv(4044, n_bars=85, start_px=40.0, drift=0.001, sigma=0.007, base_vol=2_000_000.0)
+    t0 = 81  # 3 days ago: >=6% & >=1.6x vol launch bar
+    prev_c = float(c1[t0 - 1])
+    o1[t0] = prev_c * 1.008
+    c1[t0] = prev_c * 1.085
+    l1[t0] = prev_c * 1.002
+    h1[t0] = prev_c * 1.092
+    v1[t0] = 4_800_000.0
+    # 2 days shrunk-volume pullback holding above launch body bottom & MA10
+    o1[82], h1[82], l1[82], c1[82], v1[82] = prev_c * 1.080, prev_c * 1.084, prev_c * 1.052, prev_c * 1.064, 2_500_000.0
+    o1[83], h1[83], l1[83], c1[83], v1[83] = prev_c * 1.062, prev_c * 1.066, prev_c * 1.046, prev_c * 1.056, 2_200_000.0
+    # Today bullish consensus reclaim
+    o1[84], h1[84], l1[84], c1[84], v1[84] = prev_c * 1.058, prev_c * 1.112, prev_c * 1.055, prev_c * 1.106, 3_800_000.0
+
+    meta_c1 = sp_mod.SymbolMeta(
+        symbol="601138.SH",
+        market="CN",
+        sector="CN_AI",
+        rs_pct_rank=84.0,
+        liquidity_pct_rank=88.0,
+        sector_rrg_quadrant="LEADING",
+        sentiment_crowded=False,
+    )
+    sig_c1 = sp_mod.eval_cn_leader_first_yin(o1, h1, l1, c1, v1, meta_c1)
+    assert sig_c1 is not None
+    assert sig_c1.tactical_tag == "主线分歧转一致"
+
+    # sentiment_crowded=True MUST freeze CN Pod 1 completely
+    meta_c1_hot = sp_mod.SymbolMeta(**{**meta_c1.__dict__, "sentiment_crowded": True, "sentiment_level": "OVERHEAT"})
+    assert sp_mod.eval_cn_leader_first_yin(o1, h1, l1, c1, v1, meta_c1_hot) is None
+
+    # --- CN Pod 2: Ice-point/RISK_OFF resilient rebound (>=2.8% 20d avg amplitude) filters out <2.8% slow bank ---
+    _, _, _, b_cn, _ = _stochastic_ohlcv(5055, n_bars=90, start_px=4.0, drift=0.0002, sigma=0.006)
+    b_cn[-6:] = b_cn[-7] * np.linspace(0.992, 0.945, 6)  # index drops -5.5% in 5d
+
+    # Elastic survivor with ~3.8% 20d avg amplitude + volume-backed rebound (+3.2%, 1.4x vol) above MA60
+    o2, h2, l2, c2, v2 = _stochastic_ohlcv(5056, n_bars=90, start_px=45.0, drift=0.0018, sigma=0.018, base_vol=3_000_000.0)
+    h2[-25:] = np.maximum(o2[-25:], c2[-25:]) * 1.020
+    l2[-25:] = np.minimum(o2[-25:], c2[-25:]) * 0.980
+    # 3d shrunk-vol stabilization holding above MA60
+    base_lv = float(c2[-6])
+    for idx in (-4, -3, -2):
+        c2[idx] = base_lv * 0.995
+        o2[idx] = base_lv * 1.002
+        h2[idx] = base_lv * 1.018
+        l2[idx] = base_lv * 0.980
+        v2[idx] = 2_100_000.0
+    # Today volume-backed rebound bar (+3.4%, 1.45x MA20 vol)
+    o2[-1] = c2[-2] * 1.002
+    l2[-1] = c2[-2] * 0.996
+    c2[-1] = c2[-2] * 1.034
+    h2[-1] = c2[-2] * 1.038
+    v2[-1] = 4_400_000.0
+
+    meta_c2 = sp_mod.SymbolMeta(
+        symbol="300308.SZ",
+        market="CN",
+        sector="CN_AI",
+        rs_pct_rank=85.0,
+        liquidity_pct_rank=90.0,
+        regime_state="RISK_OFF",
+        sentiment_level="FREEZE",
+        sentiment_freeze=True,
+    )
+    sig_c2 = sp_mod.eval_cn_freeze_survivor(o2, h2, l2, c2, v2, meta_c2, benchmark_close=b_cn)
+    assert sig_c2 is not None
+    assert sig_c2.pod_id == "CN_FREEZE_SURVIVOR"
+    assert float(sig_c2.diagnostics["avg_amp_20d_pct"]) >= 2.80
+
+    # Slow bank with ~2.1% 20d avg amplitude (< 2.8% hard floor, even though ATR% ~ 1.8% > 1.6%) MUST be filtered out!
+    o_bk, h_bk, l_bk, c_bk, v_bk = _stochastic_ohlcv(5057, n_bars=90, start_px=7.0, drift=0.0012, sigma=0.007, base_vol=8_000_000.0)
+    h_bk[-25:] = c_bk[-25:] * 1.0105
+    l_bk[-25:] = c_bk[-25:] * 0.9895  # daily amplitude ~ 2.1% < 2.8%
+    o_bk[-1] = c_bk[-2] * 1.001
+    c_bk[-1] = c_bk[-2] * 1.022
+    h_bk[-1] = c_bk[-1] * 1.003
+    l_bk[-1] = o_bk[-1] * 0.997
+    v_bk[-1] = 12_000_000.0
+    meta_bank = sp_mod.SymbolMeta(**{**meta_c2.__dict__, "symbol": "601398.SH", "sector": "CN_BANK"})
+    assert sp_mod.eval_cn_freeze_survivor(o_bk, h_bk, l_bk, c_bk, v_bk, meta_bank, benchmark_close=b_cn) is None
+
+    # --- CN Pod 3: 300/688 20cm HTF upper-1/3 shelf (C_i >= L + 0.66*(H-L)) & 600* mainboard blocked ---
+    o3, h3, l3, c3, v3 = _stochastic_ohlcv(6066, n_bars=85, start_px=35.0, drift=0.001, sigma=0.010, base_vol=2_000_000.0)
+    k0 = 79
+    pc3 = float(c3[k0 - 1])
+    o3[k0] = pc3 * 1.005
+    l3[k0] = pc3 * 0.998
+    c3[k0] = pc3 * 1.125  # +12.5% >= 9%
+    h3[k0] = pc3 * 1.132
+    v3[k0] = 5_800_000.0  # 2.9x MA20 vol >= 1.8x
+    upper_1_3 = float(l3[k0]) + 0.66 * (float(h3[k0]) - float(l3[k0]))
+    for idx, fc in enumerate([c3[k0] * 0.992, c3[k0] * 0.988, c3[k0] * 0.996, c3[k0] * 0.994], start=k0 + 1):
+        c3[idx] = fc
+        o3[idx] = fc * 0.997
+        h3[idx] = c3[k0] * 1.010  # <= H_k0 * 1.06
+        l3[idx] = max(upper_1_3, fc * 0.988)
+        v3[idx] = 2_400_000.0
+    o3[-1], l3[-1], c3[-1], h3[-1], v3[-1] = c3[k0] * 0.995, c3[k0] * 0.992, c3[k0] * 1.028, c3[k0] * 1.032, 4_500_000.0
+
+    meta_300 = sp_mod.SymbolMeta(symbol="300502.SZ", market="CN", sector="CN_COMM", rs_pct_rank=88.0, liquidity_pct_rank=90.0)
+    meta_688 = sp_mod.SymbolMeta(**{**meta_300.__dict__, "symbol": "688041.SH"})
+    meta_600 = sp_mod.SymbolMeta(**{**meta_300.__dict__, "symbol": "600519.SH"})
+
+    sig_300 = sp_mod.eval_cn_20cm_htf_breakout(o3, h3, l3, c3, v3, meta_300)
+    sig_688 = sp_mod.eval_cn_20cm_htf_breakout(o3, h3, l3, c3, v3, meta_688)
+    assert sig_300 is not None and sig_300.pod_id == "CN_20CM_HTF"
+    assert sig_300.exit_contract.stop_price < upper_1_3
+    assert sig_688 is not None and sig_688.pod_id == "CN_20CM_HTF"
+    # Mainboard 600* MUST NEVER trigger CN Pod 3
+    assert sp_mod.eval_cn_20cm_htf_breakout(o3, h3, l3, c3, v3, meta_600) is None
+    # Runaway flag high (> H_k0 * 1.06) MUST be rejected
+    h3_runaway = h3.copy()
+    h3_runaway[k0 + 2] = h3[k0] * 1.09
+    assert sp_mod.eval_cn_20cm_htf_breakout(o3, h3_runaway, l3, c3, v3, meta_300) is None

@@ -155,6 +155,7 @@ from backend.regime_router import (  # noqa: E402
 from backend.universe_pool import (  # noqa: E402
     compute_liquidity_visibility_metrics,
     expand_warm_universe_cache,
+    get_cn_l1_pool_audit_snapshot,
 )
 from backend.cn_realtime_engine import (  # noqa: E402
     CN_PULSE_INTERVAL_SEC,
@@ -4885,6 +4886,7 @@ def _run_daily_picks_locked(
                 "cn_sector_crowding": cn_crowding_map if mkt == "CN" else None,
                 "cn_weather": cn_weather if (mkt == "CN" and cn_weather.get("available")) else None,
                 "cn_l0_thermometer": cn_l0_thermometer if (mkt == "CN" and cn_l0_thermometer.get("available")) else None,
+                "l1_pool_audit": get_cn_l1_pool_audit_snapshot() if mkt == "CN" else None,
                 "cn_national_team": cn_nt_summary if mkt == "CN" else None,
                 "cn_dual_track": cn_dual_meta if mkt == "CN" else None,
                 "orthogonal_pod_routing": raw.get("orthogonal_pod_routing"),
@@ -8841,6 +8843,11 @@ def get_picks_payload(
                     )
                     if isinstance(mv.get("indicators"), dict) and sp_chg is not None:
                         mv["indicators"]["ret_1d_pct"] = round(sp_chg, 2)
+    if date_str is None and isinstance(snapshot, dict) and mkt == "CN":
+        try:
+            snapshot["l1_pool_audit"] = get_cn_l1_pool_audit_snapshot()
+        except Exception:
+            pass
     sched_audit = get_schedule_audit_status(mkt, cfg, snapshot)
 
     return sanitize_json(
